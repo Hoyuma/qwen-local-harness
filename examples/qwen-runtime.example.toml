@@ -1,0 +1,52 @@
+# Example machine settings for runtime_* tools (copy outside any delegated workspace,
+# for example QwenLocalRuntime\runtime\qwen-runtime.toml, and point QWEN_RUNTIME_CONFIG at it).
+# A person writes this file; protect it from edits with Claude Code permissions.deny.
+
+[server]
+command = ["C:/LLM/Qwen4/cuda/llama-server.exe"]
+# Options shared by every profile. Profiles add -hf/-m, -c, -b, -ub, --n-cpu-moe, -np, --host, --port.
+args = ["--offline", "-ngl", "99", "--lazy-mode", "auto", "-ot", "per_layer_token_embd=CPU",
+        "-t", "8", "-tb", "8", "-fa", "on", "--no-mmproj",
+        "--temp", "1.0", "--top-p", "0.95", "--top-k", "20", "--min-p", "0"]
+host = "127.0.0.1"
+port = 8081
+startup_timeout_seconds = 180
+state_dir = "state"            # state.json, audit.jsonl, logs/ and jobs/ (relative to this file)
+env = { LLAMA_CACHE = "C:/LLM/Qwen4/models" }
+
+[models.q4km]
+hf = "ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M"
+
+# Production setting since 2026-12-05 tuning (tuning2/結果.md).
+[profiles.standard]
+model = "q4km"
+ctx = 16384
+batch = 1024
+ubatch = 1024
+n_cpu_moe = 36
+parallel = 1
+
+# For inputs that would exceed ~80% of 16K. KV cache grows from about 400 MiB to 800 MiB.
+[profiles.long]
+model = "q4km"
+ctx = 32768
+batch = 1024
+ubatch = 1024
+n_cpu_moe = 36
+parallel = 1
+
+[reconfigure]
+min_interval_seconds = 600     # no two restarts within 10 minutes
+max_per_hour = 3
+pause_timeout_seconds = 180    # how long to wait for running Qwen jobs to reach a checkpoint
+
+[guard]
+# Written only by the coordinator. Start, stop and reconfigure are refused unless the first
+# non-empty line is owner_name; a missing or unreadable file also refuses.
+owner_file = "C:/path/to/QwenLocalRuntime/runtime/gpu-owner.txt"
+owner_name = "harness"
+
+[benchmark]
+tokens = 3000                  # fixed input length for before/after comparisons
+runs = 3                       # after one warm-up run; median and worst are reported
+n_predict = 32
