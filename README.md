@@ -59,19 +59,21 @@ macOS/Linuxでも同じモジュールに同じ引数を渡せます。新規タ
 
 ### Claude Code の対話画面
 
-デモフォルダーで対話版を起動し、`/mcp` で `qwen_local` を確認します。
+デモフォルダーで新しい対話セッションを起動します。作業フォルダーの信頼確認やプロジェクトMCPの確認が表示された場合は、デモフォルダーと `qwen_local` を確認して許可します。その後 `/mcp` を開きます。
 
 ```powershell
 Set-Location $demo
-claude --strict-mcp-config --mcp-config './.mcp.json'
+claude
 ```
 
 ```sh
 cd "$demo"
-claude --strict-mcp-config --mcp-config ./.mcp.json
+claude
 ```
 
-Claude Codeを利用するには各PCで認証します。Claude Desktopを使う場合は **Code** タブでローカルセッションを作り、生成した `.mcp.json` があるデモフォルダーを開きます。プロジェクトのMCPが表示されたら `qwen_local` を許可し、同じ手順を試します。[Claude Code MCP](https://code.claude.com/docs/en/mcp) · [Claude Code Desktop](https://code.claude.com/docs/en/desktop)
+Claude Codeを利用するには各PCで認証します。Claude Desktopでは **Code** タブで新しい **Local** セッションを作り、生成した `.mcp.json` があるデモフォルダーを開きます。Worktreeはオフにします。プロジェクトのMCPが表示されたら `qwen_local` を許可します。
+
+`/mcp` に表示されない場合は、デモフォルダーで `claude mcp get qwen_local` を実行します。`Pending approval` なら、同じフォルダーを指定して新しい対話セッションを開き、承認画面を確認します。既存セッションが別フォルダーやWorktreeで起動している場合は、デモ本体を指定して開き直します。[Claude Code MCP](https://code.claude.com/docs/en/mcp) · [Claude Code Desktop](https://code.claude.com/docs/en/desktop)
 
 ### Codex CLI / Codexアプリ
 
