@@ -213,8 +213,17 @@ class BackgroundJobTests(unittest.TestCase):
                     self.assertEqual(done["gate"]["status"], "stopped", done)
                     self.assertEqual(done["stop"]["reason"], "test checkpoint stop")
                     second = (await call("run_gate", {"task_id": task_id, "wait_seconds": 1})).structuredContent
+                    marker = jobs.gate_path(root / "sessions" / task_id / "checkpoint.json")
+                    deadline = time.monotonic() + 20
+                    while not marker.exists() and time.monotonic() < deadline:
+                        await anyio.sleep(0.1)
+                    gate = json.loads(marker.read_text(encoding="utf-8"))
+                    self.assertTrue(jobs.alive(gate))
                     killed = (await call("task_stop", {"task_id": task_id, "reason": "now", "mode": "now"})).structuredContent
                     self.assertEqual(killed["status"], "stopped", killed)
+                    # The gate command itself is gone before the task lock is released.
+                    self.assertFalse(jobs.alive(gate))
+                    self.assertFalse(marker.exists())
                     after = (await call("job_status", {"job_id": second["job_id"]})).structuredContent
                     self.assertEqual(after["job_status"], "stopped")
                     again = (await call("task_stop", {"task_id": task_id, "reason": "x"})).structuredContent

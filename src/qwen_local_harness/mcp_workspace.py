@@ -352,7 +352,12 @@ async def task_stop(task_id: str, reason: str, mode: str = "checkpoint") -> dict
         atomic_write(jobs.stop_path(state),json.dumps(request).encode())
         return {"status":"stop_requested","task_id":task_id,"job_id":holder["job_id"],
                 "next":"job_status with wait_seconds to see it pause"}
-    jobs.kill_tree(holder["pid"])
+    # Kill the runner and any gate command it started; keep the task lock until both are gone,
+    # so no other operation can touch the workspace while a test is still running.
+    left=jobs.stop_now(run_dir,holder)
+    if left:
+        return {"status":"stop_failed","task_id":task_id,"job_id":holder["job_id"],
+                "still_running":[owner["pid"] for owner in left]}
     job=jobs.read_job(path)
     if job:
         job.update(status="stopped",stop=request,finished_at=time.time())

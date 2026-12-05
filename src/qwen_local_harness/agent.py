@@ -321,6 +321,18 @@ def acceptance_checks(files, criteria):
     return checks
 
 
+def task_time_up(state, audit):
+    """Halt with time_limit once [limits] max_task_minutes has passed. Checked at every step,
+    not only when an operation starts, so a long job cannot keep editing past the limit."""
+    left=autogate.task_remaining(state)
+    if left is None or left>0:
+        return False
+    halted=autogate.halt(state,{"reason":"time_limit",
+                                "limit_minutes":state["project"]["limits"]["max_task_minutes"]})
+    audit_event(audit,"halt","harness",halted)
+    return True
+
+
 def reject_reply(state, choice, body, output, finalize, limit, audit):
     """Record a reply that was cut off or had no tool call, tell Qwen, and count it as a step without
     progress. Pauses with model_reply_invalid after INVALID_REPLY_LIMIT in a row. Returns a halt
@@ -538,7 +550,10 @@ def run(args):
             raise ValueError("--verify requires --resume and an operator acceptance suite")
         checks=acceptance_checks(files,state.get("criteria",[]))
         gate=autogate.status(files,state)
-        passed=all(item["passed"] for item in checks) and (gate is None or gate["accepted"])
+        # A halted task (protected tests or settings changed, limits reached) is never verified,
+        # even if an earlier result for the same writable bytes passed.
+        passed=(all(item["passed"] for item in checks) and (gate is None or gate["accepted"])
+                and not state.get("halted"))
         if args.accept_behavior:
             if not gate or not passed:
                 raise ValueError("Operator acceptance requires a passing behavior result and all configured checks")
@@ -610,6 +625,8 @@ def run(args):
         if time.monotonic()>=deadline:
             state["pause_reason"]="time_budget"
             break
+        if task_time_up(state,audit):
+            break
         conversation=messages(state,args.finalize)
         tokens=count_tokens(conversation,tools)
         # Compact on token volume only; --compact-every (0 = off, the default) adds a message-count trigger.
@@ -626,6 +643,12 @@ def run(args):
         if remaining<=0:
             state["pause_reason"]="time_budget"
             break
+        # Inference may not run past the task's own time limit either.
+        task_left=autogate.task_remaining(state)
+        if task_left is not None:
+            remaining=min(remaining,task_left)
+            if remaining<=0 and task_time_up(state,audit):
+                break
         try:
             with open_request("/v1/chat/completions",{"model":props["model_alias"],"messages":conversation,
                 "tools":tools,"tool_choice":"required","temperature":0,"max_tokens":output,
@@ -633,7 +656,11 @@ def run(args):
                 body=json.load(response)
                 choice=body["choices"][0]
         except TimeoutError:
-            state["pause_reason"]="time_budget"
+            if not task_time_up(state,audit):
+                state["pause_reason"]="time_budget"
+            break
+        if task_time_up(state,audit):
+            # The reply arrived after the task limit: do not run its tool call.
             break
         if time.monotonic()>=deadline:
             state["pause_reason"]="time_budget"

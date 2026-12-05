@@ -113,6 +113,15 @@ def configure(files, state, checkpoint, settings):
     atomic_write(baseline_path(checkpoint), json.dumps(texts, ensure_ascii=False).encode())
 
 
+def task_remaining(state):
+    """Seconds left under [limits] max_task_minutes, or None when the task has no such limit."""
+    meta = state.get("project") or {}
+    limits = meta.get("limits")
+    if not limits or "started_at" not in meta:
+        return None
+    return meta["started_at"] + limits["max_task_minutes"] * 60 - time.time()
+
+
 def guard(files, state):
     """Return a halt reason when settings, protected files or out-of-scope files changed."""
     meta = state.get("project")
@@ -123,9 +132,9 @@ def guard(files, state):
             return {"reason": "config_changed", "path": meta["path"]}
     except OSError:
         return {"reason": "config_changed", "path": meta["path"], "error": "unreadable"}
-    limits = meta.get("limits")
-    if limits and time.time() - meta["started_at"] > limits["max_task_minutes"] * 60:
-        return {"reason": "time_limit", "limit_minutes": limits["max_task_minutes"]}
+    left = task_remaining(state)
+    if left is not None and left <= 0:
+        return {"reason": "time_limit", "limit_minutes": meta["limits"]["max_task_minutes"]}
     entries = manifest(files.root)
     now = protected_manifest(entries, meta["protected_patterns"])
     if now != meta["protected"]:
@@ -192,19 +201,28 @@ def _execute(argv, cwd, timeout, checkpoint=None):
     start = time.monotonic()
     process = procs.popen(argv, cwd=cwd, env=_environment(), stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **options)
+    # The gate runs in its own process group / session; record it so task_stop(now) can end it
+    # even after the runner that started it has been killed.
+    marker = jobs.gate_path(checkpoint) if checkpoint else None
+    if marker:
+        atomic_write(marker, json.dumps(jobs.identity(process.pid)).encode())
     deadline = start + timeout
     timed_out = stopped = False
-    while True:
-        try:
-            output, _ = process.communicate(timeout=min(0.5, max(deadline - time.monotonic(), 0.01)))
-            break
-        except subprocess.TimeoutExpired:
-            stopped = bool(checkpoint and jobs.stop_requested(checkpoint))
-            timed_out = time.monotonic() >= deadline
-            if stopped or timed_out:
-                jobs.kill_tree(process.pid)
-                output, _ = process.communicate()
+    try:
+        while True:
+            try:
+                output, _ = process.communicate(timeout=min(0.5, max(deadline - time.monotonic(), 0.01)))
                 break
+            except subprocess.TimeoutExpired:
+                stopped = bool(checkpoint and jobs.stop_requested(checkpoint))
+                timed_out = time.monotonic() >= deadline
+                if stopped or timed_out:
+                    jobs.kill_tree(process.pid)
+                    output, _ = process.communicate()
+                    break
+    finally:
+        if marker:
+            marker.unlink(missing_ok=True)
     return {"exit_code": process.returncode, "timed_out": timed_out, "stopped": stopped,
             "output": output.decode("utf-8", errors="replace"),
             "duration_ms": round((time.monotonic() - start) * 1000)}

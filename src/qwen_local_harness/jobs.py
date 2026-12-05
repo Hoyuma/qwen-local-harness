@@ -137,14 +137,79 @@ def stop_requested(checkpoint):
     return _read(stop_path(checkpoint)) if stop_path(checkpoint).exists() else None
 
 
+def process_table():
+    """POSIX: {pid: (ppid, pgid)} for every process, from ps (Linux and macOS)."""
+    result = procs.run(["ps", "-A", "-o", "pid=,ppid=,pgid="], capture_output=True, text=True, check=False)
+    table = {}
+    for line in result.stdout.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and all(part.isdigit() for part in parts):
+            pid, ppid, pgid = map(int, parts)
+            table[pid] = (ppid, pgid)
+    return table
+
+
+def tree_targets(pid, table):
+    """The process, its descendants, and the process groups led by any of them.
+    A child started in its own session (the gate) leads its own group, so it is found here even
+    though killing the parent's group would miss it."""
+    children = {}
+    for child, (parent, _) in table.items():
+        children.setdefault(parent, []).append(child)
+    tree = [pid]
+    for current in tree:
+        tree.extend(child for child in sorted(children.get(current, [])) if child not in tree)
+    groups = sorted({member for member in tree if member in table and table[member][1] == member})
+    return tree, groups
+
+
 def kill_tree(pid):
     if os.name == "nt":
         procs.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, check=False)
-    else:
+        return
+    table = process_table()
+    if pid not in table:
         try:
-            os.killpg(pid, signal.SIGKILL)
+            table[pid] = (0, os.getpgid(pid))
+        except (ProcessLookupError, PermissionError):
+            return
+    tree, groups = tree_targets(pid, table)
+    own = os.getpgrp()
+    for group in groups:
+        if group != own:
+            try:
+                os.killpg(group, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+    # A process that does not lead its group (an adopted server) is killed by PID.
+    for member in tree:
+        try:
+            os.kill(member, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass
+
+
+def gate_path(checkpoint):
+    """Identity of a running gate command, so a hard stop can end it even if its runner is gone."""
+    return Path(checkpoint).with_name("gate.proc")
+
+
+def stop_now(run_dir, holder, wait=5.0):
+    """Kill the job's runner tree, then any gate it started, and wait until both are gone.
+    Returns the identities still alive (empty when everything stopped)."""
+    kill_tree(holder["pid"])
+    gate_file = gate_path(Path(run_dir) / "checkpoint.json")
+    gate = _read(gate_file)
+    if gate and alive(gate):
+        kill_tree(gate["pid"])
+    deadline = time.monotonic() + wait
+    left = [owner for owner in (holder, gate) if owner and alive(owner)]
+    while left and time.monotonic() < deadline:
+        time.sleep(0.05)
+        left = [owner for owner in left if alive(owner)]
+    if gate and not alive(gate):
+        gate_file.unlink(missing_ok=True)
+    return left
 
 
 # --- job files ----------------------------------------------------------------------------
