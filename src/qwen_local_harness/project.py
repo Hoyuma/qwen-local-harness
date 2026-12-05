@@ -3,6 +3,7 @@ import fnmatch
 import tomllib
 from pathlib import Path
 
+from . import tiers
 from .workspace import digest
 
 AUTONOMY = ("manual", "auto-until-pr", "full-auto")
@@ -34,7 +35,7 @@ def load(path, workspace):
         raise ValueError("Keep the project settings outside the delegated workspace")
     data = path.read_bytes()
     document = tomllib.loads(data.decode("utf-8-sig"))
-    unknown = set(document) - {"autonomy", "write", "gate", "review", "limits", "runtime"}
+    unknown = set(document) - {"autonomy", "write", "gate", "review", "limits", "runtime", "agent"}
     if unknown:
         raise ValueError("Unknown project settings: " + ", ".join(sorted(unknown)))
     autonomy = document.get("autonomy", "manual")
@@ -79,6 +80,12 @@ def load(path, workspace):
     if autonomy != "manual":
         settings["command"] = _strings(gate.get("command"), "gate.command", 1, 32)
     settings["runtime"] = runtime_allowance(document.get("runtime", {}))
+    agent = document.get("agent", {})
+    if not isinstance(agent, dict) or set(agent) - {"mode"}:
+        raise ValueError("agent takes only mode")
+    if agent.get("mode", "auto") not in tiers.MODES:
+        raise ValueError("agent.mode must be one of " + ", ".join(tiers.MODES))
+    settings["agent"] = {"mode": agent.get("mode", "auto")}
     return settings
 
 

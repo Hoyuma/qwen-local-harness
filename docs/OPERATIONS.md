@@ -52,6 +52,15 @@
   - 監査ログには、該当した引数の名前（`misparsed`）と、生の arguments（先頭 2,000 文字）を残します。
   - Qwen には「空の文字列を送らないこと。edit_file で削除するときは、前後の 1 行を old と new の両方に含め、new を空にしないこと」と伝えます。指示文と edit_file の説明にも同じことを書いてあります。`run_reviewed_command` の python_version は、path を省略して呼べます。
   - 副作用：これらの書式を中身に含むファイル（llama.cpp のパーサーやそのテストなど）は、Qwen が編集できません。この検出は設定では切れません。
+- 段（light と deliberate）：タスクの初めに、ハーネスが規則で決めます。
+  - `qwen-project.toml` の `[agent] mode`（`auto` | `light` | `deliberate`、既定 `auto`）で人が指定すると、その段に固定します。合図があっても上げません（light に固定すると、段がなかったときと同じ動きです）。
+  - `auto` のときは、write.paths が 3 件以上か、まだない書き込み先（作るファイル）があれば deliberate、それ以外は light です。
+  - deliberate で始まるタスクは、最初に `update_plan` を求めます。
+  - 作業中の合図：テストの失敗（`run_tests` かゲート）、reject、同じエラーの 2 回目（警告と同じ条件）、進展のないステップの警告、やり直し（同じパスへの 5 回目の書き込み、または前の版に戻した書き込み）、受け付けなかった応答（続けての 1 回目）、`update_plan` で確かめていない仮定を出したままの書き込み（light のとき）、圧縮（deliberate のときだけ）。
+  - 合図があると、light は deliberate に上がります（監査ログの `tier_change`）。そして履歴の末尾に見直しの通知を足し（`plan_review_required`）、`update_plan` が来るまで、ほかの道具はエラーで返します。このエラーは同じエラーの数に入れず、進展のないステップとして数えます。
+  - 同じ種類の合図で 2 回見直したあと、その合図がまた出たら `halted: needs_guidance` で止めます。止めるときは、計画を添えます。圧縮と deliberate の開始は、この数に入れません。
+  - finalize では見直しを求めません。
+  - `job_status` の `progress.tier` に今の段を出します。
 - finalize でも道具の一覧は変えません（プロンプトのキャッシュを生かすため）。`finish_task` 以外の呼び出しはエラーとして返します。指示文で要約を 600 文字以内に求めます。テストの結果は、先頭のメッセージには埋め込まず、ゲートの実行後に履歴の末尾へ追記します（`Test outcome (harness record ...)`、manual では `Operator outcome`）。そのため、ゲートの前後でプロンプトの先頭がそろい、キャッシュが効きます。圧縮のスナップショットには、最新の結果を載せます。reject したときのレビューの理由も、次の実行の初めに、テストの結果のあとへ 1 回だけ追記します（`Reviewer feedback on the previous candidate (harness record; ...)`）。approve しても消さないので、reject と approve の前後でもプロンプトの先頭は変わりません。スナップショットには、最後のレビューが reject のときだけ、その理由を載せます。
 
 <a id="demo-approval"></a>
@@ -101,6 +110,8 @@ max_runs = 3                      # 1〜8
 protected = ["tests/**"]          # 書き込み先と重ねられない
 [review]
 max_rejects = 2                   # 0〜8
+[agent]
+mode = "auto"                     # auto | light | deliberate（段の固定）
 [limits]
 self_test_runs = 6                # Qwen の run_tests の回数（0〜20、0 で一覧から外す）
 self_test_timeout_seconds = 120   # run_tests の時間の上限（gate の timeout_seconds を超えない）

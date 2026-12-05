@@ -102,6 +102,7 @@ def configure(files, state, checkpoint, settings):
         "protected_patterns": settings["protected"], "baseline": entries,
         "max_rejects": settings["max_rejects"], "rejects": 0,
         "limits": settings["limits"], "started_at": time.time(),
+        "agent": settings.get("agent", {"mode": "auto"}),
     }
     state["reviews"] = []
     texts = {}

@@ -83,7 +83,7 @@ def last_action(audit):
 
 def progress(job):
     now=time.time()
-    steps=None
+    steps=tier=None
     touched=[job.get("started_at") or job["created_at"]]
     launch=jobs.read_job(Path(job["path"]).with_suffix(".launch")) if job.get("path") else None
     if not job.get("checkpoint"):
@@ -92,7 +92,8 @@ def progress(job):
     state=Path(job["checkpoint"])
     audit=state.with_suffix(".audit.jsonl")
     try:
-        steps=json.loads(state.read_bytes())["steps"]
+        saved=json.loads(state.read_bytes())
+        steps,tier=saved["steps"],saved.get("tier")
     except (OSError,ValueError,KeyError):
         pass
     for path in (state,audit):
@@ -103,7 +104,7 @@ def progress(job):
     return {"steps":steps,"step_limit":(job.get("steps_at_start") or 0)+job["steps"] if job.get("uses_model") else None,
             "last_action":last_action(audit),"elapsed_seconds":round(now-job["created_at"],1),
             "seconds_since_progress":round(now-max(touched),1),
-            "host_detached":(launch or {}).get("breakaway")}
+            "host_detached":(launch or {}).get("breakaway"),"tier":tier}
 
 
 def view(job):
