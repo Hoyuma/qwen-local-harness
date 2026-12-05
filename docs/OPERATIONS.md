@@ -17,7 +17,8 @@
 | Playwright | MCP `verify_browser_fixture`。外部通信を止めた専用HTMLで表示の読み取り、ボタンクリック、動的な値の提出を試す |
 | 失敗を見て修正する | MCP `verify_repair_fixture` は固定CPython算術。実プロジェクトではQwenの `request_behavior`、操作者のテスト・結果登録・再開 |
 | 自動関門 | MCP `run_gate(task_id)`、`submit_review(task_id, sha256, verdict, reasons, scope_checked)`。[自動関門](#auto-gate)を参照 |
-| 進行状態を記録 | Qwenの `save_progress` と `finish_task`、操作者の `--verify` と `--accept-behavior` |
+| 進行状態を記録 | Qwenの `update_plan` と `finish_task`、操作者の `--verify` と `--accept-behavior` |
+| 計画 | `update_plan(goal, steps, next, assumptions?, evidence?)`。goal は完了の条件（300 文字まで）、steps は `{text, status: todo|doing|done}` を 12 件まで、next は次の一手（200 文字まで）、assumptions は `{text, verified}` を 6 件まで、evidence は確かめた根拠を 6 件まで。全体は JSON で 1,600 文字（約 400 トークン）まで。最新の計画は `checkpoint.json` の `plan` に残り、圧縮のスナップショットに載る。`save_progress` の代わり（古いチェックポイントのメモは今までどおりスナップショットに出す） |
 
 未知のリポジトリは専用の作業コピーへ入れます。編集対象は `--write-path` またはMCPの `QWEN_AGENT_WRITE_PATHS` に相対パスで指定し、MCPの未指定時は読み取り専用です。CLIは `--read-only` か書き込み先を明示して使います。モデルが提案したコマンドは人が確認して、必要なテストだけを別のシェルで実行します。Playwrightの現行対象は固定フィクスチャ、検索の現行対象は指定された公開Issueです。
 
@@ -31,7 +32,7 @@
 - 圧縮で残す状態は、圧縮した時点で固定します。次の圧縮まで同じ文面なので、その後のステップでもプロンプトの先頭が変わらず、llama.cpp のキャッシュが効きます。残す状態の中身は次のとおりです。
   - 済んだ変更：ファイルごとの要約（例：`"qty": 5 → "qty": 6`。1 件 200 文字まで、64 件まで）
   - write.paths のうち、まだ変えていないファイル（64 件まで）
-  - `save_progress` のメモ
+  - `update_plan` の最新の計画（古いチェックポイントでは `save_progress` のメモ）
   - 最近の道具の結果
   - 全体は 2,000 トークンまでです。超えたら、道具の結果、要約の長さ（80 文字）、パスだけ、の順に削ります。
   - 記録はチェックポイントの `progress`（変更、読んだパス）と `snapshot` に残り、停止と再開の後も消えません。

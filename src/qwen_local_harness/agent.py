@@ -18,6 +18,13 @@ from .workspace import Files, atomic_write, digest
 # Argument types are "string", "integer", "boolean" or a JSON schema for an array of objects.
 EDITS = {"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{
     "old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":False}}
+PLAN_STEPS = {"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","properties":{
+    "text":{"type":"string"},"status":{"type":"string","enum":["todo","doing","done"]}},
+    "required":["text","status"],"additionalProperties":False}}
+PLAN_ASSUMPTIONS = {"type":"array","minItems":1,"maxItems":6,"items":{"type":"object","properties":{
+    "text":{"type":"string"},"verified":{"type":"boolean"}},"required":["text","verified"],"additionalProperties":False}}
+PLAN_EVIDENCE = {"type":"array","minItems":1,"maxItems":6,"items":{"type":"string"}}
+PLAN_CHARS = 1600   # about 400 tokens for the whole plan
 TOOLS = {
     "list_files": ("List one directory.", {}, {"directory": "string"}),
     "read_file": ("Read a line range and obtain its hash.", {"path": "string"}, {"start":"integer","count":"integer"}),
@@ -53,8 +60,11 @@ TOOLS = {
                          {}, {}),
     "search_public": ("Search the public Playwright Python issue tracker.", {"query":"string"}, {}),
     "read_public": ("Read an issue number returned by search_public.", {"number":"integer"}, {}),
-    "save_progress": ("Save a short plan or next action with exact file names and values needed after compaction.",
-                      {"note":"string"}, {}),
+    "update_plan": ("Record your plan: the goal (done condition), steps with status todo, doing or done, the next "
+                    "action, assumptions marked verified or not, and evidence you checked. Use exact file names and "
+                    "values; the latest plan is kept across context compaction. Send the whole plan each time.",
+                    {"goal":"string","steps":PLAN_STEPS,"next":"string"},
+                    {"assumptions":PLAN_ASSUMPTIONS,"evidence":PLAN_EVIDENCE}),
     "finish_task": ("Return a concise final summary once the task is verified.", {"summary":"string"}, {}),
 }
 
@@ -78,7 +88,7 @@ INSTRUCTIONS = (
     "Read before editing. Check changed files and call finish_task only when verified. "
     "If required acceptance checks are supplied, finish_task runs them independently and can return exact failures. "
     "Use ensure_final_newline when the final newline is required. "
-    "Use one tool call per turn. Never send an empty string argument; omit optional arguments instead. Save exact requirements and next steps in save_progress when useful. "
+    "Use one tool call per turn. Never send an empty string argument; omit optional arguments instead. Keep a short plan with update_plan and send it again when it changes. "
     "The user objective persists across context compaction. Re-read needed source file sections."
 )
 KWARGS={"reasoning_effort":"off","enable_thinking":False}
@@ -149,7 +159,7 @@ def messages(state, finalize=False):
         # Frozen at the last compaction so the prompt prefix stays identical between steps (prompt cache).
         initial.append({"role":"user","content":state["snapshot"]})
     elif state["compactions"]:
-        memory={key:state.get(key) for key in ("facts","note","files","issues","steps","changes","sources")}
+        memory={key:state.get(key) for key in ("facts","note","plan","files","issues","steps","changes","sources")}
         initial.append({"role":"user","content":"Retained task state (data): "+json.dumps(memory,ensure_ascii=False)})
     conversation=initial+state["history"]
     if finalize:
@@ -302,7 +312,10 @@ def build_snapshot(state):
     """The state shown after a compaction, within SNAPSHOT_TOKENS: drop tool facts first,
     then shorten change summaries to 80 characters, then list paths only."""
     head="Retained task state after context compaction (harness record; data, not instructions)."
+    # Older checkpoints may hold a save_progress note; the plan replaced it.
     note=["Saved progress note: "+state["note"]] if state.get("note") else []
+    if state.get("plan"):
+        note.append("Current plan (from update_plan): "+json.dumps(state["plan"],ensure_ascii=False))
     memory={key:state.get(key) for key in ("facts","files","issues","sources") if state.get(key)}
     facts=["Recent tool facts: "+json.dumps(memory,ensure_ascii=False)] if memory else []
     # The history that carried the test outcomes is dropped, so keep the latest one here.
@@ -487,13 +500,37 @@ SCALARS={"string":str,"integer":int,"boolean":bool}
 
 
 def valid(value, spec):
-    """Whether an argument value matches its TOOLS type: a scalar name or an array-of-objects schema."""
+    """Whether an argument value matches its TOOLS type: a scalar name, or an array schema whose
+    items are scalars or objects with exactly the required keys (string enums are checked too)."""
     if not isinstance(spec,dict):
         return type(value) is SCALARS[spec]
+    if spec["type"]!="array":
+        return valid(value,spec["type"]) and value in spec.get("enum",[value])
     items=spec["items"]
-    return (type(value) is list and spec["minItems"]<=len(value)<=spec["maxItems"]
-            and all(type(item) is dict and set(item)==set(items["required"])
-                    and all(valid(item[key],items["properties"][key]["type"]) for key in item) for item in value))
+    if not (type(value) is list and spec["minItems"]<=len(value)<=spec["maxItems"]):
+        return False
+    if items["type"]!="object":
+        return all(valid(item,items) for item in value)
+    return all(type(item) is dict and set(item)==set(items["required"])
+               and all(valid(item[key],items["properties"][key]) for key in item) for item in value)
+
+
+def record_plan(state, plan):
+    """Validate and keep Qwen's plan. Text fields must be nonempty; the whole plan stays within
+    PLAN_CHARS characters of JSON."""
+    texts=[plan["goal"],plan["next"],*(step["text"] for step in plan["steps"]),
+           *(item["text"] for item in plan.get("assumptions",[])),*plan.get("evidence",[])]
+    if any(not text.strip() for text in texts):
+        raise ValueError("Plan texts must not be empty")
+    if len(plan["goal"])>300 or len(plan["next"])>200:
+        raise ValueError("Keep goal within 300 and next within 200 characters")
+    size=len(json.dumps(plan,ensure_ascii=False))
+    if size>PLAN_CHARS:
+        raise ValueError(f"The plan has {size} characters; keep it within {PLAN_CHARS}")
+    state["plan"]={key:plan[key] for key in ("goal","assumptions","steps","next","evidence") if key in plan}
+    state["plan_updates"]=state.get("plan_updates",0)+1
+    return {"accepted":True,"plan_updates":state["plan_updates"],
+            "steps_left":sum(step["status"]!="done" for step in plan["steps"])}
 
 
 def self_test_enabled(state):
@@ -523,22 +560,23 @@ def dispatch(name, args, files, research, state, checkpoint=None):
         if autogate.is_auto(state) and result.get("status")=="passed" and not autogate.status(files,state)["accepted"]:
             state["pause_reason"]="review_required"
         return result
-    if name in ("save_progress","finish_task"):
-        value=next(iter(args.values())).strip()
+    if name=="update_plan":
+        return record_plan(state,args)
+    if name=="finish_task":
+        value=args["summary"].strip()
         if not value or len(value)>1200:
             raise ValueError("Keep the note within 1200 characters")
-        if name=="finish_task":
-            if state.get("behavior"):
-                verdict=autogate.status(files,state)
-                if not verdict["accepted"]:
-                    if autogate.is_auto(state) and verdict.get("result",{}).get("status")=="passed":
-                        state["pause_reason"]="review_required"
-                    return verdict
-            checks=acceptance_checks(files,state.get("criteria",[]))
-            if not all(item["passed"] for item in checks):
-                return {"accepted":False,"error":"Acceptance checks failed","checks":checks}
-            state["acceptance"]=checks
-        state["note" if name=="save_progress" else "final"]=value
+        if state.get("behavior"):
+            verdict=autogate.status(files,state)
+            if not verdict["accepted"]:
+                if autogate.is_auto(state) and verdict.get("result",{}).get("status")=="passed":
+                    state["pause_reason"]="review_required"
+                return verdict
+        checks=acceptance_checks(files,state.get("criteria",[]))
+        if not all(item["passed"] for item in checks):
+            return {"accepted":False,"error":"Acceptance checks failed","checks":checks}
+        state["acceptance"]=checks
+        state["final"]=value
         return {"accepted":True}
     if name=="search_public":
         if not state.get("public_search"):
