@@ -1,5 +1,6 @@
 """Operator-written project settings (qwen-project.toml) for the automatic gate."""
 import fnmatch
+import re
 import tomllib
 from pathlib import Path
 
@@ -10,6 +11,8 @@ AUTONOMY = ("manual", "auto-until-pr", "full-auto")
 PARSERS = ("unittest", "pytest", "exit_code")
 RUNTIME_KEYS = ("ctx", "batch", "ubatch", "n_cpu_moe", "parallel")
 SELF_TEST_RUNS = 6
+SCHEMAS = (1,)           # settings file versions this harness reads; a missing schema means 1
+RESERVED_BRANCHES = ("main", "master")
 MAX_GATE_SECONDS = 3600  # Gate runs are background jobs, so they are no longer bound by the MCP timeout.
 
 
@@ -35,9 +38,17 @@ def load(path, workspace):
         raise ValueError("Keep the project settings outside the delegated workspace")
     data = path.read_bytes()
     document = tomllib.loads(data.decode("utf-8-sig"))
-    unknown = set(document) - {"autonomy", "write", "gate", "review", "limits", "runtime", "agent"}
+    if "draft" in document:
+        raise ValueError("This is a draft (draft = true): a person reviews it, saves it as qwen-project.toml "
+                         "and deletes the draft line")
+    unknown = set(document) - {"schema", "autonomy", "project", "write", "gate", "review", "limits", "runtime",
+                               "agent"}
     if unknown:
         raise ValueError("Unknown project settings: " + ", ".join(sorted(unknown)))
+    schema = document.get("schema", 1)
+    if type(schema) is not int or schema not in SCHEMAS:
+        raise ValueError(f"schema {schema!r} is not supported; this harness reads schema "
+                         + ", ".join(map(str, SCHEMAS)))
     autonomy = document.get("autonomy", "manual")
     if autonomy not in AUTONOMY:
         raise ValueError("autonomy must be one of " + ", ".join(AUTONOMY))
@@ -47,6 +58,8 @@ def load(path, workspace):
     limits = document.get("limits", {})
     if not all(isinstance(table, dict) for table in (write, gate, review, limits)):
         raise ValueError("write, gate, review and limits must be tables")
+    if set(write) - {"paths"}:
+        raise ValueError("[write] accepts paths" + (" (write.patterns is not available yet)" if "patterns" in write else ""))
     paths = _strings(write.get("paths"), "write.paths", 1, 64)
     if len({item.casefold() for item in paths}) != len(paths):
         raise ValueError("write.paths must be distinct")
@@ -57,6 +70,7 @@ def load(path, workspace):
     settings = {
         "path": str(path),
         "sha256": digest(data),
+        "schema": schema,
         "autonomy": autonomy,
         "write_paths": paths,
         "protected": protected,
@@ -80,6 +94,8 @@ def load(path, workspace):
     if autonomy != "manual":
         settings["command"] = _strings(gate.get("command"), "gate.command", 1, 32)
     settings["runtime"] = runtime_allowance(document.get("runtime", {}))
+    if "project" in document:
+        settings["project"] = project_table(document["project"])
     agent = document.get("agent", {})
     if not isinstance(agent, dict) or set(agent) - {"mode", "think_steps"}:
         raise ValueError("agent takes only mode and think_steps")
@@ -90,6 +106,22 @@ def load(path, workspace):
     settings["agent"] = {"mode": agent.get("mode", "auto"),
                          "think_steps": _integer(agent, "think_steps", 0, 12, tiers.THINK_STEPS)}
     return settings
+
+
+def project_table(table):
+    """[project]: where the clone came from (project_prepare compares it with its record)."""
+    if not isinstance(table, dict) or set(table) - {"name", "source", "base", "branch_prefix"}:
+        raise ValueError("[project] accepts name, source, base and branch_prefix")
+    if not all(isinstance(value, str) and value.strip() and len(value) <= 400 for value in table.values()):
+        raise ValueError("[project] values must be nonempty strings")
+    source = table.get("source", "")
+    if re.match(r"^[a-z][a-z0-9+.-]*://", source) or re.match(r"^[^/\\]+@[^:]+:", source):
+        raise ValueError("project.source must be a local path")
+    prefix = table.get("branch_prefix", "qwen/")
+    if (prefix.rstrip("/") in (*RESERVED_BRANCHES, table.get("base")) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._/-]*", prefix)
+            or ".." in prefix):
+        raise ValueError("project.branch_prefix must be a branch name prefix other than main, master or the base")
+    return {**table, "branch_prefix": prefix}
 
 
 def runtime_allowance(table):
