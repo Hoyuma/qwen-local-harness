@@ -7,7 +7,9 @@
 | エンジン・モデル・コンテキストを確認 | MCP `status` |
 | テキストだけの提案 | MCP `propose(task)` または `qwen_local_harness.qwen_propose` |
 | 作業を開始・再開・確認 | MCP `run_workspace_task(task, steps)`、`resume_workspace_task(task_id, steps, finalize)`、`workspace_task_status(task_id)`。操作する呼び出しの既定は3ステップ |
-| ファイルを扱う | Qwenの `list_files`、`read_file`、`find_text`、`create_file`、`make_directory`、`edit_file`、`ensure_final_newline`、`list_changes` |
+| ファイルを扱う | Qwenの `list_files`、`read_file`、`find_text`、`create_file`、`make_directory`、`edit_file`、`edit_file_multi`、`ensure_final_newline`、`list_changes` |
+| 複数か所の編集 | `edit_file_multi(path, expected_sha256, edits)` は 1 つのファイルの最大 8 か所を 1 回で書き換える。どの `old` も 1 回だけ現れ、互いに重ならないときだけ書き、1 件でも満たさなければ何も書かない。差分は 1 つにまとめて返す |
+| 検索 | `find_text` は文字列のほかに、`regex=true` で Python の正規表現、`glob`（ファイル名、例 `*.py`）、`offset`（続きの取得、`next_offset` を返す）。1 回 20 件、200 ファイルまで。正規表現は子プロセスで 3 秒まで、各行の先頭 2,000 文字だけを調べる |
 | ファイルの検査 | Qwenの `check_file` はJSON・Python構文・SHA-256。`assert_text` と `assert_json_value` は独立条件にも指定可能 |
 | 固定コマンド | Qwenの `run_reviewed_command` は `python_version`（path なし）と `json_validate`。引数は定義済み項目だけ |
 | Gitの確認 | `--allow-git-review` で `git_review` を有効化。状態、ステージ済み・未ステージ差分の照会 |

@@ -133,7 +133,7 @@ def view(job):
         with state.with_suffix(".audit.jsonl").open(encoding="utf-8") as log:
             events=list(map(json.loads,log))
         edits=[event["result"]["diff"] for event in events
-               if event.get("name")=="edit_file" and isinstance(event.get("result"),dict)
+               if event.get("name") in ("edit_file","edit_file_multi") and isinstance(event.get("result"),dict)
                and event["result"].get("diff")]
         response["review_diffs"]=[diff[:1500] for diff in edits[-3:]]
         response["review_checks"]=[

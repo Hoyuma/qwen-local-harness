@@ -15,15 +15,24 @@ from .qwen_propose import open_request, request
 from .research import Workspace as PublicResearch
 from .workspace import Files, atomic_write, digest
 
+# Argument types are "string", "integer", "boolean" or a JSON schema for an array of objects.
+EDITS = {"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{
+    "old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":False}}
 TOOLS = {
     "list_files": ("List one directory.", {}, {"directory": "string"}),
     "read_file": ("Read a line range and obtain its hash.", {"path": "string"}, {"start":"integer","count":"integer"}),
-    "find_text": ("Find literal text in the workspace.", {"query":"string"}, {"directory":"string"}),
+    "find_text": ("Find text in the workspace: a literal string, or a Python regular expression with regex=true. "
+                  "glob filters file names (e.g. *.py). Returns 20 matches; pass next_offset as offset for more.",
+                  {"query":"string"}, {"directory":"string","regex":"boolean","glob":"string","offset":"integer"}),
     "create_file": ("Create a new UTF-8 file. Existing paths are rejected.", {"path":"string","text":"string"}, {}),
     "make_directory": ("Create one directory, with an existing parent.", {"path":"string"}, {}),
     "edit_file": ("Replace one unique span using the SHA-256 obtained from read_file. Returns a unified diff. "
                   "To delete text, keep a neighbouring line in both old and new so that new is never empty.",
                   {"path":"string","expected_sha256":"string","old":"string","new":"string"}, {}),
+    "edit_file_multi": ("Replace up to 8 unique, non-overlapping spans of one file in one write, using the SHA-256 "
+                        "from read_file. If any old text is missing, repeated or overlaps another, nothing is written. "
+                        "Returns one unified diff.",
+                        {"path":"string","expected_sha256":"string","edits":EDITS}, {}),
     "check_file": ("Run a reviewed check: json, python_syntax or sha256. Python code is parsed without execution.",
                    {"path":"string","check":"string"}, {}),
     "list_changes": ("List edits and creations already recorded by this task.", {}, {}),
@@ -50,7 +59,8 @@ TOOLS = {
 def schema(public_search, git_review, behavior_enabled=False):
     return [
         {"type":"function","function":{"name":name,"description":description,"parameters":{
-            "type":"object", "properties":{key:{"type":value} for key,value in (required|optional).items()},
+            "type":"object", "properties":{key:value if isinstance(value,dict) else {"type":value}
+                                        for key,value in (required|optional).items()},
             "required":list(required),"additionalProperties":False}}}
         for name,(description,required,optional) in TOOLS.items()
         if (public_search or name not in ("search_public","read_public"))
@@ -72,7 +82,7 @@ MAX_OUTPUT=640
 FINALIZE_OUTPUT=1024     # the finish summary can list every changed file
 SUMMARY_LIMIT=600        # characters asked for in the finish summary
 INVALID_REPLY_LIMIT=2    # consecutive rejected replies (cut off, call-less or misparsed) before pausing
-WRITE_TOOLS=("create_file","make_directory","edit_file","ensure_final_newline")
+WRITE_TOOLS=("create_file","make_directory","edit_file","edit_file_multi","ensure_final_newline")
 READ_TOOLS=("read_file","list_files")
 # Tool-call markup inside an argument value: the server misparsed the call (llama.cpp issue #33752).
 TOOL_MARKUP=re.compile(r"</(?:parameter|function)>|<(?:parameter|function)=")
@@ -403,7 +413,12 @@ def misparsed_arguments(call):
         return []
     if not isinstance(arguments,dict):
         return []
-    return sorted(key for key,value in arguments.items() if isinstance(value,str) and TOOL_MARKUP.search(value))
+    def marked(value):  # strings nested in arrays and objects (edit_file_multi's edits) count too
+        if isinstance(value,str):
+            return bool(TOOL_MARKUP.search(value))
+        items=value.values() if isinstance(value,dict) else value if isinstance(value,list) else ()
+        return any(marked(item) for item in items)
+    return sorted(key for key,value in arguments.items() if marked(value))
 
 
 def reject_reply(state, choice, body, output, finalize, limit, audit, misparsed=()):
@@ -464,6 +479,19 @@ def finalize_refusal(files, state):
     return {"status":"finalize_refused","checks":checks}
 
 
+SCALARS={"string":str,"integer":int,"boolean":bool}
+
+
+def valid(value, spec):
+    """Whether an argument value matches its TOOLS type: a scalar name or an array-of-objects schema."""
+    if not isinstance(spec,dict):
+        return type(value) is SCALARS[spec]
+    items=spec["items"]
+    return (type(value) is list and spec["minItems"]<=len(value)<=spec["maxItems"]
+            and all(type(item) is dict and set(item)==set(items["required"])
+                    and all(valid(item[key],items["properties"][key]["type"]) for key in item) for item in value))
+
+
 def dispatch(name, args, files, research, state):
     if name not in TOOLS or not isinstance(args,dict):
         raise ValueError("Unknown tool or invalid arguments")
@@ -471,11 +499,10 @@ def dispatch(name, args, files, research, state):
     supplied=set(args)
     if not set(required)<=supplied<=set(required|optional):
         raise ValueError("Unexpected or missing tool arguments")
-    scalar={"string":str,"integer":int,"boolean":bool}
-    if any(type(value) is not scalar[(required|optional)[key]] for key,value in args.items()):
+    if not all(valid(value,(required|optional)[key]) for key,value in args.items()):
         raise ValueError("Wrong argument type")
     allowed_paths=state.get("write_paths")
-    if allowed_paths is not None and name in ("create_file","make_directory","edit_file","ensure_final_newline"):
+    if allowed_paths is not None and name in WRITE_TOOLS:
         if args["path"] not in allowed_paths:
             raise ValueError("Write path is outside the operator's allowlist")
     if name=="request_behavior":
@@ -801,7 +828,7 @@ def run(args):
                     "passed":result.get("passed")}
                 if len(state["files"])>32:
                     del state["files"][next(iter(state["files"]))]
-                if name in ("create_file","edit_file","ensure_final_newline"):
+                if name in ("create_file","edit_file","edit_file_multi","ensure_final_newline"):
                     state["changes"]=(state.get("changes",[])+[
                         {"path":result["path"],"tool":name,"sha256":result["sha256"],
                          "summary":edit_summary(name,arguments,result)}])[-16:]

@@ -1,6 +1,7 @@
 """Bounded file tools for an operator-selected, isolated workspace."""
 import ast
 import difflib
+import fnmatch
 import hashlib
 import json
 import os
@@ -19,6 +20,46 @@ LIMIT = 512_000  # whole-file cap; tool outputs stay windowed (read_file, find_t
 VISIBLE = {".py", ".rs", ".js", ".ts", ".md", ".txt", ".json", ".toml", ".csv", ".css", ".html", ".yaml", ".yml"}
 COMPONENT = re.compile(r'[^<>:"\\|?*\x00-\x1f\x7f]{1,100}')
 RESERVED = re.compile(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", re.I)
+
+
+SEARCH_FILES = 200        # files scanned by one find_text call
+SEARCH_CHARS = 8_000_000  # text scanned by one find_text call
+SEARCH_HITS = 20          # matches returned by one find_text call
+REGEX_LINE = 2000         # characters of each line a regular expression sees
+REGEX_SECONDS = 3         # Python's re has no time limit, so patterns run in a child process
+# The child reads {"pattern", "wanted", "files": [[path, text], ...]} and prints the matches.
+REGEX_CHILD = r"""
+import json, re, sys
+job = json.load(sys.stdin)
+pattern = re.compile(job["pattern"])
+hits = []
+for path, text in job["files"]:
+    for number, line in enumerate(text.splitlines(), 1):
+        if pattern.search(line[:%d]):
+            hits.append({"path": path, "line": number, "text": line[:260]})
+            if len(hits) == job["wanted"]:
+                break
+    if len(hits) == job["wanted"]:
+        break
+json.dump(hits, sys.stdout)
+""" % REGEX_LINE
+
+
+def regex_hits(pattern, files, wanted):
+    """Line matches of a regular expression, in file order, at most `wanted`, found by a child
+    process that is stopped after REGEX_SECONDS."""
+    job = json.dumps({"pattern": pattern, "wanted": wanted, "files": files}).encode()
+    try:
+        # A venv's python.exe on Windows is a launcher: stopping it would leave the real interpreter
+        # running the pattern, so start the base interpreter directly (no site packages are needed).
+        python = getattr(sys, "_base_executable", None) or sys.executable
+        result = procs.run([python, "-I", "-S", "-X", "utf8", "-c", REGEX_CHILD], input=job,
+                           capture_output=True, timeout=REGEX_SECONDS, check=False)
+    except subprocess.TimeoutExpired:
+        raise ValueError(f"The regular expression took longer than {REGEX_SECONDS} seconds; simplify it")
+    if result.returncode:
+        raise ValueError("The regular expression search failed")
+    return json.loads(result.stdout)
 
 
 def digest(data):
@@ -120,12 +161,9 @@ class Files:
                 "text": selection[:4800], "text_truncated": len(selection)>4800,
                 "ends_with_newline": data.endswith((b"\n",b"\r"))}
 
-    def find_text(self, query, directory="."):
-        if not query.strip() or len(query) > 160:
-            raise ValueError("Use a nonempty literal string")
-        start = self.path(directory, directory=True)
-        hits = []
-        scanned = 0
+    def searchable(self, start, pattern=""):
+        """(relative path, text) of the visible text files under start, in a fixed order; with
+        pattern, only files whose name matches it."""
         for current, folders, files in os.walk(start):
             allowed = []
             for name in sorted(folders):
@@ -136,20 +174,47 @@ class Files:
                     continue
             folders[:] = allowed
             for name in sorted(files):
+                if pattern and not fnmatch.fnmatchcase(name, pattern):
+                    continue
                 relative = (Path(current)/name).relative_to(self.root).as_posix()
                 try:
-                    text = self.read_bytes(self.path(relative)).decode("utf-8-sig")
+                    yield relative, self.read_bytes(self.path(relative)).decode("utf-8-sig")
                 except (ValueError, OSError):
                     continue
-                scanned += 1
-                for i,line in enumerate(text.splitlines(), 1):
-                    if query in line:
-                        hits.append({"path":relative,"line":i,"text":line[:260]})
-                        if len(hits) == 20:
-                            return {"matches":hits,"scanned":scanned,"limited":True}
-                if scanned >= 200:
-                    return {"matches":hits,"scanned":scanned,"limited":True}
-        return {"matches":hits,"scanned":scanned,"limited":False}
+
+    def find_text(self, query, directory=".", regex=False, glob="", offset=0):
+        """Find a literal string, or a regular expression with regex=true, in up to SEARCH_FILES
+        files (glob filters file names, e.g. *.py). Returns up to SEARCH_HITS matches after the
+        first `offset`, and next_offset when more matches follow."""
+        if not query.strip() or len(query) > 160:
+            raise ValueError("Use a nonempty search string of at most 160 characters")
+        if glob and (len(glob) > 60 or "/" in glob or "\\" in glob):
+            raise ValueError("glob matches file names only, e.g. *.py")
+        if not 0 <= offset <= 2000:
+            raise ValueError("offset must be between 0 and 2000")
+        if regex:
+            try:
+                re.compile(query)
+            except re.error as exc:
+                raise ValueError("Invalid regular expression: "+str(exc))
+        start = self.path(directory, directory=True)
+        files, scanned, size, truncated = [], 0, 0, False
+        for relative, text in self.searchable(start, glob):
+            if scanned == SEARCH_FILES or size + len(text) > SEARCH_CHARS:
+                truncated = True
+                break
+            files.append((relative, text))
+            scanned += 1
+            size += len(text)
+        wanted = offset + SEARCH_HITS + 1
+        hits = regex_hits(query, files, wanted) if regex else [
+            {"path": relative, "line": i, "text": line[:260]}
+            for relative, text in files for i, line in enumerate(text.splitlines(), 1) if query in line][:wanted]
+        result = {"matches": hits[offset:offset+SEARCH_HITS], "scanned": scanned,
+                  "limited": truncated or len(hits) == wanted}
+        if len(hits) == wanted:
+            result["next_offset"] = offset + SEARCH_HITS
+        return result
 
     def create_file(self, path, text):
         target = self.path(path)
@@ -184,6 +249,43 @@ class Files:
         diff = "".join(difflib.unified_diff(text.splitlines(True),updated.decode("utf-8-sig").splitlines(True),
                        fromfile=path,tofile=path))
         return {"path":path,"sha256":digest(updated),"diff":diff[:4000],"diff_truncated":len(diff)>4000}
+
+    def edit_file_multi(self, path, expected_sha256, edits):
+        """Replace up to 8 spans of one file in one write. Every old text must occur exactly once and
+        the spans must not overlap; otherwise nothing is written. Returns one unified diff."""
+        if not 1 <= len(edits) <= 8:
+            raise ValueError("Give 1 to 8 edits")
+        target = self.path(path)
+        data = self.read_bytes(target)
+        if digest(data) != expected_sha256:
+            raise ValueError("File changed since read. Read again before editing")
+        text = data.decode("utf-8-sig")
+        spans = []
+        for number, edit in enumerate(edits, 1):
+            old, new = edit["old"], edit["new"]
+            if "\r\n" in text:
+                old, new = (v.replace("\r\n","\n").replace("\n","\r\n") for v in (old,new))
+            if not old or text.count(old) != 1:
+                raise ValueError(f"Edit {number}: the old text must occur exactly once; nothing was written")
+            begin = text.index(old)
+            spans.append((begin, begin+len(old), new, number))
+        spans.sort()
+        for (_, end, _, first), (begin, _, _, second) in zip(spans, spans[1:]):
+            if begin < end:
+                raise ValueError(f"Edits {first} and {second} overlap; nothing was written")
+        updated = text
+        for begin, end, new, _ in reversed(spans):
+            updated = updated[:begin] + new + updated[end:]
+        encoded = updated.encode("utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8")
+        if len(encoded)>LIMIT or b"\0" in encoded:
+            raise ValueError("Invalid text size or content")
+        if self.read_bytes(target) != data:
+            raise ValueError("File changed during edit")
+        atomic_write(target,encoded)
+        diff = "".join(difflib.unified_diff(text.splitlines(True),updated.splitlines(True),
+                       fromfile=path,tofile=path))
+        return {"path":path,"sha256":digest(encoded),"edits":len(spans),"diff":diff[:4000],
+                "diff_truncated":len(diff)>4000}
 
     def check_file(self, path, check):
         target = self.path(path)
