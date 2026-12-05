@@ -114,6 +114,22 @@ class WorkflowTests(unittest.TestCase):
             self.files.edit_file("inventory.json", "0" * 64, "3", "7")
         self.assertIn(b'"retries":3', self.target.read_bytes())
 
+    def test_large_source_file_is_read_in_windows_and_edited(self):
+        big = self.files.root / "big.py"
+        big.write_bytes(b"".join(b"value_%d = %d\n" % (i, i) for i in range(12000)))
+        self.assertGreater(big.stat().st_size, 96_000)
+        page = self.files.read_file("big.py", 11000, 120)
+        self.assertEqual(page["total_lines"], 12000)
+        self.assertLessEqual(len(page["text"]), 4800)
+        hit = self.files.find_text("value_11500 =")["matches"]
+        self.assertEqual(hit[0]["line"], 11501)
+        result = self.files.edit_file("big.py", page["sha256"], "value_11500 = 11500", "value_11500 = -1")
+        self.assertLessEqual(len(result["diff"]), 4000)
+        self.assertIn(b"value_11500 = -1\n", big.read_bytes())
+        big.write_bytes(b"x" * 512_001)
+        with self.assertRaisesRegex(ValueError, "512 KB"):
+            self.files.read_file("big.py")
+
 
 if __name__ == "__main__":
     unittest.main()
