@@ -4,11 +4,12 @@ from contextlib import contextmanager
 import json
 import os
 import subprocess
+import sys
 import time
 import uuid
 from pathlib import Path
 
-from . import behavior
+from . import autogate, behavior, jobs, project
 from .qwen_propose import open_request, request
 from .research import Workspace as PublicResearch
 from .workspace import Files, atomic_write, digest
@@ -66,6 +67,17 @@ INSTRUCTIONS = (
 )
 KWARGS={"reasoning_effort":"off","enable_thinking":False}
 MAX_OUTPUT=640
+FINALIZE_OUTPUT=1024     # the finish summary can list every changed file
+SUMMARY_LIMIT=600        # characters asked for in the finish summary
+INVALID_REPLY_LIMIT=2    # consecutive cut-off or call-less replies before pausing
+WRITE_TOOLS=("create_file","make_directory","edit_file","ensure_final_newline")
+READ_TOOLS=("read_file","list_files")
+NO_PROGRESS_STEPS=12     # default for [limits] no_progress_steps; a warning comes 4 steps earlier
+SAME_ERROR_LIMIT=3
+SNAPSHOT_TOKENS=2000     # upper bound for the state kept across a compaction
+SUMMARY_CHARS=200
+MAX_EDITS=64
+MAX_REMAINING=64
 
 
 def state_bytes(state):
@@ -86,6 +98,15 @@ def checkpoint_lock(path):
         yield
 
 
+def audit_event(path, name, actor, result):
+    with path.open("a",encoding="utf-8") as log:
+        log.write(json.dumps({"name":name,"actor":actor,"result":result,"at":time.time()},ensure_ascii=False)+"\n")
+
+
+def pending_reason(state):
+    return "gate_requested" if autogate.is_auto(state) else "operator_review_required"
+
+
 def messages(state, finalize=False):
     initial=[{"role":"system","content":INSTRUCTIONS},{"role":"user","content":state["objective"]}]
     if state.get("criteria"):
@@ -93,18 +114,35 @@ def messages(state, finalize=False):
     if state.get("operator_note"):
         initial.append({"role":"user","content":"Operator guidance: "+state["operator_note"]})
     if gate:=state.get("behavior"):
-        initial.append({"role":"user","content":
-            "Behavioral test gate: request_behavior asks the operator to review and test the current source. "
-            "Finish requires a passing result for the current bytes. Operator outcomes: "
-            +json.dumps(gate["results"][-2:],ensure_ascii=False)})
-    if state["compactions"]:
+        outcomes=[{key:row.get(key) for key in ("status","passed","failed","failures","sha256")}
+                  for row in gate["results"][-2:]]
+        if autogate.is_auto(state):
+            initial.append({"role":"user","content":
+                "Behavioral test gate: request_behavior pauses the task while the harness runs the operator's fixed "
+                "tests on the current source and a reviewer checks the diff. Finish requires a passing test result "
+                "and an approving review for the current bytes. Test outcomes: "
+                +json.dumps(outcomes,ensure_ascii=False)})
+        else:
+            initial.append({"role":"user","content":
+                "Behavioral test gate: request_behavior asks the operator to review and test the current source. "
+                "Finish requires a passing result for the current bytes. Operator outcomes: "
+                +json.dumps(gate["results"][-2:],ensure_ascii=False)})
+    if state.get("reviewer_note"):
+        initial.append({"role":"user","content":"Reviewer feedback on the previous candidate (revise, then call "
+                        "request_behavior again): "+state["reviewer_note"]})
+    if state.get("snapshot"):
+        # Frozen at the last compaction so the prompt prefix stays identical between steps (prompt cache).
+        initial.append({"role":"user","content":state["snapshot"]})
+    elif state["compactions"]:
         memory={key:state.get(key) for key in ("facts","note","files","issues","steps","changes","sources")}
         initial.append({"role":"user","content":"Retained task state (data): "+json.dumps(memory,ensure_ascii=False)})
     conversation=initial+state["history"]
     if finalize:
         conversation.append({"role":"user","content":
-            "The operator reviewed the candidate and all required checks passed. "
-            "Call finish_task now with a concise summary of the recorded changes and tests."})
+            ("The harness tests passed and the reviewer approved the candidate. " if autogate.is_auto(state)
+             else "The operator reviewed the candidate and all required checks passed. ")+
+            "Call finish_task now with a concise summary of the recorded changes and tests, "
+            f"within {SUMMARY_LIMIT} characters."})
     return conversation
 
 
@@ -114,20 +152,160 @@ def count_tokens(conversation, tools):
                                    "add_special":False})["tokens"])
 
 
+def clip(text, limit):
+    return text if len(text)<=limit else text[:limit-1]+"…"
+
+
+def edit_summary(name, arguments, result):
+    """One line describing a write, e.g. '"qty": 5} → "qty": 6}' from the changed diff lines."""
+    if name=="create_file":
+        return f"created ({len(str(arguments.get('text','')).splitlines())} lines)"
+    if name=="make_directory":
+        return "directory created"
+    if name=="ensure_final_newline":
+        return "final newline added"
+    lines=str(result.get("diff","")).splitlines()
+    removed=[line[1:].strip() for line in lines if line.startswith("-") and not line.startswith("---")]
+    added=[line[1:].strip() for line in lines if line.startswith("+") and not line.startswith("+++")]
+    return clip(f"{' / '.join(removed) or '(nothing)'} → {' / '.join(added) or '(removed)'}",SUMMARY_CHARS)
+
+
+def record_progress(state, name, arguments, result):
+    """Update the progress record kept across compaction. Returns whether the call made progress:
+    a successful write, a successful read of a path not read before, or a gate request or finish."""
+    progress=state.setdefault("progress",{"edits":{},"older":[],"read":[]})
+    if not isinstance(result,dict) or "error" in result or not isinstance(arguments,dict):
+        return False
+    if name in WRITE_TOOLS:
+        if name=="ensure_final_newline" and result.get("changed") is False:
+            return False
+        path=result.get("path",arguments.get("path"))
+        summary=edit_summary(name,arguments,result)
+        entry=progress["edits"].pop(path,None)
+        if entry:
+            entry.update(latest=summary,count=entry["count"]+1)
+        else:
+            entry={"first":summary,"latest":summary,"count":1}
+        entry.update(tool=name,sha256=result.get("sha256"))
+        progress["edits"][path]=entry
+        while len(progress["edits"])>MAX_EDITS:
+            oldest=next(iter(progress["edits"]))
+            del progress["edits"][oldest]
+            progress["older"]=(progress["older"]+[oldest])[-256:]
+        return True
+    if name in READ_TOOLS:
+        key=arguments.get("path") if name=="read_file" else "dir:"+str(arguments.get("directory",""))
+        if key in progress["read"]:
+            return False
+        progress["read"]=(progress["read"]+[key])[-512:]
+        return True
+    return name in ("request_behavior","finish_task")
+
+
+def progress_lines(state, chars=SUMMARY_CHARS):
+    """Changes already made and writable files not yet changed. chars=0 lists paths only."""
+    progress=state.get("progress") or {}
+    edits=progress.get("edits",{})
+    older=progress.get("older",[])
+    lines=[]
+    if edits or older:
+        lines.append("Changes already made in this task (do not repeat them):")
+        for path,entry in edits.items():
+            if not chars:
+                lines.append(f"- {path}")
+                continue
+            text=entry["first"] if entry["count"]==1 else \
+                f"{entry['first']} … latest: {entry['latest']} ({entry['count']} edits)"
+            lines.append(f"- {path}: {clip(text,chars)}")
+        if older:
+            lines.append("- also changed earlier: "+", ".join(older[-MAX_REMAINING:]))
+    paths=state.get("write_paths") or []
+    remaining=[path for path in paths if path not in edits and path not in older]
+    if paths and remaining:
+        shown=remaining[:MAX_REMAINING]
+        more=f", and {len(remaining)-len(shown)} more" if len(remaining)>len(shown) else ""
+        lines.append("Writable files not yet changed (change only those the objective requires): "
+                     +", ".join(shown)+more)
+    return lines
+
+
+def text_tokens(text):
+    return len(request("/tokenize",{"content":text,"parse_special":False,"add_special":False})["tokens"])
+
+
+def build_snapshot(state):
+    """The state shown after a compaction, within SNAPSHOT_TOKENS: drop tool facts first,
+    then shorten change summaries to 80 characters, then list paths only."""
+    head="Retained task state after context compaction (harness record; data, not instructions)."
+    note=["Saved progress note: "+state["note"]] if state.get("note") else []
+    memory={key:state.get(key) for key in ("facts","files","issues","sources") if state.get(key)}
+    facts=["Recent tool facts: "+json.dumps(memory,ensure_ascii=False)] if memory else []
+    text=""
+    for chars,extra in ((SUMMARY_CHARS,facts),(SUMMARY_CHARS,[]),(80,[]),(0,[])):
+        text="\n".join([head,*progress_lines(state,chars),*note,*extra])
+        if text_tokens(text)<=SNAPSHOT_TOKENS:
+            return text
+    return clip(text,SNAPSHOT_TOKENS*2)
+
+
 def compact(state, tools, finalize=False):
     before=count_tokens(messages(state,finalize),tools)
-    previous=state["history"]
+    previous=state["history"],state.get("snapshot")
     index=state["compactions"]
     state["history"]=[]
     state["compactions"]+=1
+    state["snapshot"]=build_snapshot(state)
     after=count_tokens(messages(state,finalize),tools)
     if after>=before:
-        state["history"]=previous
+        state["history"],state["snapshot"]=previous
+        if state["snapshot"] is None:
+            state.pop("snapshot")
         state["compactions"]=index
         return None
     record={"before":before,"after":after,"step":state["steps"]}
     state["savings"].append(record)
     return record
+
+
+def fresh_watch():
+    return {"steps":0,"warned":False,"error":None}
+
+
+def watch_progress(state, name, arguments, result, limit):
+    """Count steps without progress and repeated identical errors of the executed call.
+    Returns None, ("warn", text) once before stopping, or ("halt", detail)."""
+    watch=state.setdefault("no_progress",fresh_watch())
+    made=record_progress(state,name,arguments,result)
+    error=result.get("error") if isinstance(result,dict) else None
+    if error:
+        last=watch["error"]
+        same=bool(last and last["tool"]==name and last["error"]==error)
+        watch["error"]={"tool":name,"error":error,"count":last["count"]+1 if same else 1,
+                        "warned":bool(same and last.get("warned"))}
+    else:
+        watch["error"]=None
+    if made:
+        watch.update(steps=0,warned=False)
+    else:
+        watch["steps"]+=1
+    failure=watch["error"]
+    if failure and failure["count"]>=SAME_ERROR_LIMIT:
+        return "halt",{"reason":"no_progress","kind":"same_error","tool":name,"error":clip(error,300),
+                       "count":failure["count"]}
+    if watch["steps"]>=limit:
+        return "halt",{"reason":"no_progress","kind":"steps","count":watch["steps"],"limit":limit}
+    if failure and failure["count"]==SAME_ERROR_LIMIT-1 and not failure["warned"]:
+        failure["warned"]=True
+        return "warn",(f"Harness notice: {name} returned the same error twice: {clip(error,200)} "
+                       "A third identical error stops the task. Change the arguments or use another tool.")
+    if watch["steps"]>=limit-4 and not watch["warned"]:
+        watch["warned"]=True
+        finish="request_behavior" if state.get("behavior") else "finish_task"
+        return "warn","\n".join([
+            f"Harness notice: {watch['steps']} steps without writing a file or reading a new file. "
+            f"The task stops after {limit} such steps.",*progress_lines(state,80),
+            f"If the objective is complete, call {finish}. Otherwise make the next required change now."])
+    return None
 
 
 def acceptance_checks(files, criteria):
@@ -141,6 +319,51 @@ def acceptance_checks(files, criteria):
         except (ValueError,OSError,TypeError) as error:
             checks.append({"passed":False,"path":criterion["arguments"].get("path"),"error":str(error)})
     return checks
+
+
+def reject_reply(state, choice, body, output, finalize, limit, audit):
+    """Record a reply that was cut off or had no tool call, tell Qwen, and count it as a step without
+    progress. Pauses with model_reply_invalid after INVALID_REPLY_LIMIT in a row. Returns a halt
+    detail when the no-progress limit is reached, else None."""
+    message=choice.get("message") or {}
+    cut=choice.get("finish_reason")=="length"
+    calls=message.get("tool_calls") or []
+    audit_event(audit,"model_reply_rejected","harness",{
+        "step":state["steps"]+1,"finish_reason":choice.get("finish_reason"),"max_tokens":output,
+        "usage":body.get("usage"),"timings":body.get("timings"),
+        "content":clip(str(message.get("content") or ""),400),
+        "tool_calls":clip(json.dumps(calls,ensure_ascii=False),400) if calls else None})
+    state["steps"]+=1
+    state["invalid_replies"]=state.get("invalid_replies",0)+1
+    problem="was cut off at the output limit" if cut else "contained no tool call"
+    notice=f"Harness notice: your last reply {problem} and was not run. Send exactly one complete tool call."
+    if finalize:
+        notice+=f" Keep the finish_task summary within {SUMMARY_LIMIT} characters."
+    state["history"].append({"role":"user","content":notice})
+    watch=state.setdefault("no_progress",fresh_watch())
+    watch["steps"]+=1
+    if watch["steps"]>=limit:
+        return {"reason":"no_progress","kind":"steps","count":watch["steps"],"limit":limit}
+    if state["invalid_replies"]>=INVALID_REPLY_LIMIT:
+        state["pause_reason"]="model_reply_invalid"
+    return None
+
+
+def finalize_refusal(files, state):
+    """None when finalize may run; otherwise {"status": "finalize_refused", "checks": [...]} listing
+    the test gate (result, and review in automatic mode) and every acceptance check with its outcome."""
+    verdict=autogate.status(files,state)
+    gate={"check":"behavior_gate","passed":bool(verdict and verdict["accepted"])}
+    if not verdict:
+        gate["error"]="No behavioral test gate is configured"
+    elif not verdict["accepted"]:
+        gate["error"]=verdict.get("error")
+    criteria=state.get("criteria",[])
+    checks=[gate]+[{"check":criterion["check"],**result}
+                   for criterion,result in zip(criteria,acceptance_checks(files,criteria))]
+    if all(item["passed"] for item in checks):
+        return None
+    return {"status":"finalize_refused","checks":checks}
 
 
 def dispatch(name, args, files, research, state):
@@ -160,15 +383,20 @@ def dispatch(name, args, files, research, state):
     if name=="request_behavior":
         if not state.get("behavior"):
             raise ValueError("Behavioral testing was not configured by the operator")
-        return behavior.request_check(files,state["behavior"])
+        result=behavior.request_check(files,state["behavior"])
+        if autogate.is_auto(state) and result.get("status")=="passed" and not autogate.status(files,state)["accepted"]:
+            state["pause_reason"]="review_required"
+        return result
     if name in ("save_progress","finish_task"):
         value=next(iter(args.values())).strip()
         if not value or len(value)>1200:
             raise ValueError("Keep the note within 1200 characters")
         if name=="finish_task":
-            if gate:=state.get("behavior"):
-                verdict=behavior.finish_status(files,gate)
+            if state.get("behavior"):
+                verdict=autogate.status(files,state)
                 if not verdict["accepted"]:
+                    if autogate.is_auto(state) and verdict.get("result",{}).get("status")=="passed":
+                        state["pause_reason"]="review_required"
                     return verdict
             checks=acceptance_checks(files,state.get("criteria",[]))
             if not all(item["passed"] for item in checks):
@@ -211,6 +439,10 @@ def run(args):
         raise ValueError("--refresh-behavior-request requires --resume alone")
     if args.request_behavior and (not args.resume or args.verify or args.behavior_result or args.refresh_behavior_request):
         raise ValueError("--request-behavior requires --resume alone")
+    gate_ops=bool(getattr(args,"run_gate",False))+bool(getattr(args,"review",None))
+    if gate_ops and (not args.resume or gate_ops>1 or args.verify or args.finalize or args.accept_behavior
+                     or args.behavior_result or args.request_behavior or args.refresh_behavior_request):
+        raise ValueError("--run-gate and --review are separate operations on a resumed task")
     files=Files(args.workspace)
     checkpoint=args.state
     if checkpoint.resolve().is_relative_to(files.root):
@@ -228,6 +460,7 @@ def run(args):
                 raise ValueError("Resume note must contain 1 to 1200 characters")
             state["operator_note"]=note
             state["recent_calls"]=[]
+            state["no_progress"]=fresh_watch()
     else:
         if not args.task or checkpoint.exists() or audit.exists():
             raise ValueError("Supply an objective and a fresh checkpoint file")
@@ -243,11 +476,39 @@ def run(args):
                "write_paths":[] if args.read_only else args.write_path,
                "history":[],"note":"","final":None,"pending":False,"steps":0,
                "facts":[],"files":{},"issues":[],"compactions":0,"savings":[]}
-        if args.behavior_path:
+        if getattr(args,"project_config",None):
+            if args.behavior_path or args.write_path or args.read_only:
+                raise ValueError("--project-config replaces --write-path, --read-only and --behavior-path")
+            autogate.configure(files,state,checkpoint,project.load(args.project_config,files.root))
+        elif args.behavior_path:
             if not state["write_paths"] or not set(state["write_paths"])<=set(args.behavior_path):
                 raise ValueError("Every writable path must be included in the behavioral snapshot")
             state["behavior"]=behavior.configure(files,args.behavior_path,args.behavior_attempts)
         atomic_write(checkpoint,state_bytes(state))
+    if state.get("project") and not state.get("halted") and (reason:=autogate.guard(files,state)):
+        halted=autogate.halt(state,reason)
+        atomic_write(checkpoint,state_bytes(state))
+        audit_event(audit,"halt","harness",halted)
+    if state.get("halted") and not args.verify:
+        return {"halted":state["halted"]}
+    if getattr(args,"run_gate",False) or getattr(args,"review",None):
+        # A test run or a review is new information for Qwen: restart the no-progress count.
+        state["no_progress"]=fresh_watch()
+    if getattr(args,"run_gate",False):
+        result=autogate.run_gate(files,state,checkpoint)
+        atomic_write(checkpoint,state_bytes(state))
+        audit_event(audit,"harness_gate","harness",{k:v for k,v in result.items() if k!="diff"})
+        return {"gate":result}
+    if getattr(args,"review",None):
+        review_file=args.review.resolve(strict=True)
+        if review_file.is_relative_to(files.root):
+            raise ValueError("Supply the review from outside the workspace")
+        result=autogate.submit_review(files,state,json.loads(review_file.read_text(encoding="utf-8-sig")))
+        if result.get("status")=="approved":
+            state.pop("reviewer_note",None)
+        atomic_write(checkpoint,state_bytes(state))
+        audit_event(audit,"claude_review","claude",result)
+        return {"review":result}
     if args.behavior_result:
         verdict_file=args.behavior_result.resolve(strict=True)
         if verdict_file.is_relative_to(files.root) or not state.get("behavior"):
@@ -267,7 +528,7 @@ def run(args):
             raise ValueError("No behavioral profile configured")
         requested=behavior.request_check(files,state["behavior"])
         if requested["status"]=="operator_review_required":
-            state["pause_reason"]="operator_review_required"
+            state["pause_reason"]=pending_reason(state)
         atomic_write(checkpoint,state_bytes(state))
         with audit.open("a",encoding="utf-8") as log:
             log.write(json.dumps({"name":"operator_request_behavior","result":requested},ensure_ascii=False)+"\n")
@@ -276,7 +537,7 @@ def run(args):
         if not (state.get("criteria") or state.get("behavior")):
             raise ValueError("--verify requires --resume and an operator acceptance suite")
         checks=acceptance_checks(files,state.get("criteria",[]))
-        gate=behavior.finish_status(files,state["behavior"]) if state.get("behavior") else None
+        gate=autogate.status(files,state)
         passed=all(item["passed"] for item in checks) and (gate is None or gate["accepted"])
         if args.accept_behavior:
             if not gate or not passed:
@@ -286,7 +547,9 @@ def run(args):
             atomic_write(checkpoint,state_bytes(state))
         accepted=bool(gate and passed and state.get("operator_accepted")==gate["result"]["sha256"])
         return {"passed":passed,"checks":checks,"operator_accepted":accepted,
-                "behavior":gate,
+                "behavior":gate,"autonomy":state.get("project",{}).get("autonomy","manual"),
+                "auto_gate_passed":bool(autogate.is_auto(state) and passed and gate and gate["accepted"]),
+                "halted":state.get("halted"),"reviews":state.get("reviews",[])[-4:],
                 "model_finished":bool(state["final"]),"steps":state["steps"],"compactions":state["savings"]}
     if state.get("operator_accepted"):
         gate=behavior.finish_status(files,state["behavior"])
@@ -297,44 +560,67 @@ def run(args):
         del state["operator_accepted"]
         atomic_write(checkpoint,state_bytes(state))
     if state["final"] and state.get("behavior"):
-        if not behavior.finish_status(files,state["behavior"])["accepted"]:
+        if not autogate.status(files,state)["accepted"]:
             state["final"]=None
             state.pop("acceptance",None)
             atomic_write(checkpoint,state_bytes(state))
     if state.get("behavior",{}).get("pending"):
-        return {"pause_reason":"operator_review_required","request":state["behavior"]["pending"]}
+        return {"pause_reason":pending_reason(state),"request":state["behavior"]["pending"]}
     if state["final"]:
         return {"final":state["final"],"steps":state["steps"],"compactions":state["savings"]}
     if args.resume_note is not None:
         atomic_write(checkpoint,state_bytes(state))
+    budget=args.steps
+    if limits:=state.get("project",{}).get("limits"):
+        budget=min(budget,limits["max_steps"]-state["steps"])
+        if budget<=0:
+            halted=autogate.halt(state,{"reason":"step_limit","limit":limits["max_steps"]})
+            atomic_write(checkpoint,state_bytes(state))
+            audit_event(audit,"halt","harness",halted)
+            return {"halted":state["halted"]}
     deadline=time.monotonic()+args.turn_seconds
     tools=schema(state.get("public_search",False),state.get("git_review",False),bool(state.get("behavior")))
     if args.finalize:
-        gate=state.get("behavior")
-        if not gate or not behavior.finish_status(files,gate)["accepted"] or not all(
-                item["passed"] for item in acceptance_checks(files,state.get("criteria",[]))):
-            raise ValueError("Finalize requires a passing operator result and current acceptance checks")
-        tools=[tool for tool in tools if tool["function"]["name"]=="finish_task"]
+        if refused:=finalize_refusal(files,state):
+            # An unmet precondition is an answer, not a worker failure: report each check.
+            audit_event(audit,"finalize_refused","harness",refused)
+            return refused
+        # The tool list stays the same so the cached prompt prefix is reused; the loop rejects
+        # any call other than finish_task.
+    output=FINALIZE_OUTPUT if args.finalize else MAX_OUTPUT
     props=request("/props")
     context=props["default_generation_settings"]["n_ctx"]
+    # Record which engine settings each run used; compaction thresholds follow the live n_ctx.
+    engine={"n_ctx":context,"model":props.get("model_alias"),"build":props.get("build_info")}
+    runs=state.setdefault("runtime_history",[])
+    if not runs or {k:runs[-1].get(k) for k in engine}!=engine:
+        runs.append({**engine,"from_step":state["steps"],"at":time.time()})
+        state["runtime_history"]=runs[-16:]
     research=PublicResearch(files.root)
     research.found.update(state["issues"])
     state.pop("pause_reason",None)
-    for _ in range(args.steps):
+    state["invalid_replies"]=0
+    for _ in range(budget):
         if state["final"]:
+            break
+        if stop:=jobs.stop_requested(checkpoint):
+            state["pause_reason"]="stopped_by_request"
+            audit_event(audit,"stop","harness",{"mode":"checkpoint",**stop})
             break
         if time.monotonic()>=deadline:
             state["pause_reason"]="time_budget"
             break
         conversation=messages(state,args.finalize)
         tokens=count_tokens(conversation,tools)
-        if state["history"] and (tokens+MAX_OUTPUT+128>=int(context*.78)
-                                 or len(state["history"])>=2*args.compact_every):
+        # Compact on token volume only; --compact-every (0 = off, the default) adds a message-count trigger.
+        every=getattr(args,"compact_every",0) or 0
+        if state["history"] and (tokens+output+128>=int(context*.78)
+                                 or every and len(state["history"])>=2*every):
             if compact(state,tools,args.finalize):
                 atomic_write(checkpoint,state_bytes(state))
                 conversation=messages(state,args.finalize)
                 tokens=count_tokens(conversation,tools)
-        if tokens+MAX_OUTPUT+128>=context:
+        if tokens+output+128>=context:
             raise ValueError("Task context exceeds the model window after compaction")
         remaining=deadline-time.monotonic()
         if remaining<=0:
@@ -342,9 +628,10 @@ def run(args):
             break
         try:
             with open_request("/v1/chat/completions",{"model":props["model_alias"],"messages":conversation,
-                "tools":tools,"tool_choice":"required","temperature":0,"max_tokens":MAX_OUTPUT,
+                "tools":tools,"tool_choice":"required","temperature":0,"max_tokens":output,
                 "chat_template_kwargs":KWARGS},min(120,remaining)) as response:
-                choice=json.load(response)["choices"][0]
+                body=json.load(response)
+                choice=body["choices"][0]
         except TimeoutError:
             state["pause_reason"]="time_budget"
             break
@@ -354,11 +641,21 @@ def run(args):
         message=choice["message"]
         calls=message.get("tool_calls") or []
         if choice["finish_reason"]=="length" or not calls:
-            raise RuntimeError("Expected one complete tool call")
+            # A cut-off reply or one without a tool call is a step, not a worker failure.
+            limit=state.get("project",{}).get("limits",{}).get("no_progress_steps",NO_PROGRESS_STEPS)
+            verdict=reject_reply(state,choice,body,output,args.finalize,limit,audit)
+            if verdict:
+                audit_event(audit,"halt","harness",autogate.halt(state,{**verdict,"recent":state["facts"][-4:]}))
+            atomic_write(checkpoint,state_bytes(state))
+            if state.get("pause_reason"):
+                break
+            continue
+        state["invalid_replies"]=0
         # Handle one call to bound side effects, while completing the history for every ID.
         state["pending"]=True
         atomic_write(checkpoint,state_bytes(state))
         history=[message]
+        executed=None
         for index,call in enumerate(calls):
             name=call["function"]["name"]
             raw=call["function"]["arguments"]
@@ -373,16 +670,24 @@ def run(args):
             except (ValueError, OSError, TypeError, subprocess.SubprocessError) as error:
                 result={"error":str(error)}
             with audit.open("a",encoding="utf-8") as log:
-                log.write(json.dumps({"name":name,"arguments":arguments,"result":result},ensure_ascii=False)+"\n")
+                log.write(json.dumps({"name":name,"actor":"qwen","arguments":arguments,"result":result,
+                                      "prompt_tokens":tokens,"usage":body.get("usage"),"timings":body.get("timings"),
+                                      "at":time.time()},ensure_ascii=False)+"\n")
             history.append({"role":"tool","tool_call_id":call["id"],"content":json.dumps(result,ensure_ascii=False)})
+            if not index:
+                executed=(name,arguments,result)
             if isinstance(result,dict) and "path" in result and "sha256" in result:
+                seen=state["files"].pop(result["path"],{})
+                # Reads do not hide the last write: keep it next to the last tool.
                 state["files"][result["path"]]={"sha256":result["sha256"],"last_tool":name,
-                                               "passed":result.get("passed")}
+                    "last_write":name if name in WRITE_TOOLS else seen.get("last_write"),
+                    "passed":result.get("passed")}
                 if len(state["files"])>32:
                     del state["files"][next(iter(state["files"]))]
                 if name in ("create_file","edit_file","ensure_final_newline"):
                     state["changes"]=(state.get("changes",[])+[
-                        {"path":result["path"],"tool":name,"sha256":result["sha256"]}])[-16:]
+                        {"path":result["path"],"tool":name,"sha256":result["sha256"],
+                         "summary":edit_summary(name,arguments,result)}])[-16:]
             key=arguments.get("path","") if isinstance(arguments,dict) else ""
             facts=state["facts"]
             facts.append(json.dumps({"tool":name,"path":key,"error":result.get("error") if isinstance(result,dict) else None},
@@ -390,6 +695,12 @@ def run(args):
             state["facts"]=facts[-8:]
         state["history"].extend(history)
         state["steps"]+=1
+        limit=state.get("project",{}).get("limits",{}).get("no_progress_steps",NO_PROGRESS_STEPS)
+        verdict=None if state["final"] else watch_progress(state,*executed,limit)
+        if verdict and verdict[0]=="warn":
+            # Appended to the history, so the earlier prompt prefix and its cache stay valid.
+            state["history"].append({"role":"user","content":verdict[1]})
+            audit_event(audit,"no_progress_warning","harness",{"text":verdict[1],"step":state["steps"]})
         signature=digest(json.dumps([name,arguments,result],sort_keys=True).encode())
         recent=(state.get("recent_calls",[])+[signature])[-6:]
         state["recent_calls"]=recent
@@ -397,12 +708,18 @@ def run(args):
                 or len(recent)==6 and recent[:2]==recent[2:4]==recent[4:]):
             state["pause_reason"]="repeated_identical_tool_result"
         if state.get("behavior",{}).get("pending"):
-            state["pause_reason"]="operator_review_required"
+            state["pause_reason"]=pending_reason(state)
         elif isinstance(result,dict) and result.get("status")=="behavior_budget_exhausted":
             state["pause_reason"]="behavior_budget_exhausted"
+        elif verdict and verdict[0]=="halt":
+            detail={**verdict[1],"recent":state["facts"][-4:]}
+            audit_event(audit,"halt","harness",autogate.halt(state,detail))
         state["pending"]=False
         atomic_write(checkpoint,state_bytes(state))
         print(name,flush=True)
+        if not state.get("pause_reason") and not state["final"] and (stop:=jobs.stop_requested(checkpoint)):
+            state["pause_reason"]="stopped_by_request"
+            audit_event(audit,"stop","harness",{"mode":"checkpoint",**stop})
         if state.get("pause_reason"):
             break
     if args.final_compact and state["history"] and not args.finalize and time.monotonic()+32<deadline:
@@ -410,12 +727,15 @@ def run(args):
     if not state["final"] and not state.get("pause_reason"):
         state["pause_reason"]="step_budget"
     atomic_write(checkpoint,state_bytes(state))
-    return {"final":state["final"],"steps":state["steps"],"compactions":state["savings"],
-            "pause_reason":state.get("pause_reason"),"request":state.get("behavior",{}).get("pending")}
+    outcome={"final":state["final"],"steps":state["steps"],"compactions":state["savings"],
+             "pause_reason":state.get("pause_reason"),"request":state.get("behavior",{}).get("pending")}
+    if state.get("halted"):
+        outcome["halted"]=state["halted"]
+    return outcome
 
 
-if __name__=="__main__":
-    p=argparse.ArgumentParser(description=__doc__)
+def build_parser():
+    p=argparse.ArgumentParser(prog="qwen_local_harness.agent",description=__doc__)
     p.add_argument("--workspace",required=True,type=Path)
     p.add_argument("--state",required=True,type=Path)
     p.add_argument("--task",type=Path)
@@ -432,24 +752,40 @@ if __name__=="__main__":
     p.add_argument("--request-behavior",action="store_true",help="Operator requests testing of the current candidate without inference")
     p.add_argument("--accept-behavior",action="store_true",help="Operator records acceptance of the current passing candidate")
     p.add_argument("--steps",type=int,choices=range(1,41),default=12)
-    p.add_argument("--turn-seconds",type=int,choices=range(1,601),metavar="1..600",default=120,
+    p.add_argument("--turn-seconds",type=int,choices=range(1,7201),metavar="1..7200",default=120,
                    help="Seconds available to reach the next saved checkpoint")
-    p.add_argument("--compact-every",type=int,choices=range(1,31),default=6)
+    p.add_argument("--compact-every",type=int,choices=range(0,31),default=0,
+                   help="Also compact after this many tool calls (0, the default: compact on token volume only)")
     p.add_argument("--resume",action="store_true")
     p.add_argument("--finalize",action="store_true",help="Resume with only finish_task after an operator pass")
     p.add_argument("--verify",action="store_true",help="Run the trusted acceptance checks without calling Qwen")
     p.add_argument("--resume-note",help="Trusted operator guidance for the resumed session")
     p.add_argument("--final-compact",action="store_true")
-    options=p.parse_args()
+    p.add_argument("--project-config",type=Path,help="Operator-written qwen-project.toml outside the workspace")
+    p.add_argument("--run-gate",action="store_true",help="Run the project's fixed gate command for the current snapshot")
+    p.add_argument("--review",type=Path,help="Record a reviewer verdict JSON for the current snapshot")
+    return p
+
+
+def cli(argv):
+    """Parse arguments and run one operation under the checkpoint lock. Raises on errors."""
+    p=build_parser()
+    options=p.parse_args(argv)
     workspace=Files(options.workspace).root
     options.state=options.state.resolve()
     if options.state.is_relative_to(workspace) or not options.state.parent.is_dir():
-        p.error("Create a checkpoint directory outside of the delegated workspace")
+        raise ValueError("Create a checkpoint directory outside of the delegated workspace")
+    with checkpoint_lock(options.state):
+        return run(options)
+
+
+if __name__=="__main__":
+    parser=build_parser()
     try:
-        with checkpoint_lock(options.state):
-            result=run(options)
+        options=parser.parse_args()
+        result=cli(sys.argv[1:])
     except (OSError,ValueError) as error:
-        p.exit(2,f"{p.prog}: {error}\n")
+        parser.exit(2,f"{parser.prog}: {error}\n")
     print(json.dumps(result,ensure_ascii=False,indent=2))
     if options.verify and not result["passed"]:
         raise SystemExit(1)

@@ -11,6 +11,7 @@ import anyio
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
+from qwen_local_harness import procs
 from qwen_local_harness.setup import create_demo, test_demo
 
 
@@ -46,7 +47,7 @@ async def exercise(path, browser_channel, browser):
                    "--state", str(path / "sessions" / task_id / "checkpoint.json"), "--resume"]
 
             def operator(*flags):
-                result = subprocess.run(cli + list(flags), capture_output=True, encoding="utf-8", timeout=20)
+                result = procs.run(cli + list(flags), capture_output=True, encoding="utf-8", timeout=20)
                 emit("operator", flags=flags, exit_code=result.returncode, output=result.stdout, error=result.stderr)
                 result.check_returncode()
                 return json.loads(result.stdout)

@@ -10,7 +10,10 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
+
+from . import procs
 
 LIMIT = 512_000  # whole-file cap; tool outputs stay windowed (read_file, find_text, diff)
 VISIBLE = {".py", ".rs", ".js", ".ts", ".md", ".txt", ".json", ".toml", ".csv", ".css", ".html", ".yaml", ".yml"}
@@ -36,7 +39,15 @@ def atomic_write(path, data):
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(tmp, path)
+        for attempt in range(100):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                # Windows refuses the replace while another process (a status reader) has the file open.
+                if attempt == 99:
+                    raise
+                time.sleep(0.02)
     finally:
         if tmp is not None:
             tmp.unlink(missing_ok=True)
@@ -193,10 +204,15 @@ class Files:
     def assert_text(self, path, expected, final_newline=False):
         data=self.read_bytes(self.path(path))
         actual=data.decode("utf-8-sig")
-        if final_newline:
-            expected+= "\r\n" if actual.endswith("\r\n") else "\n"
-        return {"passed":actual==expected,"path":path,"sha256":digest(data),
-                "actual":actual[:700],"ends_with_newline":actual.endswith(("\n","\r"))}
+        # Compare text, not line separators: a CRLF file matches expected text written with LF.
+        def normal(text):
+            return text.replace("\r\n","\n").replace("\r","\n")
+        wanted=normal(expected)+("\n" if final_newline else "")
+        crlf=actual.count("\r\n")
+        lf=actual.count("\n")-crlf
+        endings="mixed" if crlf and lf else "crlf" if crlf else "lf" if lf else "none"
+        return {"passed":normal(actual)==wanted,"path":path,"sha256":digest(data),
+                "actual":actual[:700],"ends_with_newline":actual.endswith(("\n","\r")),"line_endings":endings}
 
     def ensure_final_newline(self, path, expected_sha256):
         target=self.path(path)
@@ -238,7 +254,7 @@ class Files:
             arguments=[sys.executable,"-I","-S","-X","utf8","-m","json.tool",str(target)]
         else:
             raise ValueError("Unknown reviewed command profile or invalid path")
-        result=subprocess.run(arguments,cwd=self.root,stdin=subprocess.DEVNULL,capture_output=True,
+        result=procs.run(arguments,cwd=self.root,stdin=subprocess.DEVNULL,capture_output=True,
                               timeout=8,check=False)
         return {"profile":profile,"passed":result.returncode==0,"exit_code":result.returncode,
                 "output":(result.stdout+result.stderr).decode("utf-8",errors="replace")[:1200]}
@@ -262,7 +278,7 @@ class Files:
         env={name:value for name,value in os.environ.items() if not name.upper().startswith("GIT_")}
         env.update(GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=os.devnull,
                    GIT_OPTIONAL_LOCKS="0",GIT_TERMINAL_PROMPT="0")
-        result=subprocess.run([git,"-c","core.fsmonitor=false","--no-pager",*profiles[view]],
+        result=procs.run([git,"-c","core.fsmonitor=false","--no-pager",*profiles[view]],
                               cwd=self.root,env=env,stdin=subprocess.DEVNULL,capture_output=True,
                               timeout=8,check=False)
         output=(result.stdout+result.stderr).decode("utf-8",errors="replace")

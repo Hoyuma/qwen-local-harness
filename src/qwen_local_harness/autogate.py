@@ -1,0 +1,343 @@
+"""Automatic gate: harness-run tests (facts) plus a recorded reviewer verdict (judgment).
+
+The harness runs only the operator's fixed command from qwen-project.toml and binds the
+outcome to the request ID and SHA-256 of the tested snapshot. A reviewer (Claude) can
+approve or reject that exact snapshot but can never create or alter a test result.
+"""
+import difflib
+import fnmatch
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import uuid
+from pathlib import Path
+
+from . import behavior, jobs, procs, project
+from .workspace import atomic_write, digest
+
+SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+MAX_MANIFEST = 5000
+ENV_KEEP = ("SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "TEMP", "TMP", "COMSPEC", "HOME",
+            "USERPROFILE", "LANG", "LC_ALL")
+
+
+def is_auto(state):
+    return state.get("project", {}).get("autonomy", "manual") != "manual"
+
+
+# --- deterministic facts about the workspace -------------------------------------------
+
+def manifest(root):
+    """SHA-256 of every regular file below root, skipping caches and VCS metadata."""
+    root = Path(root)
+    entries = {}
+    for current, folders, names in os.walk(root):
+        folders[:] = sorted(name for name in folders if name not in SKIP_DIRS
+                            and not (Path(current) / name).is_symlink())
+        for name in sorted(names):
+            path = Path(current) / name
+            if path.is_symlink() or not path.is_file():
+                continue
+            relative = path.relative_to(root).as_posix()
+            hasher = hashlib.sha256()
+            with path.open("rb") as stream:
+                for chunk in iter(lambda: stream.read(1 << 20), b""):
+                    hasher.update(chunk)
+            entries[relative] = hasher.hexdigest()
+            if len(entries) > MAX_MANIFEST:
+                raise ValueError(f"Workspace exceeds {MAX_MANIFEST} files")
+    return entries
+
+
+def protected_manifest(entries, patterns):
+    return {path: sha for path, sha in entries.items()
+            if any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)}
+
+
+def scope_report(entries, baseline, write_paths):
+    allowed = set(write_paths)
+    changed = sorted(path for path in set(entries) | set(baseline)
+                     if entries.get(path) != baseline.get(path))
+    return {"changed": changed, "out_of_scope": [path for path in changed if path not in allowed]}
+
+
+def baseline_path(checkpoint):
+    return Path(checkpoint).with_name("baseline.json")
+
+
+def review_diff(files, checkpoint, write_paths, limit=6000):
+    saved = json.loads(baseline_path(checkpoint).read_text(encoding="utf-8"))
+    parts = []
+    for path in write_paths:
+        before = saved.get(path)
+        try:
+            after = files.read_bytes(files.path(path)).decode("utf-8-sig")
+        except (ValueError, OSError):
+            after = None
+        if before == after:
+            continue
+        parts.append("".join(difflib.unified_diff(
+            (before or "").splitlines(True), (after or "").splitlines(True),
+            fromfile="a/" + path if before is not None else "/dev/null",
+            tofile="b/" + path if after is not None else "/dev/null")))
+    text = "".join(parts)
+    return {"diff": text[:limit], "diff_truncated": len(text) > limit}
+
+
+# --- task setup and guards ---------------------------------------------------------------
+
+def configure(files, state, checkpoint, settings):
+    """Bind a new task to the operator's settings, the protected files and a baseline."""
+    entries = manifest(files.root)
+    state["write_paths"] = settings["write_paths"]
+    state["behavior"] = behavior.configure(files, settings["write_paths"], settings["max_runs"])
+    state["project"] = {
+        "path": settings["path"], "sha256": settings["sha256"], "autonomy": settings["autonomy"],
+        "protected": protected_manifest(entries, settings["protected"]),
+        "protected_patterns": settings["protected"], "baseline": entries,
+        "max_rejects": settings["max_rejects"], "rejects": 0,
+        "limits": settings["limits"], "started_at": time.time(),
+    }
+    state["reviews"] = []
+    texts = {}
+    for path in settings["write_paths"]:
+        try:
+            texts[path] = files.read_bytes(files.path(path)).decode("utf-8-sig")
+        except (ValueError, OSError):
+            texts[path] = None
+    atomic_write(baseline_path(checkpoint), json.dumps(texts, ensure_ascii=False).encode())
+
+
+def guard(files, state):
+    """Return a halt reason when settings, protected files or out-of-scope files changed."""
+    meta = state.get("project")
+    if not meta:
+        return None
+    try:
+        if project.current_sha256(meta["path"]) != meta["sha256"]:
+            return {"reason": "config_changed", "path": meta["path"]}
+    except OSError:
+        return {"reason": "config_changed", "path": meta["path"], "error": "unreadable"}
+    limits = meta.get("limits")
+    if limits and time.time() - meta["started_at"] > limits["max_task_minutes"] * 60:
+        return {"reason": "time_limit", "limit_minutes": limits["max_task_minutes"]}
+    entries = manifest(files.root)
+    now = protected_manifest(entries, meta["protected_patterns"])
+    if now != meta["protected"]:
+        changed = sorted(p for p in set(now) | set(meta["protected"]) if now.get(p) != meta["protected"].get(p))
+        return {"reason": "protected_changed", "paths": changed[:20]}
+    scope = scope_report(entries, meta["baseline"], state["write_paths"])
+    if scope["out_of_scope"]:
+        return {"reason": "out_of_scope_change", "paths": scope["out_of_scope"][:20]}
+    return None
+
+
+def halt(state, detail):
+    state["halted"] = {**detail, "at": time.time(), "notify_operator": True}
+    state["pause_reason"] = "halted"
+    return {"status": "halted", **state["halted"]}
+
+
+# --- gate status ---------------------------------------------------------------------------
+
+def current_review(files, state):
+    sha = behavior.snapshot(files, state["behavior"])
+    return next((row for row in reversed(state.get("reviews", [])) if row["sha256"] == sha), None)
+
+
+def status(files, state):
+    """Unified finish condition. Manual keeps the operator contract; auto requires AND."""
+    gate = state.get("behavior")
+    if not gate:
+        return None
+    verdict = behavior.finish_status(files, gate)
+    if not is_auto(state) or not verdict["accepted"]:
+        return verdict
+    if verdict["result"].get("source") != "harness":
+        return {"accepted": False, "error": "Automatic mode requires a harness-run test result.",
+                "latest": verdict["result"]}
+    review = current_review(files, state)
+    if not review or review["verdict"] != "approve":
+        return {"accepted": False, "error": "An approving review of the current source is required.",
+                "result": verdict["result"], "review": review}
+    return {"accepted": True, "result": verdict["result"], "review": review}
+
+
+# --- running the fixed test command --------------------------------------------------------
+
+def _command(argv):
+    first = sys.executable if argv[0] == "{python}" else shutil.which(argv[0])
+    if not first:
+        raise ValueError("Gate command not found: " + argv[0])
+    return [first, *argv[1:]]
+
+
+def _environment():
+    env = {key: os.environ[key] for key in ENV_KEEP if key in os.environ}
+    env.update(PYTHONDONTWRITEBYTECODE="1", PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
+    return env
+
+
+def _execute(argv, cwd, timeout, checkpoint=None):
+    options = {}
+    if os.name == "nt":
+        options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
+    else:
+        options["start_new_session"] = True
+    start = time.monotonic()
+    process = procs.popen(argv, cwd=cwd, env=_environment(), stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **options)
+    deadline = start + timeout
+    timed_out = stopped = False
+    while True:
+        try:
+            output, _ = process.communicate(timeout=min(0.5, max(deadline - time.monotonic(), 0.01)))
+            break
+        except subprocess.TimeoutExpired:
+            stopped = bool(checkpoint and jobs.stop_requested(checkpoint))
+            timed_out = time.monotonic() >= deadline
+            if stopped or timed_out:
+                jobs.kill_tree(process.pid)
+                output, _ = process.communicate()
+                break
+    return {"exit_code": process.returncode, "timed_out": timed_out, "stopped": stopped,
+            "output": output.decode("utf-8", errors="replace"),
+            "duration_ms": round((time.monotonic() - start) * 1000)}
+
+
+def parse(kind, output, exit_code, timed_out):
+    passed = failed = 0
+    failures = []
+    if kind == "unittest":
+        ran = re.findall(r"^Ran (\d+) tests? in", output, re.M)
+        summary = re.findall(r"^FAILED \(([^)]*)\)", output, re.M)
+        counts = dict(re.findall(r"(\w+)=(\d+)", summary[-1])) if summary else {}
+        failed = int(counts.get("failures", 0)) + int(counts.get("errors", 0))
+        skipped = int(counts.get("skipped", 0)) + int(counts.get("expected failures", 0))
+        if ran:
+            passed = max(int(ran[-1]) - failed - skipped, 0)
+        failures = [f"{kind_}: {name}" for kind_, name in re.findall(r"^(FAIL|ERROR): (.+)$", output, re.M)]
+    elif kind == "pytest":
+        lines = [line for line in output.splitlines() if re.search(r"\d+ (passed|failed|errors?)\b", line)]
+        if lines:
+            counts = re.findall(r"(\d+) (passed|failed|errors?)\b", lines[-1])
+            passed = sum(int(n) for n, word in counts if word == "passed")
+            failed = sum(int(n) for n, word in counts if word != "passed")
+        failures = re.findall(r"^(?:FAILED|ERROR) (\S+)", output, re.M)
+    if timed_out:
+        failed, failures = max(failed, 1), ["timeout"] + failures
+    elif exit_code == 0 and passed + failed == 0 and kind == "exit_code":
+        passed = 1
+    elif passed + failed == 0 and kind != "exit_code":
+        failed, failures = 1, [f"No test results detected (exit code {exit_code})"]
+    if exit_code != 0 and failed == 0:
+        failed, failures = 1, [f"exit code {exit_code}"]
+    failures = [item.strip()[:280] for item in failures if item.strip()][:12]
+    if failed and not failures:
+        failures = [f"{failed} failing test(s); see log"]
+    return passed, failed, failures
+
+
+def run_gate(files, state, checkpoint):
+    """Run the operator's fixed command for the current snapshot and record the outcome."""
+    if not is_auto(state):
+        return {"status": "disabled_in_manual_mode"}
+    if state.get("halted"):
+        return {"status": "halted", **state["halted"]}
+    if reason := guard(files, state):
+        return halt(state, reason)
+    settings = project.load(state["project"]["path"], files.root)
+    gate = state["behavior"]
+    if gate["pending"] and behavior.snapshot(files, gate) != gate["pending"]["sha256"]:
+        behavior.refresh_request(files, gate)
+    requested = behavior.request_check(files, gate) if not gate["pending"] else {
+        "status": "operator_review_required", **gate["pending"]}
+    if requested.get("status") == "behavior_budget_exhausted":
+        return halt(state, {"reason": "gate_budget_exhausted", "limit": gate["limit"]})
+    if requested.get("status") != "operator_review_required":
+        return {"status": "already_tested", "result": requested,
+                **review_diff(files, checkpoint, state["write_paths"])}
+    pending = gate["pending"]
+    argv = _command(settings["command"])
+    outcome = _execute(argv, files.root, settings["timeout_seconds"], checkpoint)
+    if outcome["stopped"]:
+        state["pause_reason"] = "stopped_by_request"
+        return {"status": "stopped", "request_id": pending["request_id"], "sha256": pending["sha256"],
+                "duration_ms": outcome["duration_ms"], "note": "No result was recorded; the request stays pending."}
+    if reason := guard(files, state):
+        gate["pending"] = None
+        return halt(state, {**reason, "during": "gate"})
+    if behavior.snapshot(files, gate) != pending["sha256"]:
+        gate["pending"] = None
+        return halt(state, {"reason": "source_changed_during_gate"})
+    passed, failed, failures = parse(settings["result"], outcome["output"], outcome["exit_code"],
+                                     outcome["timed_out"])
+    log = Path(checkpoint).with_name(f"gate-{pending['request_id']}.log")
+    atomic_write(log, outcome["output"].encode("utf-8"))
+    entry = {"request_id": pending["request_id"], "sha256": pending["sha256"],
+             "passed": passed, "failed": failed, "failures": failures,
+             "status": "passed" if failed == 0 and outcome["exit_code"] == 0 else "failed",
+             "source": "harness", "exit_code": outcome["exit_code"], "timed_out": outcome["timed_out"],
+             "duration_ms": outcome["duration_ms"], "config_sha256": settings["sha256"],
+             "command_sha256": digest(json.dumps(settings["command"]).encode()), "log_path": str(log)}
+    if "manifest" in pending:
+        entry["manifest"] = pending["manifest"]
+    gate["results"].append(entry)
+    gate["pending"] = None
+    state["pause_reason"] = "review_required" if entry["status"] == "passed" else "gate_failed"
+    tail = outcome["output"][-1500:]
+    return {"status": entry["status"], "result": entry, "output_tail": tail,
+            "scope": scope_report(manifest(files.root), state["project"]["baseline"], state["write_paths"]),
+            **review_diff(files, checkpoint, state["write_paths"])}
+
+
+# --- reviewer verdicts ---------------------------------------------------------------------
+
+REVIEW_FIELDS = {"sha256", "verdict", "reasons", "scope_checked", "claude_tokens"}
+
+
+def submit_review(files, state, review):
+    if not is_auto(state):
+        return {"status": "disabled_in_manual_mode"}
+    if state.get("halted"):
+        return {"status": "halted", **state["halted"]}
+    if not isinstance(review, dict) or not {"sha256", "verdict", "reasons"} <= set(review) <= REVIEW_FIELDS:
+        raise ValueError("Invalid review fields")
+    verdict, reasons = review["verdict"], review["reasons"]
+    scope = review.get("scope_checked", [])
+    tokens = review.get("claude_tokens")
+    if (verdict not in ("approve", "reject") or not isinstance(reasons, str) or not reasons.strip()
+            or len(reasons) > 1200 or not isinstance(scope, list) or len(scope) > 32
+            or not all(isinstance(item, str) and 0 < len(item) <= 200 for item in scope)
+            or not (tokens is None or (type(tokens) is int and tokens >= 0))):
+        raise ValueError("Invalid review values")
+    if reason := guard(files, state):
+        return halt(state, reason)
+    current = behavior.snapshot(files, state["behavior"])
+    if review["sha256"] != current:
+        return {"status": "stale_review", "current_sha256": current}
+    tested = behavior.latest(files, state["behavior"])
+    if not tested or tested.get("source") != "harness" or tested["status"] != "passed":
+        return {"status": "gate_not_passed", "latest": tested}
+    entry = {"id": str(uuid.uuid4()), "sha256": current, "request_id": tested["request_id"],
+             "verdict": verdict, "reasons": reasons.strip(), "scope_checked": scope,
+             "claude_tokens": tokens, "at": time.time()}
+    state["reviews"] = (state.get("reviews", []) + [entry])[-16:]
+    if verdict == "approve":
+        state["pause_reason"] = "ready_to_finalize"
+        return {"status": "approved", "review": entry, "next": "resume_workspace_task with finalize=true"}
+    meta = state["project"]
+    meta["rejects"] += 1
+    if meta["rejects"] > meta["max_rejects"]:
+        return {**halt(state, {"reason": "review_budget_exhausted", "rejects": meta["rejects"]}), "review": entry}
+    state["reviewer_note"] = entry["reasons"]
+    state["recent_calls"] = []
+    state["final"] = None
+    state["pause_reason"] = "review_rejected"
+    return {"status": "rejected", "review": entry, "rejects": meta["rejects"],
+            "max_rejects": meta["max_rejects"], "next": "resume_workspace_task to let Qwen revise"}
