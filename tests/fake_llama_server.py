@@ -7,6 +7,7 @@ FAKE_CLAMP_CTX        report this n_ctx in /props when -c exceeds it (an applied
 """
 import json
 import os
+import socketserver
 import sys
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -62,6 +63,14 @@ class Handler(BaseHTTPRequestHandler):
         self.reply(404, {})
 
 
+class Server(ThreadingHTTPServer):
+    def server_bind(self):
+        # HTTPServer.server_bind resolves the host with socket.getfqdn(), a reverse lookup that can
+        # take well over the 15 s startup limit on GitHub's macOS runners. The name is unused here.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+
 if __name__ == "__main__":
     print(f"fake llama-server ctx={CTX} batch={BATCH} model={MODEL}", flush=True)
-    ThreadingHTTPServer((option("--host", "127.0.0.1"), int(option("--port", "8081"))), Handler).serve_forever()
+    Server((option("--host", "127.0.0.1"), int(option("--port", "8081"))), Handler).serve_forever()
