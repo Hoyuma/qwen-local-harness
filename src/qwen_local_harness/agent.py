@@ -3,6 +3,7 @@ import argparse
 from contextlib import contextmanager
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -20,7 +21,8 @@ TOOLS = {
     "find_text": ("Find literal text in the workspace.", {"query":"string"}, {"directory":"string"}),
     "create_file": ("Create a new UTF-8 file. Existing paths are rejected.", {"path":"string","text":"string"}, {}),
     "make_directory": ("Create one directory, with an existing parent.", {"path":"string"}, {}),
-    "edit_file": ("Replace one unique span using the SHA-256 obtained from read_file. Returns a unified diff.",
+    "edit_file": ("Replace one unique span using the SHA-256 obtained from read_file. Returns a unified diff. "
+                  "To delete text, keep a neighbouring line in both old and new so that new is never empty.",
                   {"path":"string","expected_sha256":"string","old":"string","new":"string"}, {}),
     "check_file": ("Run a reviewed check: json, python_syntax or sha256. Python code is parsed without execution.",
                    {"path":"string","check":"string"}, {}),
@@ -31,8 +33,8 @@ TOOLS = {
                              {"path":"string","expected_sha256":"string"}, {}),
     "assert_json_value": ("Verify one top-level key. expected_json is the desired value encoded as JSON.",
                          {"path":"string","key":"string","expected_json":"string"}, {}),
-    "run_reviewed_command": ("Run the fixed python_version profile with an empty path, or json_validate on a JSON file.",
-                             {"profile":"string","path":"string"}, {}),
+    "run_reviewed_command": ("Run the fixed python_version profile without a path, or json_validate on a JSON file.",
+                             {"profile":"string"}, {"path":"string"}),
     "git_review": ("Read Git status or an unstaged or staged diff from the operator-selected clone.",
                    {"view":"string"}, {}),
     "request_behavior": ("Request the operator's behavioral tests for the current source. The task pauses until results arrive.",
@@ -62,16 +64,18 @@ INSTRUCTIONS = (
     "Read before editing. Check changed files and call finish_task only when verified. "
     "If required acceptance checks are supplied, finish_task runs them independently and can return exact failures. "
     "Use ensure_final_newline when the final newline is required. "
-    "Use one tool call per turn. Save exact requirements and next steps in save_progress when useful. "
+    "Use one tool call per turn. Never send an empty string argument; omit optional arguments instead. Save exact requirements and next steps in save_progress when useful. "
     "The user objective persists across context compaction. Re-read needed source file sections."
 )
 KWARGS={"reasoning_effort":"off","enable_thinking":False}
 MAX_OUTPUT=640
 FINALIZE_OUTPUT=1024     # the finish summary can list every changed file
 SUMMARY_LIMIT=600        # characters asked for in the finish summary
-INVALID_REPLY_LIMIT=2    # consecutive cut-off or call-less replies before pausing
+INVALID_REPLY_LIMIT=2    # consecutive rejected replies (cut off, call-less or misparsed) before pausing
 WRITE_TOOLS=("create_file","make_directory","edit_file","ensure_final_newline")
 READ_TOOLS=("read_file","list_files")
+# Tool-call markup inside an argument value: the server misparsed the call (llama.cpp issue #33752).
+TOOL_MARKUP=re.compile(r"</(?:parameter|function)>|<(?:parameter|function)=")
 NO_PROGRESS_STEPS=12     # default for [limits] no_progress_steps; a warning comes 4 steps earlier
 SAME_ERROR_LIMIT=3
 SNAPSHOT_TOKENS=2000     # upper bound for the state kept across a compaction
@@ -333,22 +337,52 @@ def task_time_up(state, audit):
     return True
 
 
-def reject_reply(state, choice, body, output, finalize, limit, audit):
-    """Record a reply that was cut off or had no tool call, tell Qwen, and count it as a step without
-    progress. Pauses with model_reply_invalid after INVALID_REPLY_LIMIT in a row. Returns a halt
-    detail when the no-progress limit is reached, else None."""
+def misparsed_arguments(call):
+    """Names of the string arguments of a tool call that contain tool-call markup, sorted; [] when
+    the arguments are clean or are not a JSON object.
+
+    The llama.cpp Qwen tool-call parser can read an empty parameter written with a single newline
+    on to the next closing tag (llama.cpp issue #33752), so the value becomes
+    "</parameter>\\n<parameter=next>..." and later arguments are lost; an empty last argument can
+    end up as markup instead of "". Such a value never comes from a correctly parsed call."""
+    try:
+        arguments=json.loads((call.get("function") or {}).get("arguments") or "")
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(arguments,dict):
+        return []
+    return sorted(key for key,value in arguments.items() if isinstance(value,str) and TOOL_MARKUP.search(value))
+
+
+def reject_reply(state, choice, body, output, finalize, limit, audit, misparsed=()):
+    """Record a reply that was cut off, had no tool call or had misparsed arguments (`misparsed`
+    names them), tell Qwen, and count it as a step without progress. Pauses with
+    model_reply_invalid after INVALID_REPLY_LIMIT in a row. Returns a halt detail when the
+    no-progress limit is reached, else None."""
     message=choice.get("message") or {}
     cut=choice.get("finish_reason")=="length"
     calls=message.get("tool_calls") or []
-    audit_event(audit,"model_reply_rejected","harness",{
-        "step":state["steps"]+1,"finish_reason":choice.get("finish_reason"),"max_tokens":output,
-        "usage":body.get("usage"),"timings":body.get("timings"),
-        "content":clip(str(message.get("content") or ""),400),
-        "tool_calls":clip(json.dumps(calls,ensure_ascii=False),400) if calls else None})
+    reason="cut_off" if cut else "tool_arguments_misparsed" if misparsed else "no_tool_call"
+    row={"step":state["steps"]+1,"reason":reason,"finish_reason":choice.get("finish_reason"),"max_tokens":output,
+         "usage":body.get("usage"),"timings":body.get("timings"),
+         "content":clip(str(message.get("content") or ""),400),
+         "tool_calls":clip(json.dumps(calls,ensure_ascii=False),400) if calls else None}
+    if misparsed:
+        row["misparsed"]=list(misparsed)
+        row["arguments"]=clip(str(calls[0]["function"].get("arguments")),2000)
+    audit_event(audit,"model_reply_rejected","harness",row)
     state["steps"]+=1
     state["invalid_replies"]=state.get("invalid_replies",0)+1
-    problem="was cut off at the output limit" if cut else "contained no tool call"
-    notice=f"Harness notice: your last reply {problem} and was not run. Send exactly one complete tool call."
+    if cut:
+        notice="Harness notice: your last reply was cut off at the output limit and was not run. "
+    elif misparsed:
+        notice=("Harness notice: the server parsed the arguments of your last tool call incorrectly ("
+                +", ".join(misparsed)+" took in another argument; an empty string value causes this), "
+                "so it was not run. Send the call again without empty string values. To delete text with "
+                "edit_file, keep a neighbouring line in both old and new so that new is not empty. ")
+    else:
+        notice="Harness notice: your last reply contained no tool call and was not run. "
+    notice+="Send exactly one complete tool call."
     if finalize:
         notice+=f" Keep the finish_task summary within {SUMMARY_LIMIT} characters."
     state["history"].append({"role":"user","content":notice})
@@ -667,10 +701,13 @@ def run(args):
             break
         message=choice["message"]
         calls=message.get("tool_calls") or []
-        if choice["finish_reason"]=="length" or not calls:
-            # A cut-off reply or one without a tool call is a step, not a worker failure.
+        # Only the first call runs, so only its arguments are checked for misparsing.
+        misparsed=misparsed_arguments(calls[0]) if calls else []
+        if choice["finish_reason"]=="length" or not calls or misparsed:
+            # A cut-off reply, one without a tool call, or one whose arguments the server misparsed
+            # is a step, not a worker failure, and nothing in it runs.
             limit=state.get("project",{}).get("limits",{}).get("no_progress_steps",NO_PROGRESS_STEPS)
-            verdict=reject_reply(state,choice,body,output,args.finalize,limit,audit)
+            verdict=reject_reply(state,choice,body,output,args.finalize,limit,audit,misparsed)
             if verdict:
                 audit_event(audit,"halt","harness",autogate.halt(state,{**verdict,"recent":state["facts"][-4:]}))
             atomic_write(checkpoint,state_bytes(state))
