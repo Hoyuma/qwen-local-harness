@@ -192,14 +192,14 @@ def _environment():
     return env
 
 
-def _execute(argv, cwd, timeout, checkpoint=None):
+def _execute(argv, cwd, timeout, checkpoint=None, extra_env=None):
     options = {}
     if os.name == "nt":
         options["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         options["start_new_session"] = True
     start = time.monotonic()
-    process = procs.popen(argv, cwd=cwd, env=_environment(), stdin=subprocess.DEVNULL,
+    process = procs.popen(argv, cwd=cwd, env={**_environment(), **(extra_env or {})}, stdin=subprocess.DEVNULL,
                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, **options)
     # The gate runs in its own process group / session; record it so task_stop(now) can end it
     # even after the runner that started it has been killed.
@@ -312,6 +312,79 @@ def run_gate(files, state, checkpoint):
     return {"status": entry["status"], "result": entry, "output_tail": tail,
             "scope": scope_report(manifest(files.root), state["project"]["baseline"], state["write_paths"]),
             **review_diff(files, checkpoint, state["write_paths"])}
+
+
+# --- Qwen's own test runs (run_tests) ------------------------------------------------------
+
+UNITTEST_SELECTOR = re.compile(r"[A-Za-z_][\w.]*")
+PYTEST_SELECTOR = re.compile(r"[\w./-]+\.py(::[\w\[\]-]+)*")
+SELF_TEST_NOTE = ("Self-test result for your information only: it does not count for the gate. "
+                  "Call request_behavior when the change is ready.")
+
+
+def self_test_command(argv, kind, selector, protected):
+    """The gate command narrowed to `selector`, and the extra environment it needs. Raises
+    ValueError for a malformed selector, one outside the protected test files, or a command that
+    cannot be narrowed. Only the selector comes from Qwen; options and the command stay fixed."""
+    if not selector:
+        return argv, {}
+    if len(selector) > 200:
+        raise ValueError("Keep the selector within 200 characters")
+    if kind == "unittest" and "unittest" in argv and UNITTEST_SELECTOR.fullmatch(selector):
+        parts = selector.split(".")
+        modules = {"/".join(parts[:end]) + ".py" for end in range(1, len(parts) + 1)}
+        if not any(path == module or path.endswith("/" + module) for path in protected for module in modules):
+            raise ValueError("The selector must name a test in the protected test files")
+        # -k keeps discovery (and isolated mode) as configured and runs only the matching tests.
+        return argv + ["-k", selector], {}
+    if kind == "pytest" and any("pytest" in part for part in argv) and PYTEST_SELECTOR.fullmatch(selector):
+        if selector.split("::")[0] not in protected:
+            raise ValueError("The selector must name a test in the protected test files")
+        return argv + [selector], {}
+    if kind == "unittest":
+        raise ValueError("Use a unittest name such as test_module.TestClass.test_method")
+    if kind == "pytest":
+        raise ValueError("Use a pytest node id such as tests/test_x.py::test_name")
+    raise ValueError("This project's test command does not take a selector; omit it")
+
+
+def run_self_test(files, state, checkpoint, selector=None):
+    """Run the operator's test command (optionally narrowed) for Qwen's information. The result is
+    kept in state["self_tests"], never in the gate's results, and does not use the gate's runs."""
+    if not is_auto(state) or not state.get("behavior"):
+        raise ValueError("run_tests is available only with an automatic test gate")
+    limits = state["project"]["limits"]
+    budget = limits.get("self_test_runs", project.SELF_TEST_RUNS)
+    used = state.get("self_test_count", 0)
+    if used >= budget:
+        return {"status": "self_test_budget_exhausted", "limit": budget,
+                "note": "Call request_behavior when the change is ready."}
+    if reason := guard(files, state):
+        return halt(state, reason)
+    settings = project.load(state["project"]["path"], files.root)
+    argv, extra_env = self_test_command(_command(settings["command"]), settings["result"], selector,
+                                        state["project"]["protected"])
+    timeout = min(limits.get("self_test_timeout_seconds", settings["timeout_seconds"]), settings["timeout_seconds"])
+    outcome = _execute(argv, files.root, timeout, checkpoint, extra_env)
+    if outcome["stopped"]:
+        state["pause_reason"] = "stopped_by_request"
+        return {"status": "stopped", "note": "The self-test was stopped; no result was recorded."}
+    if reason := guard(files, state):
+        return halt(state, {**reason, "during": "self_test"})
+    passed, failed, failures = parse(settings["result"], outcome["output"], outcome["exit_code"],
+                                     outcome["timed_out"])
+    number = used + 1
+    state["self_test_count"] = number
+    log = Path(checkpoint).with_name(f"self-test-{number}.log")
+    atomic_write(log, outcome["output"].encode("utf-8"))
+    entry = {"run": number, "selector": selector, "sha256": behavior.snapshot(files, state["behavior"]),
+             "status": "passed" if failed == 0 and outcome["exit_code"] == 0 else "failed",
+             "passed": passed, "failed": failed, "failures": failures, "exit_code": outcome["exit_code"],
+             "timed_out": outcome["timed_out"], "duration_ms": outcome["duration_ms"], "log_path": str(log),
+             "at": time.time()}
+    state["self_tests"] = (state.get("self_tests", []) + [entry])[-16:]
+    return {**{key: entry[key] for key in ("status", "passed", "failed", "failures", "timed_out", "duration_ms")},
+            "output_tail": outcome["output"][-1500:], "runs_left": budget - number, "note": SELF_TEST_NOTE}
 
 
 # --- reviewer verdicts ---------------------------------------------------------------------

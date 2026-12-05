@@ -46,6 +46,9 @@ TOOLS = {
                              {"profile":"string"}, {"path":"string"}),
     "git_review": ("Read Git status or an unstaged or staged diff from the operator-selected clone.",
                    {"view":"string"}, {}),
+    "run_tests": ("Run the operator's fixed tests yourself, optionally narrowed by selector (a unittest name such as "
+                  "test_module.TestClass.test_method, or a pytest node id). For information only: it does not count "
+                  "for the gate and has a limited number of runs.", {}, {"selector":"string"}),
     "request_behavior": ("Request the operator's behavioral tests for the current source. The task pauses until results arrive.",
                          {}, {}),
     "search_public": ("Search the public Playwright Python issue tracker.", {"query":"string"}, {}),
@@ -56,7 +59,7 @@ TOOLS = {
 }
 
 
-def schema(public_search, git_review, behavior_enabled=False):
+def schema(public_search, git_review, behavior_enabled=False, self_test=False):
     return [
         {"type":"function","function":{"name":name,"description":description,"parameters":{
             "type":"object", "properties":{key:value if isinstance(value,dict) else {"type":value}
@@ -66,6 +69,7 @@ def schema(public_search, git_review, behavior_enabled=False):
         if (public_search or name not in ("search_public","read_public"))
         and (git_review or name!="git_review")
         and (behavior_enabled or name!="request_behavior")
+        and (self_test or name!="run_tests")
     ]
 
 
@@ -492,7 +496,14 @@ def valid(value, spec):
                     and all(valid(item[key],items["properties"][key]["type"]) for key in item) for item in value))
 
 
-def dispatch(name, args, files, research, state):
+def self_test_enabled(state):
+    """run_tests is listed for automatic gates whose [limits] self_test_runs is not 0."""
+    limits=(state.get("project") or {}).get("limits") or {}
+    return (autogate.is_auto(state) and bool(state.get("behavior"))
+            and limits.get("self_test_runs",project.SELF_TEST_RUNS)>0)
+
+
+def dispatch(name, args, files, research, state, checkpoint=None):
     if name not in TOOLS or not isinstance(args,dict):
         raise ValueError("Unknown tool or invalid arguments")
     _,required,optional=TOOLS[name]
@@ -542,6 +553,10 @@ def dispatch(name, args, files, research, state):
         state["sources"]=(state.get("sources",[])+[
             {key:source[key] for key in ("number","title","url")}])[-8:]
         return source
+    if name=="run_tests":
+        if not self_test_enabled(state) or checkpoint is None:
+            raise ValueError("run_tests is not enabled for this task")
+        return autogate.run_self_test(files,state,checkpoint,args.get("selector"))
     if name=="list_changes":
         return {"changes":state.get("changes",[])}
     if name=="git_review" and not state.get("git_review"):
@@ -707,7 +722,8 @@ def run(args):
             audit_event(audit,"halt","harness",halted)
             return {"halted":state["halted"]}
     deadline=time.monotonic()+args.turn_seconds
-    tools=schema(state.get("public_search",False),state.get("git_review",False),bool(state.get("behavior")))
+    tools=schema(state.get("public_search",False),state.get("git_review",False),bool(state.get("behavior")),
+                 self_test_enabled(state))
     if args.finalize:
         if refused:=finalize_refusal(files,state):
             # An unmet precondition is an answer, not a worker failure: report each check.
@@ -810,7 +826,7 @@ def run(args):
                     raise ValueError("Send one tool call per turn; this call did not run")
                 if args.finalize and name!="finish_task":
                     raise ValueError("Finalize allows only finish_task")
-                result=dispatch(name,arguments,files,research,state)
+                result=dispatch(name,arguments,files,research,state,checkpoint)
             except (ValueError, OSError, TypeError, subprocess.SubprocessError) as error:
                 result={"error":str(error)}
             with audit.open("a",encoding="utf-8") as log:

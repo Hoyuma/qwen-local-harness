@@ -100,7 +100,16 @@ max_runs = 3                      # 1〜8
 protected = ["tests/**"]          # 書き込み先と重ねられない
 [review]
 max_rejects = 2                   # 0〜8
+[limits]
+self_test_runs = 6                # Qwen の run_tests の回数（0〜20、0 で一覧から外す）
+self_test_timeout_seconds = 120   # run_tests の時間の上限（gate の timeout_seconds を超えない）
 ```
+
+`run_tests(selector?)` は、自動モードでゲートがあるときだけ Qwen の道具の一覧に入ります。`[gate] command` と同じコマンドを、Qwen が自分で実行します。
+- `selector` で絞り込めます。unittest では `-k` に渡す名前（例 `test_module.TestClass.test_method`）、pytest ではノード ID（例 `tests/test_x.py::test_y`）です。どちらも protected のテストファイルを指すものだけを受け付け、それ以外の引数やオプションは渡せません。
+- 結果は参考の情報です。`checkpoint.json` の `self_tests` とログ `self-test-<n>.log` に残し、ゲートの結果（`behavior.results`）には入れません。`max_runs` も減りません。終わるには、今までどおり `request_behavior` → `run_gate` → レビューが必要です。
+- 実行の前後に、ゲートと同じ確認をします（設定、protected、範囲外の変更）。`task_stop` で止まり、止めたときは何も記録しません。
+- Qwen に返すのは、合否の数、失敗名（12 件まで）、出力の末尾 1,500 文字、残りの回数です。Qwen の書いたコードがホスト上で実行される回数はその分増えます。0 にすれば、今までと同じです。
 
 タスク開始時に、設定のSHA-256、protectedに一致するファイル一覧、作業コピー全体の一覧、書き込み対象の元テキスト（`baseline.json`）を固定します。以後、次のいずれかで `halted` になり、人への通知対象になります（`notify_operator: true`）。
 

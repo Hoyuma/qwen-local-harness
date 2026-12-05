@@ -8,6 +8,7 @@ from .workspace import digest
 AUTONOMY = ("manual", "auto-until-pr", "full-auto")
 PARSERS = ("unittest", "pytest", "exit_code")
 RUNTIME_KEYS = ("ctx", "batch", "ubatch", "n_cpu_moe", "parallel")
+SELF_TEST_RUNS = 6
 MAX_GATE_SECONDS = 3600  # Gate runs are background jobs, so they are no longer bound by the MCP timeout.
 
 
@@ -66,8 +67,13 @@ def load(path, workspace):
         "limits": {"max_job_minutes": _integer(limits, "max_job_minutes", 1, 120, 10),
                    "max_task_minutes": _integer(limits, "max_task_minutes", 1, 1440, 120),
                    "max_steps": _integer(limits, "max_steps", 1, 400, 80),
-                   "no_progress_steps": _integer(limits, "no_progress_steps", 4, 60, 12)},
+                   "no_progress_steps": _integer(limits, "no_progress_steps", 4, 60, 12),
+                   # Qwen's own test runs (run_tests): 0 removes the tool; never longer than the gate.
+                   "self_test_runs": _integer(limits, "self_test_runs", 0, 20, SELF_TEST_RUNS)},
     }
+    settings["limits"]["self_test_timeout_seconds"] = min(
+        _integer(limits, "self_test_timeout_seconds", 1, MAX_GATE_SECONDS, settings["timeout_seconds"]),
+        settings["timeout_seconds"])
     if settings["result"] not in PARSERS:
         raise ValueError("gate.result must be one of " + ", ".join(PARSERS))
     if autonomy != "manual":
