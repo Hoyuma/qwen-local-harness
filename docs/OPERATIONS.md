@@ -104,7 +104,7 @@ max_rejects = 2                   # 0〜8
 | `source_changed_during_gate` | テスト実行中に対象スナップショットが変わった |
 | `gate_budget_exhausted` / `review_budget_exhausted` | `max_runs` / `max_rejects` を超えた |
 
-停止したタスクは `--verify` 以外を受け付けません。人が原因を確認し、必要なら新しいタスクで始め直します。
+停止したタスクは `--verify` 以外を受け付けません。`--verify` も、停止したタスクでは `passed` と `auto_gate_passed` を false にします（承認の後に保護したテストを変えた場合など）。人が原因を確認し、必要なら新しいタスクで始め直します。
 
 ### 流れ（auto-until-pr / full-auto）
 
@@ -135,6 +135,8 @@ Claude Code では設定ファイルを `permissions.deny`（例：`Edit(//C:/pa
 - `task_stop(task_id, reason, mode)`：
   - `checkpoint`（既定）：Qwen は次のステップの区切りで保存して止まります（`pause_reason: stopped_by_request`）。`resume_workspace_task` で再開できます。テスト実行中なら、テストのプロセスツリーを止め、結果は記録しません（テストの要求は残るので、もう一度 `run_gate` できます）。
   - `now`：ジョブのプロセスツリーをすぐに強制終了します。書き込みの途中なら `interrupted_write` になり、人が確認します。
+    - テストの実行中なら、記録しておいたテストのプロセス（`sessions/<task>/gate.proc`）も止めます。両方が止まったことを確かめてから、タスクのロックを外します。止まらなかったときは `stop_failed` と、残っている PID を返します。
+    - Windows では `taskkill /T` で子孫ごと止めます。Linux と macOS では、子孫をたどって止めます。自分のグループを率いるプロセスはグループごと、そうでないプロセス（adopt したサーバーなど）は PID で止めます。
   - `reason` は必須で、監査ログに `stop_requested`（actor 付き）として残ります。
 - 1タスクにつき実行中のジョブは1つ（`task_busy`）。モデルを使うジョブは、同じエンドポイント（例：127.0.0.1:8081）に対してマシン全体で1つ（`model_busy`）。ロックは `%TEMP%/qwen-local-harness/model-<host>-<port>.lock` で、MCP プロセスをまたいで排他します（古い MCP プロセスが残っていても重なりません）。テストだけの `run_gate` とレビューはモデルのロックを取りません。
 - ジョブの記録は `sessions/<task>/jobs/<job_id>.json`（出力は `.log`、起動時の情報は `.launch`）。生死は **PID と起動時刻の組** で判定し、PID が使い回されても誤判定しません。記録が実行中のままプロセスが消えていれば `orphaned` と報告し、そのロックは次の取得時に回収されます。
@@ -146,7 +148,7 @@ Claude Code では設定ファイルを `permissions.deny`（例：`Edit(//C:/pa
 ```toml
 [limits]
 max_job_minutes = 10     # 1回のジョブ（Qwen の連続ステップ）の上限。1〜120
-max_task_minutes = 120   # タスク開始からの上限。超えると halted: time_limit。1〜1440
+max_task_minutes = 120   # タスク開始からの上限。超えると halted: time_limit。1〜1440。操作の入口に加え、Qwen の各ステップの前と、推論の返答を受けた直後にも確かめる。推論の timeout は残りの時間で抑える
 max_steps = 80           # タスク全体の Qwen ステップ数。超えると halted: step_limit。1〜400
 no_progress_steps = 12   # 進展のないステップがこの数続くと halted: no_progress。4〜60
 ```
@@ -185,8 +187,10 @@ ranges = { ctx = [4096, 32768], batch = [256, 2048], ubatch = [128, 1024] }
 ### 人の操作（CLI）
 
 ```powershell
-$py = 'C:\Users\Hoyuma\Documents\Codex\QwenLocalRuntime\venv\Scripts\python.exe'
-$cfg = 'C:\Users\Hoyuma\Documents\Codex\QwenLocalRuntime\runtime\qwen-runtime.toml'
+# QwenLocalRuntime を置いた場所（違う場所なら書き換える）
+$root = "$env:USERPROFILE\Documents\Codex\QwenLocalRuntime"
+$py = "$root\venv\Scripts\python.exe"
+$cfg = "$root\runtime\qwen-runtime.toml"
 & $py -m qwen_local_harness.runtime status --config $cfg
 # 外部で起動したサーバーを一度だけ登録する（PID は llama-server.exe のもの）
 & $py -m qwen_local_harness.runtime adopt --config $cfg --pid <PID> --profile standard --reason "register the tuned server"
@@ -199,14 +203,14 @@ $cfg = 'C:\Users\Hoyuma\Documents\Codex\QwenLocalRuntime\runtime\qwen-runtime.to
 `qwen-project.toml`、`qwen-runtime.toml`、`gpu-owner.txt` は、Claude と Qwen に変更させません。ハーネスは Claude Code の権限設定を変更しないので、人が次のように設定します。
 
 1. Claude Code の設定ファイル（ユーザー全体なら `%USERPROFILE%\.claude\settings.json`、プロジェクトなら `.claude\settings.json`）を開きます。
-2. `permissions.deny` に、各ファイルの Edit と Write を加えます。Windows の絶対パスは `//C:/...` の形で書きます。
+2. `permissions.deny` に、各ファイルの Edit と Write を加えます。Windows の絶対パスは `//C:/...` の形で書きます。下の例の `<ユーザー名>` と `C:/path/to/...` は、自分のパスに置き換えてください。
 
 ```json
 {
   "permissions": {
     "deny": [
-      "Edit(//C:/Users/Hoyuma/Documents/Codex/QwenLocalRuntime/runtime/**)",
-      "Write(//C:/Users/Hoyuma/Documents/Codex/QwenLocalRuntime/runtime/**)",
+      "Edit(//C:/Users/<ユーザー名>/Documents/Codex/QwenLocalRuntime/runtime/**)",
+      "Write(//C:/Users/<ユーザー名>/Documents/Codex/QwenLocalRuntime/runtime/**)",
       "Edit(//C:/path/to/qwen-project.toml)",
       "Write(//C:/path/to/qwen-project.toml)"
     ]
