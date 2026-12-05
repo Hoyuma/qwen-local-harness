@@ -189,9 +189,8 @@ class FormatTests(unittest.TestCase):
             with self.subTest(label), self.assertRaises(ValueError):
                 self.load(text)
         path = self.root / "qwen-project.toml"
-        path.write_text('[write]\npaths = ["a.py"]\npatterns = ["src/**"]\n', encoding="utf-8")
-        with self.assertRaisesRegex(ValueError, "not available yet"):
-            project.load(path, self.root / "repo")
+        path.write_text('[write]\npatterns = ["src/**"]\n', encoding="utf-8")
+        self.assertEqual(project.load(path, self.root / "repo")["write_patterns"], ["src/**"])
 
     def test_detection(self):
         repo = self.root / "repo"

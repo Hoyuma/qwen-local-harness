@@ -146,6 +146,22 @@ self_test_timeout_seconds = 120   # run_tests の時間の上限（gate の time
 
 停止したタスクは `--verify` 以外を受け付けません。`--verify` も、停止したタスクでは `passed` と `auto_gate_passed` を false にします（承認の後に保護したテストを変えた場合など）。人が原因を確認し、必要なら新しいタスクで始め直します。
 
+### 書き込み先のパターン（write.patterns）
+
+```toml
+[write]
+paths = ["src/app/config.py"]        # 完全一致（パターンがあれば空でも構いません）
+patterns = ["src/app/**/*.py"]       # glob で 0〜32。* と ? は 1 つのフォルダーの中、** はフォルダーをまたぐ
+max_pattern_files = 50               # パターンに一致してよいファイルの数（1〜500、既定 50）
+```
+
+- パターンに一致するファイルにも書けます（新しいファイルを作ることもできます）。ただし、保護するファイル（gate.protected に一致するもの）は、パターンに一致しても書けません。
+- パターンには、ワイルドカードを 1 つ以上含めてください。`..`、絶対パス、`\` は拒否します。ワイルドカードのないファイルは write.paths に書きます。
+- テストとレビューの対象となる版（snapshot）は、write.paths のファイルに、その時点でパターンに一致するすべてのファイルを加えて作ります。パターンでファイルを作ったり消したりすると、版が変わるので、テストとレビューをやり直します。
+- レビューの差分には、パターンに一致するファイルの変更も入ります。作業の開始時にあったファイルが消えた場合も入ります。範囲外の変更の検出は、write.paths とパターンを合わせて判断します。
+- 一致するファイルが max_pattern_files に達すると、Qwen は新しいファイルを作れません（既存のファイルは直せます）。ほかの手段で上限を超えたら、`halted: needs_operator_config`（`detail: pattern_limit`）で止めます。project_prepare の 2 回目も、上限を超えていれば `needs_operator_config` を返します。
+- パターンがあるタスクは、`[agent] mode` を決めていなければ deliberate で始めます。Qwen には、書き込み先とパターンを、最初のメッセージで一度だけ伝えます。
+
 ### 流れ（auto-until-pr / full-auto）
 
 1. `run_workspace_task` → Qwenが編集し `request_behavior` を呼ぶと `pause_reason: gate_requested` で止まる
@@ -199,7 +215,7 @@ Claude Code では設定ファイルを `permissions.deny`（例：`Edit(//C:/pa
 - **作業を始めるとき**：`QWEN_PROJECT_CONFIG` の隣に `prepared.json` があれば、`run_workspace_task` は始める前に、設定の sha256、ブランチ、保護するファイルが記録と同じかを確かめます。違えば `prepared_mismatch` を返して始めません。そのときは project_prepare をもう一度呼びます。
 - 片付け（人だけ）：`& $py -m qwen_local_harness.project_prepare --parent <親フォルダー> --remove --reason "..."`。prepare.json のあるフォルダーだけを消します。MCP からはできません。
 - MCP の `project_prepare` はジョブとして動きます（`wait_seconds` を過ぎたら `job_status`）。ジョブの記録は一時フォルダーの `qwen-local-harness\prepare` に置きます（`QWEN_PREPARE_JOBS` で変えられます）。人は CLI でも同じ操作ができます：`& $py -m qwen_local_harness.project_prepare --parent <親フォルダー> --source <リポジトリ> --base main --name <名前>`。
-- 設定ファイルの先頭には `schema = 1` を書いてください。書いていないファイルも 1 として読みます。`write.patterns` はまだ使えません（書くと拒否します）。
+- 設定ファイルの先頭には `schema = 1` を書いてください。書いていないファイルも 1 として読みます。`write.patterns` の扱いは「自動関門」の節に書きました。
 
 ## 長い作業（ジョブ）と停止
 

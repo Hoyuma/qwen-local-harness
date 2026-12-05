@@ -4,7 +4,7 @@ import re
 import tomllib
 from pathlib import Path
 
-from . import tiers
+from . import scope, tiers
 from .workspace import digest
 
 AUTONOMY = ("manual", "auto-until-pr", "full-auto")
@@ -58,9 +58,15 @@ def load(path, workspace):
     limits = document.get("limits", {})
     if not all(isinstance(table, dict) for table in (write, gate, review, limits)):
         raise ValueError("write, gate, review and limits must be tables")
-    if set(write) - {"paths"}:
-        raise ValueError("[write] accepts paths" + (" (write.patterns is not available yet)" if "patterns" in write else ""))
-    paths = _strings(write.get("paths"), "write.paths", 1, 64)
+    if set(write) - {"paths", "patterns", "max_pattern_files"}:
+        raise ValueError("[write] accepts paths, patterns and max_pattern_files")
+    patterns = [scope.check_pattern(item) for item in _strings(write.get("patterns", []), "write.patterns", 0,
+                                                                  scope.MAX_PATTERNS)]
+    if len(set(patterns)) != len(patterns):
+        raise ValueError("write.patterns must be distinct")
+    # With patterns, write.paths may be empty; without them it names 1 to 64 files.
+    paths = _strings(write.get("paths", [] if patterns else None), "write.paths", 0 if patterns else 1, 64)
+    pattern_limit = _integer(write, "max_pattern_files", 1, scope.MAX_PATTERN_FILES, scope.PATTERN_FILES)
     if len({item.casefold() for item in paths}) != len(paths):
         raise ValueError("write.paths must be distinct")
     protected = _strings(gate.get("protected", []), "gate.protected", 0, 64)
@@ -73,6 +79,8 @@ def load(path, workspace):
         "schema": schema,
         "autonomy": autonomy,
         "write_paths": paths,
+        "write_patterns": patterns,
+        "pattern_limit": pattern_limit,
         "protected": protected,
         "max_runs": _integer(gate, "max_runs", 1, 8, 3),
         "max_rejects": _integer(review, "max_rejects", 0, 8, 2),

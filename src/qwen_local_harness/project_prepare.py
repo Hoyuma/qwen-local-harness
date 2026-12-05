@@ -28,7 +28,7 @@ import time
 import tomllib
 from pathlib import Path
 
-from . import autogate, procs, project
+from . import autogate, procs, project, scope
 from .workspace import atomic_write, digest
 
 SCHEMA = 1
@@ -284,6 +284,10 @@ def second_call(parent, runtime_config=None, actor="operator"):
     bad = {path: why for path in settings["write_paths"] if (why := bad_write_path(paths["repo"], path))}
     if bad:
         return {"status": "needs_operator_config", "error": "unusable write.paths", "paths": bad}
+    matched = scope.pattern_files(paths["repo"], settings["write_patterns"], settings["protected"])
+    if len(matched) > settings["pattern_limit"]:
+        return {"status": "needs_operator_config", "error": "more files match write.patterns than max_pattern_files",
+                "files": len(matched), "limit": settings["pattern_limit"], "examples": matched[:20]}
     entries = autogate.manifest(paths["repo"])
     protected = autogate.protected_manifest(entries, settings["protected"])
     if not protected:

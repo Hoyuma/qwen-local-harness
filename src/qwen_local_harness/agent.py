@@ -10,7 +10,7 @@ import time
 import uuid
 from pathlib import Path
 
-from . import autogate, behavior, jobs, project, tiers
+from . import autogate, behavior, jobs, project, scope, tiers
 from .qwen_propose import open_request, request
 from .research import Workspace as PublicResearch
 from .workspace import Files, atomic_write, digest
@@ -158,6 +158,12 @@ def messages(state, finalize=False):
                 "Behavioral test gate: request_behavior asks the operator to review and test the current source. "
                 "Finish requires a passing result for the current bytes. Operator outcomes are reported in the "
                 "conversation."})
+    if state.get("write_patterns"):
+        # Static for the whole task, so the prompt prefix stays the same.
+        initial.append({"role":"user","content":
+            "Writable files: "+(", ".join(state["write_paths"]) or "none listed")+"; also files matching "
+            +", ".join(state["write_patterns"])+" (** spans folders), except protected files, at most "
+            f"{state['pattern_limit']} such files."})
     # Reviewer feedback is appended to the history too (sync_gate_notes), not placed here.
     if state.get("snapshot"):
         # Frozen at the last compaction so the prompt prefix stays identical between steps (prompt cache).
@@ -583,8 +589,18 @@ def dispatch(name, args, files, research, state, checkpoint=None):
         raise ValueError("Wrong argument type")
     allowed_paths=state.get("write_paths")
     if allowed_paths is not None and name in WRITE_TOOLS:
-        if args["path"] not in allowed_paths:
-            raise ValueError("Write path is outside the operator's allowlist")
+        patterns=state.get("write_patterns") or []
+        protected=(state.get("project") or {}).get("protected_patterns",[])
+        path=args["path"]
+        if path not in allowed_paths:
+            if not patterns or not (scope.could_contain(path,patterns,protected) if name=="make_directory"
+                                    else scope.writable(path,allowed_paths,patterns,protected)):
+                raise ValueError("Write path is outside the operator's allowlist")
+            if name!="make_directory":
+                existing=scope.pattern_files(files.root,patterns,protected)
+                if path not in existing and len(existing)>=state["pattern_limit"]:
+                    raise ValueError(f"write.patterns already match {len(existing)} files, the operator's limit; "
+                                     "change existing files instead")
     if name=="request_behavior":
         if not state.get("behavior"):
             raise ValueError("Behavioral testing was not configured by the operator")

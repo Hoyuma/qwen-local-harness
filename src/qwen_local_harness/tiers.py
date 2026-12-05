@@ -36,6 +36,8 @@ def initial_tier(state, files, mode="auto"):
     if mode in TIERS:
         return mode, "operator"
     paths = state.get("write_paths") or []
+    if state.get("write_patterns"):
+        return "deliberate", "write_patterns"
     if len(paths) >= 3:
         return "deliberate", "write_paths"
     for path in paths:

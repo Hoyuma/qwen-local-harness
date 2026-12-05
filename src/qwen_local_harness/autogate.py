@@ -17,10 +17,10 @@ import time
 import uuid
 from pathlib import Path
 
-from . import behavior, jobs, procs, project
+from . import behavior, jobs, procs, project, scope
 from .workspace import atomic_write, digest
 
-SKIP_DIRS = {".git", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+SKIP_DIRS = scope.SKIP_DIRS
 MAX_MANIFEST = 5000
 ENV_KEEP = ("SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "TEMP", "TMP", "COMSPEC", "HOME",
             "USERPROFILE", "LANG", "LC_ALL")
@@ -59,21 +59,30 @@ def protected_manifest(entries, patterns):
             if any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)}
 
 
-def scope_report(entries, baseline, write_paths):
-    allowed = set(write_paths)
+def write_scope(state):
+    """(write paths, write patterns, protected patterns) of a task."""
+    return (state.get("write_paths") or [], state.get("write_patterns") or [],
+            (state.get("project") or {}).get("protected_patterns", []))
+
+
+def scope_report(entries, baseline, write_paths, patterns=(), protected=()):
     changed = sorted(path for path in set(entries) | set(baseline)
                      if entries.get(path) != baseline.get(path))
-    return {"changed": changed, "out_of_scope": [path for path in changed if path not in allowed]}
+    return {"changed": changed, "out_of_scope": [path for path in changed
+                                                 if not scope.writable(path, write_paths, patterns, protected)]}
 
 
 def baseline_path(checkpoint):
     return Path(checkpoint).with_name("baseline.json")
 
 
-def review_diff(files, checkpoint, write_paths, limit=6000):
+def review_diff(files, checkpoint, write_paths, limit=6000, patterns=(), protected=()):
     saved = json.loads(baseline_path(checkpoint).read_text(encoding="utf-8"))
     parts = []
-    for path in write_paths:
+    # Pattern files: those there now and those there at the start (a removed file shows as deleted).
+    extra = sorted({*scope.pattern_files(files.root, patterns, protected),
+                    *(path for path in saved if scope.writable(path, (), patterns, protected))} - set(write_paths))
+    for path in [*write_paths, *extra]:
         before = saved.get(path)
         try:
             after = files.read_bytes(files.path(path)).decode("utf-8-sig")
@@ -95,7 +104,12 @@ def configure(files, state, checkpoint, settings):
     """Bind a new task to the operator's settings, the protected files and a baseline."""
     entries = manifest(files.root)
     state["write_paths"] = settings["write_paths"]
-    state["behavior"] = behavior.configure(files, settings["write_paths"], settings["max_runs"])
+    patterns = settings.get("write_patterns") or []
+    if patterns:
+        state["write_patterns"] = patterns
+        state["pattern_limit"] = settings["pattern_limit"]
+    state["behavior"] = behavior.configure(files, settings["write_paths"], settings["max_runs"], patterns,
+                                           settings["protected"])
     state["project"] = {
         "path": settings["path"], "sha256": settings["sha256"], "autonomy": settings["autonomy"],
         "protected": protected_manifest(entries, settings["protected"]),
@@ -106,7 +120,7 @@ def configure(files, state, checkpoint, settings):
     }
     state["reviews"] = []
     texts = {}
-    for path in settings["write_paths"]:
+    for path in [*settings["write_paths"], *scope.pattern_files(files.root, patterns, settings["protected"])]:
         try:
             texts[path] = files.read_bytes(files.path(path)).decode("utf-8-sig")
         except (ValueError, OSError):
@@ -141,9 +155,15 @@ def guard(files, state):
     if now != meta["protected"]:
         changed = sorted(p for p in set(now) | set(meta["protected"]) if now.get(p) != meta["protected"].get(p))
         return {"reason": "protected_changed", "paths": changed[:20]}
-    scope = scope_report(entries, meta["baseline"], state["write_paths"])
-    if scope["out_of_scope"]:
-        return {"reason": "out_of_scope_change", "paths": scope["out_of_scope"][:20]}
+    report = scope_report(entries, meta["baseline"], *write_scope(state))
+    if report["out_of_scope"]:
+        return {"reason": "out_of_scope_change", "paths": report["out_of_scope"][:20]}
+    if state.get("write_patterns"):
+        count = len(scope.pattern_files(files.root, state["write_patterns"], meta["protected_patterns"]))
+        if count > state["pattern_limit"]:
+            return {"reason": "needs_operator_config", "detail": "pattern_limit", "files": count,
+                    "limit": state["pattern_limit"],
+                    "note": "More files match write.patterns than [write] max_pattern_files allows."}
     return None
 
 
@@ -280,7 +300,8 @@ def run_gate(files, state, checkpoint):
         return halt(state, {"reason": "gate_budget_exhausted", "limit": gate["limit"]})
     if requested.get("status") != "operator_review_required":
         return {"status": "already_tested", "result": requested,
-                **review_diff(files, checkpoint, state["write_paths"])}
+                **review_diff(files, checkpoint, state["write_paths"], patterns=write_scope(state)[1],
+                              protected=write_scope(state)[2])}
     pending = gate["pending"]
     argv = _command(settings["command"])
     outcome = _execute(argv, files.root, settings["timeout_seconds"], checkpoint)
@@ -311,8 +332,9 @@ def run_gate(files, state, checkpoint):
     state["pause_reason"] = "review_required" if entry["status"] == "passed" else "gate_failed"
     tail = outcome["output"][-1500:]
     return {"status": entry["status"], "result": entry, "output_tail": tail,
-            "scope": scope_report(manifest(files.root), state["project"]["baseline"], state["write_paths"]),
-            **review_diff(files, checkpoint, state["write_paths"])}
+            "scope": scope_report(manifest(files.root), state["project"]["baseline"], *write_scope(state)),
+            **review_diff(files, checkpoint, state["write_paths"], patterns=write_scope(state)[1],
+                          protected=write_scope(state)[2])}
 
 
 # --- Qwen's own test runs (run_tests) ------------------------------------------------------
