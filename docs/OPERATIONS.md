@@ -61,6 +61,16 @@
   - 同じ種類の合図で 2 回見直したあと、その合図がまた出たら `halted: needs_guidance` で止めます。止めるときは、計画を添えます。圧縮と deliberate の開始は、この数に入れません。
   - finalize では見直しを求めません。
   - `job_status` の `progress.tier` に今の段を出します。
+- 思考：deliberate の段で見直しを求められたステップ（最初の計画と、合図に応える `update_plan`）でだけ、`enable_thinking: true`（`reasoning_effort: low`）で頼みます。
+  - そのステップだけ出力の上限を 2,048 にし、圧縮と余白の計算にも同じ値を使います。切れたら、ほかと同じく受け付けなかった応答として扱います。
+  - 回数の上限は `[agent] think_steps`（0〜12、**既定 0 で無効**）です。既定の値は、テンプレートの確認と実機の測定のあとで決めます。
+  - 思考の本文は履歴に残しません。監査ログの `thinking` に、先頭 400 文字とトークン数を残します。頼んでいないのに思考が返ってきたときも同じです（`requested: false`）。
+  - `job_status` の `progress.think_used` に使った回数を出します。
+  - 注意：テンプレートによっては、思考の有無で system の先頭行が変わります（Qwen4 の ggml-org 版は `Reasoning effort is set to off.`）。その場合、思考するステップと、その次のステップで、プロンプトの全体を処理し直します。モデルを替えたら、次の手順で確かめてから有効にしてください。
+    ```powershell
+    & $py -m qwen_local_harness.template_probe <試行のフォルダか checkpoint.json> --out <出力先>
+    ```
+    サーバーの /props からテンプレートを取り出して保存し（ファイル名に SHA-256 の先頭）、/apply-template で 4 通りを比べます。結果は report.txt と report.json に書きます。比べるのは、生成プロンプトありで思考のオンとオフ、生成プロンプトなしで同じ比較、前の assistant ターンに思考の本文があるときとないとき（思考オフ、思考オン）です。先頭が保たれないときは、終了コードが 1 になります。
 - finalize でも道具の一覧は変えません（プロンプトのキャッシュを生かすため）。`finish_task` 以外の呼び出しはエラーとして返します。指示文で要約を 600 文字以内に求めます。テストの結果は、先頭のメッセージには埋め込まず、ゲートの実行後に履歴の末尾へ追記します（`Test outcome (harness record ...)`、manual では `Operator outcome`）。そのため、ゲートの前後でプロンプトの先頭がそろい、キャッシュが効きます。圧縮のスナップショットには、最新の結果を載せます。reject したときのレビューの理由も、次の実行の初めに、テストの結果のあとへ 1 回だけ追記します（`Reviewer feedback on the previous candidate (harness record; ...)`）。approve しても消さないので、reject と approve の前後でもプロンプトの先頭は変わりません。スナップショットには、最後のレビューが reject のときだけ、その理由を載せます。
 
 <a id="demo-approval"></a>
@@ -112,6 +122,7 @@ protected = ["tests/**"]          # 書き込み先と重ねられない
 max_rejects = 2                   # 0〜8
 [agent]
 mode = "auto"                     # auto | light | deliberate（段の固定）
+think_steps = 0                   # 思考してよいステップの数（0〜12、0 で無効）
 [limits]
 self_test_runs = 6                # Qwen の run_tests の回数（0〜20、0 で一覧から外す）
 self_test_timeout_seconds = 120   # run_tests の時間の上限（gate の timeout_seconds を超えない）

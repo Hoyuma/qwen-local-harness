@@ -13,6 +13,7 @@ MODES = ("auto",) + TIERS
 REWORK_WRITES = 4      # a fifth write to one path is rework
 QUIET_STEPS = 3        # steps without a signal or warning after which a review is settled
 REVIEW_LIMIT = 2       # reviews of one kind of signal before needs_guidance
+THINK_STEPS = 0        # default [agent] think_steps: off until measured on the real model
 # Signals that ask for a review without counting toward needs_guidance.
 BENIGN = ("deliberate_start", "compaction")
 REASONS = {
@@ -108,6 +109,14 @@ def blocked(state, name):
     if state.get("plan_required") and name != "update_plan":
         return "Call update_plan first: the harness asked for a plan review."
     return None
+
+
+def think_now(state, finalize=False):
+    """Whether the next request may think: a deliberate task that owes a plan review (its first
+    plan, or the answer to a signal), while [agent] think_steps allows another thinking step."""
+    limit = ((state.get("project") or {}).get("agent") or {}).get("think_steps", THINK_STEPS)
+    return (not finalize and not state.get("final") and state.get("tier") == "deliberate"
+            and bool(state.get("plan_required")) and state.get("think_used", 0) < limit)
 
 
 def after_step(state, name, arguments, result, warning=None, gated=False):

@@ -92,6 +92,10 @@ INSTRUCTIONS = (
     "The user objective persists across context compaction. Re-read needed source file sections."
 )
 KWARGS={"reasoning_effort":"off","enable_thinking":False}
+# A thinking step (tiers.think_now). Its reasoning is never kept in the history, only in the audit log.
+THINK_KWARGS={"reasoning_effort":"low","enable_thinking":True}
+THINK_OUTPUT=2048
+THINK_HEAD=400           # characters of the reasoning kept in the audit log
 MAX_OUTPUT=640
 FINALIZE_OUTPUT=1024     # the finish summary can list every changed file
 SUMMARY_LIMIT=600        # characters asked for in the finish summary
@@ -175,6 +179,29 @@ def count_tokens(conversation, tools):
     template=request("/apply-template",{"messages":conversation,"tools":tools,"chat_template_kwargs":KWARGS})
     return len(request("/tokenize",{"content":template["prompt"],"parse_special":True,
                                    "add_special":False})["tokens"])
+
+
+def strip_reasoning(message):
+    """Remove the reasoning from a reply before it enters the history: reasoning_content (or
+    reasoning) and a leading <think>...</think> block in the content. Returns the removed text."""
+    parts=[str(message.pop(key) or "") for key in ("reasoning_content","reasoning") if key in message]
+    content=message.get("content")
+    if isinstance(content,str) and content.lstrip().startswith("<think>") and "</think>" in content:
+        head,_,rest=content.partition("</think>")
+        parts.append(head.lstrip()[len("<think>"):])
+        message["content"]=rest.lstrip() or None
+    return "\n".join(part.strip() for part in parts if part.strip())
+
+
+def record_thinking(state, body, reasoning, thinking, audit):
+    """Audit the reasoning of a reply: its first THINK_HEAD characters and its token count."""
+    usage=body.get("usage") or {}
+    tokens=(usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+    if tokens is None:
+        tokens=text_tokens(reasoning) if reasoning else 0
+    audit_event(audit,"thinking","harness",{"step":state["steps"]+1,"requested":thinking,"tokens":tokens,
+        "chars":len(reasoning),"head":clip(reasoning,THINK_HEAD),"finish_reason":(body.get("choices") or [{}])[0].get("finish_reason"),
+        "used":state.get("think_used",0),"usage":usage,"timings":body.get("timings")})
 
 
 def clip(text, limit):
@@ -810,11 +837,14 @@ def run(args):
             break
         if task_time_up(state,audit):
             break
+        # Thinking changes only the request (kwargs and output limit), never the tools or messages.
+        thinking=tiers.think_now(state,args.finalize)
+        step_output=THINK_OUTPUT if thinking else output
         conversation=messages(state,args.finalize)
         tokens=count_tokens(conversation,tools)
         # Compact on token volume only; --compact-every (0 = off, the default) adds a message-count trigger.
         every=getattr(args,"compact_every",0) or 0
-        if state["history"] and (tokens+output+128>=int(context*.78)
+        if state["history"] and (tokens+step_output+128>=int(context*.78)
                                  or every and len(state["history"])>=2*every):
             if compact(state,tools,args.finalize):
                 if not args.finalize:
@@ -822,7 +852,7 @@ def run(args):
                 atomic_write(checkpoint,state_bytes(state))
                 conversation=messages(state,args.finalize)
                 tokens=count_tokens(conversation,tools)
-        if tokens+output+128>=context:
+        if tokens+step_output+128>=context:
             raise ValueError("Task context exceeds the model window after compaction")
         remaining=deadline-time.monotonic()
         if remaining<=0:
@@ -836,8 +866,9 @@ def run(args):
                 break
         try:
             with open_request("/v1/chat/completions",{"model":props["model_alias"],"messages":conversation,
-                "tools":tools,"tool_choice":"required","temperature":0,"max_tokens":output,
-                "chat_template_kwargs":KWARGS},min(120,remaining)) as response:
+                "tools":tools,"tool_choice":"required","temperature":0,"max_tokens":step_output,
+                "chat_template_kwargs":THINK_KWARGS if thinking else KWARGS},
+                min(240 if thinking else 120,remaining)) as response:
                 body=json.load(response)
                 choice=body["choices"][0]
         except TimeoutError:
@@ -851,6 +882,11 @@ def run(args):
             state["pause_reason"]="time_budget"
             break
         message=choice["message"]
+        if thinking:
+            state["think_used"]=state.get("think_used",0)+1
+        reasoning=strip_reasoning(message)
+        if thinking or reasoning:
+            record_thinking(state,body,reasoning,thinking,audit)
         calls=message.get("tool_calls") or []
         # Only the first call runs, so only its arguments are checked for misparsing.
         misparsed=misparsed_arguments(calls[0]) if calls else []
@@ -858,7 +894,7 @@ def run(args):
             # A cut-off reply, one without a tool call, or one whose arguments the server misparsed
             # is a step, not a worker failure, and nothing in it runs.
             limit=state.get("project",{}).get("limits",{}).get("no_progress_steps",NO_PROGRESS_STEPS)
-            verdict=reject_reply(state,choice,body,output,args.finalize,limit,audit,misparsed)
+            verdict=reject_reply(state,choice,body,step_output,args.finalize,limit,audit,misparsed)
             if verdict:
                 audit_event(audit,"halt","harness",autogate.halt(state,{**verdict,"recent":state["facts"][-4:]}))
             atomic_write(checkpoint,state_bytes(state))

@@ -67,9 +67,9 @@ class InitialTierTests(unittest.TestCase):
         self.addCleanup(config.unlink, missing_ok=True)
         base = 'autonomy = "manual"\n[write]\npaths = ["a.json"]\n'
         config.write_text(base, encoding="utf-8")
-        self.assertEqual(project.load(config, root)["agent"], {"mode": "auto"})
+        self.assertEqual(project.load(config, root)["agent"], {"mode": "auto", "think_steps": 0})
         config.write_text(base + '[agent]\nmode = "deliberate"\n', encoding="utf-8")
-        self.assertEqual(project.load(config, root)["agent"], {"mode": "deliberate"})
+        self.assertEqual(project.load(config, root)["agent"], {"mode": "deliberate", "think_steps": 0})
         for bad in ('[agent]\nmode = "deep"\n', '[agent]\nthink = 1\n'):
             config.write_text(base + bad, encoding="utf-8")
             with self.subTest(bad), self.assertRaises(ValueError):

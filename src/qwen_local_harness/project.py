@@ -81,11 +81,14 @@ def load(path, workspace):
         settings["command"] = _strings(gate.get("command"), "gate.command", 1, 32)
     settings["runtime"] = runtime_allowance(document.get("runtime", {}))
     agent = document.get("agent", {})
-    if not isinstance(agent, dict) or set(agent) - {"mode"}:
-        raise ValueError("agent takes only mode")
+    if not isinstance(agent, dict) or set(agent) - {"mode", "think_steps"}:
+        raise ValueError("agent takes only mode and think_steps")
     if agent.get("mode", "auto") not in tiers.MODES:
         raise ValueError("agent.mode must be one of " + ", ".join(tiers.MODES))
-    settings["agent"] = {"mode": agent.get("mode", "auto")}
+    # Steps that may think (deliberate plan reviews only). 0, the default, keeps thinking off until
+    # the template check and live measurements set a default.
+    settings["agent"] = {"mode": agent.get("mode", "auto"),
+                         "think_steps": _integer(agent, "think_steps", 0, 12, tiers.THINK_STEPS)}
     return settings
 
 
