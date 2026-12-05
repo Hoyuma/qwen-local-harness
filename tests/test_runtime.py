@@ -104,7 +104,9 @@ def free_port():
         return probe.getsockname()[1]
 
 
-class RuntimeTests(unittest.TestCase):
+class RuntimeFixture(unittest.TestCase):
+    """A runtime config with a fake llama-server; no tests of its own."""
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.root = Path(scratch.name)
@@ -139,6 +141,8 @@ class RuntimeTests(unittest.TestCase):
     def events(self):
         return runtime.history(self.cfg)
 
+
+class RuntimeTests(RuntimeFixture):
     def test_guard_requires_harness_owner(self):
         self.owner.write_text("tuning\n", encoding="utf-8")
         self.assertEqual(runtime.start(self.cfg, self.allowed, "standard", None, "x", "claude")["status"],
