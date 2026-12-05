@@ -12,7 +12,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-LIMIT = 96_000
+LIMIT = 512_000  # whole-file cap; tool outputs stay windowed (read_file, find_text, diff)
 VISIBLE = {".py", ".rs", ".js", ".ts", ".md", ".txt", ".json", ".toml", ".csv", ".css", ".html", ".yaml", ".yml"}
 COMPONENT = re.compile(r'[^<>:"\\|?*\x00-\x1f\x7f]{1,100}')
 RESERVED = re.compile(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", re.I)
@@ -77,7 +77,7 @@ class Files:
 
     def read_bytes(self, path):
         if not path.is_file() or path.stat().st_size > LIMIT:
-            raise ValueError("Expected a regular text file no larger than 96 KB")
+            raise ValueError("Expected a regular text file no larger than 512 KB")
         with path.open("rb") as stream:
             data = stream.read(LIMIT + 1)
         if len(data) > LIMIT or b"\0" in data:
