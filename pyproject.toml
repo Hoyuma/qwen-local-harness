@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "qwen-local-harness"
+version = "0.1.0"
+description = "A bounded workspace harness for local Qwen4 with CLI and MCP entry points"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["anyio>=4.5,<5", "mcp==1.30.0"]
+
+[project.optional-dependencies]
+browser = ["playwright==1.65.3"]
+
+[project.scripts]
+qwen-local-setup = "qwen_local_harness.setup:main"
+qwen-local-propose = "qwen_local_harness.qwen_propose:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

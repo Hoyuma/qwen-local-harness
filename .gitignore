@@ -1,0 +1,16 @@
+/.venv/
+/dist/
+/build/
+/*.egg-info/
+*.egg-info/
+__pycache__/
+*.py[cod]
+/.mcp.json
+/.codex/
+/.claude/
+/local/
+/runtime/
+*.gguf
+*.audit.jsonl
+checkpoint.json
+.env

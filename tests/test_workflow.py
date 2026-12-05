@@ -1,0 +1,119 @@
+import argparse
+import json
+import os
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+from qwen_local_harness import agent, behavior
+from qwen_local_harness.qwen_propose import base_url
+from qwen_local_harness.setup import create_demo
+from qwen_local_harness.workspace import Files, digest
+
+
+class WorkflowTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = create_demo(Path(scratch.name) / "demo with spaces", "http://127.0.0.1:8081", None)
+        self.workspace = self.root / "workspace"
+        self.target = self.workspace / "inventory.json"
+        self.state = self.root / "sessions" / "checkpoint.json"
+        self.files = Files(self.workspace)
+
+    def args(self, **changes):
+        values = dict(verify=False, resume=False, accept_behavior=False, behavior_result=None,
+                      refresh_behavior_request=False, request_behavior=False, workspace=self.workspace,
+                      state=self.state, resume_note=None, task=self.root / "objective.txt",
+                      criteria=self.root / "criteria.json", allow_public_search=False, allow_git_review=False,
+                      write_path=["inventory.json"], read_only=False, behavior_path=["inventory.json"],
+                      behavior_attempts=3, steps=3, turn_seconds=30, compact_every=6,
+                      final_compact=False, finalize=False)
+        values.update(changes)
+        return argparse.Namespace(**values)
+
+    def test_generated_files_parse_and_match(self):
+        with (self.root / ".codex" / "config.toml").open("rb") as handle:
+            codex = tomllib.load(handle)["mcp_servers"]["qwen_local"]
+        claude = json.loads((self.root / ".mcp.json").read_bytes())["mcpServers"]["qwen_local"]
+        for key in ("command", "args", "env"):
+            self.assertEqual(codex[key], claude[key])
+        self.assertEqual(json.loads(codex["env"]["QWEN_AGENT_WRITE_PATHS"]), ["inventory.json"])
+        with self.assertRaises(ValueError):
+            create_demo(self.root, "http://127.0.0.1:8081", None)
+
+    def test_nonloopback_is_rejected(self):
+        with patch.dict(os.environ, QWEN_BASE_URL="http://[::1]:8082"):
+            self.assertEqual(base_url(), "http://[::1]:8082")
+        with patch.dict(os.environ, QWEN_BASE_URL="http://192.0.2.1:8081"):
+            with self.assertRaises(ValueError):
+                base_url()
+
+    def test_checkpoint_lock_serializes_same_task(self):
+        with agent.checkpoint_lock(self.state):
+            with self.assertRaises(OSError):
+                with agent.checkpoint_lock(self.state):
+                    self.fail("A second worker acquired the same checkpoint")
+        with agent.checkpoint_lock(self.state):
+            pass
+
+    def test_time_budget_preserves_checkpoint_and_operator_can_request(self):
+        with patch.object(agent, "request", return_value={"default_generation_settings": {"n_ctx": 16384}}), \
+                patch.object(agent, "count_tokens", return_value=1200), \
+                patch.object(agent.time, "monotonic", side_effect=[0, 0, 31]), \
+                patch.object(agent, "open_request") as inference:
+            result = agent.run(self.args())
+        self.assertEqual(result["pause_reason"], "time_budget")
+        inference.assert_not_called()
+        self.assertFalse(json.loads(self.state.read_bytes())["pending"])
+        with patch.object(agent, "request") as network:
+            pending = agent.run(self.args(resume=True, request_behavior=True))["behavior"]
+            paused = agent.run(self.args(resume=True))
+        network.assert_not_called()
+        self.assertEqual(paused["pause_reason"], "operator_review_required")
+        self.assertEqual(pending["sha256"], digest(self.target.read_bytes()))
+
+    def test_finalize_without_approval_never_calls_model(self):
+        with patch.object(agent, "request", return_value={"default_generation_settings": {"n_ctx": 16384}}), \
+                patch.object(agent.time, "monotonic", side_effect=[0, 31]):
+            agent.run(self.args())
+        with patch.object(agent, "request") as network:
+            with self.assertRaisesRegex(ValueError, "passing operator result"):
+                agent.run(self.args(resume=True, finalize=True))
+        network.assert_not_called()
+
+    def test_gate_rejects_stale_multifile_result_and_operator_acceptance(self):
+        other = self.workspace / "other.txt"
+        other.write_text("old", encoding="utf-8")
+        gate = behavior.configure(self.files, ["inventory.json", "other.txt"], 2)
+        baseline = behavior.request_check(self.files, gate)
+        verdict = {key: baseline[key] for key in ("request_id", "sha256")}
+        behavior.record(self.files, gate, {**verdict, "passed": 0, "failed": 1, "failures": ["Example mismatch"]})
+        self.assertFalse(behavior.finish_status(self.files, gate)["accepted"])
+        other.write_text("new", encoding="utf-8")
+        candidate = behavior.request_check(self.files, gate)
+        verdict = {key: candidate[key] for key in ("request_id", "sha256")}
+        verdict.update(passed=2, failed=0, failures=[])
+        other.write_text("changed while pending", encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "Source changed"):
+            behavior.record(self.files, gate, verdict)
+        refreshed = behavior.refresh_request(self.files, gate)
+        behavior.record(self.files, gate, {**verdict, "request_id": refreshed["request_id"],
+                                           "sha256": refreshed["sha256"]})
+        self.assertTrue(behavior.finish_status(self.files, gate)["accepted"])
+        other.write_text("changed after passing", encoding="utf-8")
+        self.assertFalse(behavior.finish_status(self.files, gate)["accepted"])
+
+    def test_write_allowlist_and_stale_edit(self):
+        with self.assertRaisesRegex(ValueError, "allowlist"):
+            agent.dispatch("create_file", {"path": "outside.txt", "text": "x"}, self.files, None,
+                           {"write_paths": []})
+        with self.assertRaises(ValueError):
+            self.files.edit_file("inventory.json", "0" * 64, "3", "7")
+        self.assertIn(b'"retries":3', self.target.read_bytes())
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,270 @@
+"""Bounded file tools for an operator-selected, isolated workspace."""
+import ast
+import difflib
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+LIMIT = 96_000
+VISIBLE = {".py", ".rs", ".js", ".ts", ".md", ".txt", ".json", ".toml", ".csv", ".css", ".html", ".yaml", ".yml"}
+COMPONENT = re.compile(r'[^<>:"\\|?*\x00-\x1f\x7f]{1,100}')
+RESERVED = re.compile(r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", re.I)
+
+
+def digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def parse_json(data):
+    def invalid_constant(value):
+        raise ValueError("Invalid JSON constant: "+value)
+    return json.loads(data,parse_constant=invalid_constant)
+
+
+def atomic_write(path, data):
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+            tmp = Path(stream.name)
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+class Files:
+    def __init__(self, root):
+        self.root = root.resolve(strict=True)
+        if not self.root.is_dir():
+            raise ValueError("Workspace root must be a directory")
+
+    def path(self, relative, *, directory=False, new_directory=False):
+        if relative == "." and directory:
+            return self.root
+        parts = relative.split("/")
+        if len(parts) > 12 or any(
+            not COMPONENT.fullmatch(p) or p.startswith((".", " ")) or p.endswith((".", " "))
+            or RESERVED.fullmatch(p.split(".", 1)[0]) for p in parts
+        ):
+            raise ValueError("Use ordinary workspace-relative paths")
+        path = self.root
+        for part in parts:
+            path /= part
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                continue
+            if path.is_symlink() or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                raise ValueError("Links and reparse points are outside the task scope")
+            if stat.S_ISREG(info.st_mode) and info.st_nlink > 1:
+                raise ValueError("Hard-linked files are outside the task scope")
+        if directory:
+            if not path.is_dir():
+                raise ValueError("Directory does not exist")
+        elif not new_directory and path.suffix.lower() not in VISIBLE:
+            raise ValueError("Unsupported file type")
+        return path
+
+    def read_bytes(self, path):
+        if not path.is_file() or path.stat().st_size > LIMIT:
+            raise ValueError("Expected a regular text file no larger than 96 KB")
+        with path.open("rb") as stream:
+            data = stream.read(LIMIT + 1)
+        if len(data) > LIMIT or b"\0" in data:
+            raise ValueError("Unsupported text file")
+        return data
+
+    def list_files(self, directory="."):
+        parent = self.path(directory, directory=True)
+        entries = []
+        for item in sorted(parent.iterdir()):
+            relative = item.relative_to(self.root).as_posix()
+            try:
+                self.path(relative, directory=item.is_dir())
+            except ValueError:
+                continue
+            if item.is_dir() or item.is_file():
+                entries.append({"path": relative, "directory": item.is_dir()})
+            if len(entries) == 100:
+                break
+        return {"entries": entries, "limit": 100}
+
+    def read_file(self, path, start=1, count=80):
+        if not 1 <= start or not 1 <= count <= 120:
+            raise ValueError("Invalid line range")
+        data = self.read_bytes(self.path(path))
+        lines = data.decode("utf-8-sig").splitlines()
+        selection = "\n".join(lines[start-1:start+count-1])
+        return {"path": path, "sha256": digest(data), "start": start, "total_lines": len(lines),
+                "text": selection[:4800], "text_truncated": len(selection)>4800,
+                "ends_with_newline": data.endswith((b"\n",b"\r"))}
+
+    def find_text(self, query, directory="."):
+        if not query.strip() or len(query) > 160:
+            raise ValueError("Use a nonempty literal string")
+        start = self.path(directory, directory=True)
+        hits = []
+        scanned = 0
+        for current, folders, files in os.walk(start):
+            allowed = []
+            for name in sorted(folders):
+                try:
+                    self.path((Path(current)/name).relative_to(self.root).as_posix(), directory=True)
+                    allowed.append(name)
+                except ValueError:
+                    continue
+            folders[:] = allowed
+            for name in sorted(files):
+                relative = (Path(current)/name).relative_to(self.root).as_posix()
+                try:
+                    text = self.read_bytes(self.path(relative)).decode("utf-8-sig")
+                except (ValueError, OSError):
+                    continue
+                scanned += 1
+                for i,line in enumerate(text.splitlines(), 1):
+                    if query in line:
+                        hits.append({"path":relative,"line":i,"text":line[:260]})
+                        if len(hits) == 20:
+                            return {"matches":hits,"scanned":scanned,"limited":True}
+                if scanned >= 200:
+                    return {"matches":hits,"scanned":scanned,"limited":True}
+        return {"matches":hits,"scanned":scanned,"limited":False}
+
+    def create_file(self, path, text):
+        target = self.path(path)
+        data = text.encode()
+        if len(data)>LIMIT or b"\0" in data:
+            raise ValueError("Invalid text size or content")
+        with target.open("xb") as stream:
+            stream.write(data)
+        return {"path":path,"sha256":digest(data),"created":True}
+
+    def make_directory(self, path):
+        target=self.path(path, new_directory=True)
+        target.mkdir()
+        return {"path":path,"created":True}
+
+    def edit_file(self, path, expected_sha256, old, new):
+        target = self.path(path)
+        data = self.read_bytes(target)
+        if digest(data) != expected_sha256:
+            raise ValueError("File changed since read. Read again before editing")
+        text = data.decode("utf-8-sig")
+        if "\r\n" in text:
+            old, new = (v.replace("\r\n","\n").replace("\n","\r\n") for v in (old,new))
+        if not old or text.count(old) != 1:
+            raise ValueError("The old text must occur exactly once")
+        updated = text.replace(old,new,1).encode("utf-8-sig" if data.startswith(b"\xef\xbb\xbf") else "utf-8")
+        if len(updated)>LIMIT or b"\0" in updated:
+            raise ValueError("Invalid text size or content")
+        if self.read_bytes(target) != data:
+            raise ValueError("File changed during edit")
+        atomic_write(target,updated)
+        diff = "".join(difflib.unified_diff(text.splitlines(True),updated.decode("utf-8-sig").splitlines(True),
+                       fromfile=path,tofile=path))
+        return {"path":path,"sha256":digest(updated),"diff":diff[:4000],"diff_truncated":len(diff)>4000}
+
+    def check_file(self, path, check):
+        target = self.path(path)
+        data = self.read_bytes(target)
+        if check == "sha256":
+            return {"passed":True,"path":path,"sha256":digest(data)}
+        try:
+            if check == "json" and target.suffix.lower() == ".json":
+                parse_json(data)
+            elif check == "python_syntax" and target.suffix.lower() == ".py":
+                ast.parse(data,filename=path)
+            else:
+                raise ValueError("Choose sha256, json for .json or python_syntax for .py")
+        except (SyntaxError,ValueError) as exc:
+            return {"passed":False,"path":path,"error":str(exc)}
+        return {"passed":True,"path":path,"sha256":digest(data)}
+
+    def assert_text(self, path, expected, final_newline=False):
+        data=self.read_bytes(self.path(path))
+        actual=data.decode("utf-8-sig")
+        if final_newline:
+            expected+= "\r\n" if actual.endswith("\r\n") else "\n"
+        return {"passed":actual==expected,"path":path,"sha256":digest(data),
+                "actual":actual[:700],"ends_with_newline":actual.endswith(("\n","\r"))}
+
+    def ensure_final_newline(self, path, expected_sha256):
+        target=self.path(path)
+        data=self.read_bytes(target)
+        if digest(data)!=expected_sha256:
+            raise ValueError("File changed since read")
+        if data.endswith((b"\n",b"\r")):
+            return {"path":path,"sha256":digest(data),"changed":False}
+        newline=b"\r\n" if b"\r\n" in data else b"\n"
+        if len(data)+len(newline)>LIMIT:
+            raise ValueError("Text file size limit exceeded")
+        if self.read_bytes(target)!=data:
+            raise ValueError("File changed during edit")
+        atomic_write(target,data+newline)
+        return {"path":path,"sha256":digest(data+newline),"changed":True}
+
+    def assert_json_value(self, path, key, expected_json):
+        data=self.read_bytes(self.path(path))
+        document=parse_json(data)
+        expected=parse_json(expected_json)
+        if not isinstance(document,dict) or key not in document:
+            return {"passed":False,"path":path,"error":"Key missing from JSON object"}
+        actual=document[key]
+        passed=type(actual) is type(expected) and actual==expected
+        return {"passed":passed,"path":path,"key":key,
+                "actual_json":json.dumps(actual,ensure_ascii=False)[:700],"sha256":digest(data)}
+
+    def run_reviewed_command(self, profile, path):
+        if profile == "python_version" and path == "":
+            arguments=[sys.executable,"-I","-S","--version"]
+        elif profile == "json_validate":
+            target=self.path(path)
+            if target.suffix.lower()!=".json":
+                raise ValueError("json_validate requires a JSON file")
+            try:
+                parse_json(self.read_bytes(target))
+            except ValueError as exc:
+                return {"profile":profile,"passed":False,"output":str(exc)}
+            arguments=[sys.executable,"-I","-S","-X","utf8","-m","json.tool",str(target)]
+        else:
+            raise ValueError("Unknown reviewed command profile or invalid path")
+        result=subprocess.run(arguments,cwd=self.root,stdin=subprocess.DEVNULL,capture_output=True,
+                              timeout=8,check=False)
+        return {"profile":profile,"passed":result.returncode==0,"exit_code":result.returncode,
+                "output":(result.stdout+result.stderr).decode("utf-8",errors="replace")[:1200]}
+
+    def git_review(self, view):
+        metadata=self.root/".git"
+        if not metadata.is_dir() or metadata.is_symlink() or (
+            getattr(metadata.lstat(),"st_file_attributes",0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError("Git review requires the root of an operator-owned clone")
+        git=shutil.which("git")
+        if not git:
+            raise ValueError("Git is unavailable")
+        profiles={
+            "status":["status","--short","--untracked-files=normal","--ignore-submodules=all"],
+            "unstaged":["diff","--no-ext-diff","--no-textconv","--ignore-submodules=all"],
+            "staged":["diff","--cached","--no-ext-diff","--no-textconv","--ignore-submodules=all"],
+        }
+        if view not in profiles:
+            raise ValueError("Choose status, unstaged or staged")
+        env={name:value for name,value in os.environ.items() if not name.upper().startswith("GIT_")}
+        env.update(GIT_CONFIG_NOSYSTEM="1",GIT_CONFIG_GLOBAL=os.devnull,
+                   GIT_OPTIONAL_LOCKS="0",GIT_TERMINAL_PROMPT="0")
+        result=subprocess.run([git,"-c","core.fsmonitor=false","--no-pager",*profiles[view]],
+                              cwd=self.root,env=env,stdin=subprocess.DEVNULL,capture_output=True,
+                              timeout=8,check=False)
+        output=(result.stdout+result.stderr).decode("utf-8",errors="replace")
+        return {"view":view,"passed":result.returncode==0,"output":output[:4000],
+                "output_truncated":len(output)>4000}
