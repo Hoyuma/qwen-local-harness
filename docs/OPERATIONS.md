@@ -14,6 +14,7 @@
 | 公開Issueを調べる | `--allow-public-search` で `search_public` と `read_public` を有効化。公開Playwright Python Issueの検索とヒット済み番号の取得。固定シナリオを試すMCPは `verify_research_fixture` |
 | Playwright | MCP `verify_browser_fixture`。外部通信を止めた専用HTMLで表示の読み取り、ボタンクリック、動的な値の提出を試す |
 | 失敗を見て修正する | MCP `verify_repair_fixture` は固定CPython算術。実プロジェクトではQwenの `request_behavior`、操作者のテスト・結果登録・再開 |
+| 自動関門 | MCP `run_gate(task_id)`、`submit_review(task_id, sha256, verdict, reasons, scope_checked)`。[自動関門](#auto-gate)を参照 |
 | 進行状態を記録 | Qwenの `save_progress` と `finish_task`、操作者の `--verify` と `--accept-behavior` |
 
 未知のリポジトリは専用の作業コピーへ入れます。編集対象は `--write-path` またはMCPの `QWEN_AGENT_WRITE_PATHS` に相対パスで指定し、MCPの未指定時は読み取り専用です。CLIは `--read-only` か書き込み先を明示して使います。モデルが提案したコマンドは人が確認して、必要なテストだけを別のシェルで実行します。Playwrightの現行対象は固定フィクスチャ、検索の現行対象は指定された公開Issueです。
@@ -23,8 +24,26 @@
 - `step_budget` / `time_budget` は、実行済みツールとファイルハッシュを保存した区切りです。同じroot・状態ファイルで再開します。`operator_review_required` はテスト待ちです。
 - 状態照会は最後の保存内容を返し、推論を行いません。受け入れ後にファイルを手で編集した場合は `--verify` で現行ハッシュと合格を照合します。`interrupted_write` では作業コピーと監査ログを人が照合します。
 - 同一チェックポイントはプロセスロックで保護します。同じ作業フォルダーは一度に一つのタスクで使ってください。CLIで別タスクを始めるときは別の作業コピーと状態ファイルを作ります。
-- MCPの作業呼び出しは120秒を目安に次の保存地点まで処理し、170秒の外側の制限も持ちます。通信中の各処理が終わる時刻には幅があります。提案とフィクスチャには別の制限があります。
-- `--final-compact` は目標、独立条件、進捗、ファイルハッシュ、変更、出典を残し、古い会話列を除いた前後のトークン数を比較します。削減できた時だけ採用します。詳細は監査ログを参照し、再開直後は必要なファイルを読み返します。
+- MCPの作業呼び出しはジョブとして実行し、`wait_seconds` を過ぎると `job_id` を返します（[長い作業](#jobs)）。1回のジョブは `max_job_minutes`（設定がなければ10分）で次の保存地点に区切ります。提案とフィクスチャには別の制限があります。
+- 圧縮は入力のトークン量だけで判断します。入力 + 出力上限 + 128 が n_ctx の 78% に達したときに古い会話を捨てます（16K では入力が約 12,000 トークン）。出力上限は通常 640、finalize だけ 1,024 で、余白の計算にも同じ値を使います。件数で圧縮する `--compact-every N` は既定で無効（0）で、指定したときだけ効きます。MCP は区切りごとの圧縮（`--final-compact`）を使わなくなりました。CLI では指定できます。
+- 圧縮で残す状態は、圧縮した時点で固定します。次の圧縮まで同じ文面なので、その後のステップでもプロンプトの先頭が変わらず、llama.cpp のキャッシュが効きます。残す状態の中身は次のとおりです。
+  - 済んだ変更：ファイルごとの要約（例：`"qty": 5 → "qty": 6`。1 件 200 文字まで、64 件まで）
+  - write.paths のうち、まだ変えていないファイル（64 件まで）
+  - `save_progress` のメモ
+  - 最近の道具の結果
+  - 全体は 2,000 トークンまでです。超えたら、道具の結果、要約の長さ（80 文字）、パスだけ、の順に削ります。
+  - 記録はチェックポイントの `progress`（変更、読んだパス）と `snapshot` に残り、停止と再開の後も消えません。
+- 進展がなければ止めます（`halted: no_progress`）。進展とみなすのは、書き込みの成功、初めて読むファイルやフォルダーの読みの成功、`request_behavior`、`finish_task` です。
+  - 進展のないステップが `[limits] no_progress_steps`（既定 12）続くと止まります。4 ステップ前に一度だけ、済んだ変更とまだのファイルを添えた警告を Qwen に送ります。
+  - 実際に実行された道具が同じエラーを 3 回続けて返した場合も止まります（`kind: same_error`）。2 回目のあとに警告を送ります。1 ターンに複数の呼び出しがあって実行されなかったものは数えません。
+  - 数はチェックポイントに残り、再開しても続きから数えます。ゲートの実行、レビュー、人の再開メモで 0 に戻ります。
+  - 警告は監査ログに `no_progress_warning`、停止は `halt` として残ります。`notify_operator` が付きます。
+  - プロジェクト設定のない CLI の作業でも同じ規則で止まります。
+- 出力上限で切れた応答や、道具の呼び出しがない応答は実行せず、1 ステップとして数えます（`worker_error` にはしません）。
+  - 監査ログに `model_reply_rejected` として、`finish_reason`、`usage`、`timings`、出力上限、本文と呼び出しの先頭 400 文字を残します。
+  - Qwen には「切れた／呼び出しがなかったので、完全な呼び出しを 1 つ送ること」と履歴の末尾に伝えて、やり直させます（finalize では要約を 600 文字以内にするよう添えます）。
+  - 2 回続くと `pause_reason: model_reply_invalid` で止まります。再開すると数え直します。進展のないステップとしても数えます。
+- finalize でも道具の一覧は変えません（プロンプトのキャッシュを生かすため）。`finish_task` 以外の呼び出しはエラーとして返します。指示文で要約を 600 文字以内に求めます。なお、テスト結果を載せる 3 通目のメッセージはゲート実行のたびに変わるので、キャッシュが効くのは system（道具の定義を含む）と目的までです。
 
 <a id="demo-approval"></a>
 ## UIデモのテスト登録
@@ -52,6 +71,155 @@ $verdict
 3. `request_id` と `sha256` を取得し、対象差分と対象外の変更をレビューした上で、既存のプロジェクトテストを別プロセスで実行します。結果を作業コピーの外のJSONに記録します。フィールドは `request_id`、`sha256`、整数の `passed` と `failed`、失敗メッセージの配列 `failures` です。
 4. `--behavior-result` で登録します。候補が途中で変わった場合は `--refresh-behavior-request` で新しい対象ハッシュを発行し、その版を検査します。保存された旧版の合格は現行版には使えません。
 
+<a id="auto-gate"></a>
+## 自動関門（qwen-project.toml）
+
+テストの実行と合否の記録はハーネスが決まった処理で行い、差分が意図どおりかの判断はホスト（Claude）がレビューとして提出します。関門は「ハーネスのテスト合格」**かつ**「現在のSHA-256へのapproveレビュー」で通ります。mainへの取り込み（PRのマージ）は人が行います。
+
+### 設定ファイル
+
+人が書き、作業コピーの**外**に置きます。MCPでは `QWEN_PROJECT_CONFIG` にパスを指定します。指定すると `QWEN_AGENT_WRITE_PATHS` と `QWEN_AGENT_BEHAVIOR_PATHS` は使われません。CLIでは新規タスクで `--project-config` を指定します。
+
+```toml
+autonomy = "auto-until-pr"        # manual | auto-until-pr | full-auto
+[write]
+paths = ["inventory.json"]        # 書き込みとテスト対象スナップショットを兼ねる
+[gate]
+command = ["{python}", "-I", "-m", "unittest", "discover", "-s", "tests"]  # argv。シェルは通さない。{python} はハーネスのPython
+result = "unittest"               # unittest | pytest | exit_code
+timeout_seconds = 120             # 1〜3600（ジョブとして実行）
+max_runs = 3                      # 1〜8
+protected = ["tests/**"]          # 書き込み先と重ねられない
+[review]
+max_rejects = 2                   # 0〜8
+```
+
+タスク開始時に、設定のSHA-256、protectedに一致するファイル一覧、作業コピー全体の一覧、書き込み対象の元テキスト（`baseline.json`）を固定します。以後、次のいずれかで `halted` になり、人への通知対象になります（`notify_operator: true`）。
+
+| 停止理由 | 条件 |
+|---|---|
+| `config_changed` | 設定ファイルの内容が変わった |
+| `protected_changed` | テストなど保護対象が変更・追加・削除された（テスト実行中を含む） |
+| `out_of_scope_change` | 書き込み先以外のファイルが変わった（`.git`、`__pycache__` 等のキャッシュは除外） |
+| `source_changed_during_gate` | テスト実行中に対象スナップショットが変わった |
+| `gate_budget_exhausted` / `review_budget_exhausted` | `max_runs` / `max_rejects` を超えた |
+
+停止したタスクは `--verify` 以外を受け付けません。`--verify` も、停止したタスクでは `passed` と `auto_gate_passed` を false にします（承認の後に保護したテストを変えた場合など）。人が原因を確認し、必要なら新しいタスクで始め直します。
+
+### 流れ（auto-until-pr / full-auto）
+
+1. `run_workspace_task` → Qwenが編集し `request_behavior` を呼ぶと `pause_reason: gate_requested` で止まる
+2. `run_gate(task_id)` → ハーネスが設定のコマンドを実行。結果は `source: "harness"` で記録され、`scope`（範囲外の変更）と `diff`（元テキストとの差分）を返す。全出力は `sessions/<task>/gate-<request_id>.log`
+3. 合格なら `submit_review(task_id, sha256, verdict, reasons, scope_checked)`。不合格なら `resume_workspace_task` で診断をQwenに返す
+4. approve → `resume_workspace_task(finalize=true)` → 状態は `ready_for_pr`。
+   - finalize の前提を満たさないときは、Qwen を呼ばずに `status: finalize_refused` を返します。前提とは、現在のソースに対するテストの合格と承認のレビュー（ゲートの条件、`behavior_gate`）、および受け入れ条件です。
+   - 返り値の `checks` に条件ごとの合否が入り、監査ログにも `finalize_refused` として残ります。ジョブは `finished` で、タスクの状態は変わりません（`task_status`）。
+   - 条件を満たしてから、もう一度 finalize してください。`worker_error` は予期しない例外のときだけです。
+   - reject → 理由がQwenへの注記になり、`resume_workspace_task` で修正させる
+
+レビューは現在のSHA-256にだけ結び付くため、ソースが変わると無効になります。レビューに合否や件数を含めることはできません（フィールドを拒否）。`operator_accepted` は自動では立ちません。`--verify` は `passed`、`auto_gate_passed`、`operator_accepted` を分けて返します。
+
+`manual` では従来の `--behavior-result` と `--accept-behavior` をそのまま使い、`run_gate` と `submit_review` は `disabled_in_manual_mode` を返します。段階1では `auto-until-pr` と `full-auto` の動作は同じで、違い（PRの自動作成など）は段階4〜5で入ります。
+
+注意：テストはホスト上でそのまま実行されます（環境変数の絞り込みとタイムアウトのみ。サンドボックスではありません）。Qwenの書いたコードが実行される点は、人が手で実行していた従来と同じです。
+
+Claude Code では設定ファイルを `permissions.deny`（例：`Edit(//C:/path/qwen-project.toml)`、`Write(...)`）で保護してください（生成機能は段階5）。
+
+<a id="jobs"></a>
+## 長い作業（ジョブ）と停止
+
+`run_workspace_task`、`resume_workspace_task`、`run_gate`、`submit_review` はすべて、MCP から切り離した別プロセス（ジョブ）で実行します。
+
+- `wait_seconds`（0〜230、既定200）以内に終われば従来と同じ結果を返します。終わらなければ `{status:"running", job_id, progress}` を返します。
+- `job_status(job_id, wait_seconds)` は終わるまで最大 `wait_seconds` 待ってから返します（ロングポーリング）。実行中は `progress` に、今のステップ数と上限（`steps`、`step_limit`）、最後の行動の要約（`last_action`）、経過秒（`elapsed_seconds`）、最後の進展からの秒（`seconds_since_progress`）、ホストのジョブから切り離せたか（`host_detached`）を返します。
+- `task_stop(task_id, reason, mode)`：
+  - `checkpoint`（既定）：Qwen は次のステップの区切りで保存して止まります（`pause_reason: stopped_by_request`）。`resume_workspace_task` で再開できます。テスト実行中なら、テストのプロセスツリーを止め、結果は記録しません（テストの要求は残るので、もう一度 `run_gate` できます）。
+  - `now`：ジョブのプロセスツリーをすぐに強制終了します。書き込みの途中なら `interrupted_write` になり、人が確認します。
+    - テストの実行中なら、記録しておいたテストのプロセス（`sessions/<task>/gate.proc`）も止めます。両方が止まったことを確かめてから、タスクのロックを外します。止まらなかったときは `stop_failed` と、残っている PID を返します。
+    - Windows では `taskkill /T` で子孫ごと止めます。Linux と macOS では、子孫をたどって止めます。自分のグループを率いるプロセスはグループごと、そうでないプロセス（adopt したサーバーなど）は PID で止めます。
+  - `reason` は必須で、監査ログに `stop_requested`（actor 付き）として残ります。
+- 1タスクにつき実行中のジョブは1つ（`task_busy`）。モデルを使うジョブは、同じエンドポイント（例：127.0.0.1:8081）に対してマシン全体で1つ（`model_busy`）。ロックは `%TEMP%/qwen-local-harness/model-<host>-<port>.lock` で、MCP プロセスをまたいで排他します（古い MCP プロセスが残っていても重なりません）。テストだけの `run_gate` とレビューはモデルのロックを取りません。
+- ジョブの記録は `sessions/<task>/jobs/<job_id>.json`（出力は `.log`、起動時の情報は `.launch`）。生死は **PID と起動時刻の組** で判定し、PID が使い回されても誤判定しません。記録が実行中のままプロセスが消えていれば `orphaned` と報告し、そのロックは次の取得時に回収されます。
+- Windows では `CREATE_NO_WINDOW`（見えないコンソール）、`CREATE_NEW_PROCESS_GROUP`、可能なら `CREATE_BREAKAWAY_FROM_JOB` で起動し、breakaway が拒否された環境ではフラグを外して起動し直します。そのときホストの Job Object が kill-on-close だと、ホストの終了とともにジョブも終わります（`host_detached: false`、`orphaned` で検出）。Claude デスクトップアプリ上では breakaway が許可されていることを確認済みです。
+- 以前の `DETACHED_PROCESS` はコンソールを持たないため、その子（テスト、git、taskkill）がそれぞれ新しいウィンドウを開いていました。ハーネスが起動するプロセスはすべて `procs.run` / `procs.popen` / `procs.check_output` を通り、Windows では `CREATE_NO_WINDOW` が付きます。
+
+`qwen-project.toml` の `[limits]`：
+
+```toml
+[limits]
+max_job_minutes = 10     # 1回のジョブ（Qwen の連続ステップ）の上限。1〜120
+max_task_minutes = 120   # タスク開始からの上限。超えると halted: time_limit。1〜1440。操作の入口に加え、Qwen の各ステップの前と、推論の返答を受けた直後にも確かめる。推論の timeout は残りの時間で抑える
+max_steps = 80           # タスク全体の Qwen ステップ数。超えると halted: step_limit。1〜400
+no_progress_steps = 12   # 進展のないステップがこの数続くと halted: no_progress。4〜60
+```
+
+`gate.timeout_seconds` の上限は 3600 秒になりました。ステップ数の指定は1回の呼び出しで 1〜40 です。
+
+<a id="runtime"></a>
+## llama.cpp の起動・停止と設定変更（runtime_*）
+
+マシンの設定 `qwen-runtime.toml`（例：[examples/qwen-runtime.example.toml](../examples/qwen-runtime.example.toml)）を人が書き、ワークスペースの外（例：`QwenLocalRuntime\runtime\`）に置いて、MCP の `QWEN_RUNTIME_CONFIG` で指定します。サーバーの起動コマンド、共通の引数、モデル、プロファイル（ctx、batch、ubatch、n_cpu_moe、parallel、追加引数）、再起動の回数と間隔の上限、GPU 使用者ファイル、速度測定の条件を書きます。
+
+Claude が自分で選べる範囲は、プロジェクト設定 `qwen-project.toml` の `[runtime]` で決めます。
+
+```toml
+[runtime]
+allowed_profiles = ["standard", "long"]
+ranges = { ctx = [4096, 32768], batch = [256, 2048], ubatch = [128, 1024] }
+```
+
+範囲外の値、許可されていないプロファイル、新しいモデルは `needs_operator_approval` を返します。人は CLI で同じ操作を実行できます（監査ログの actor は `operator`）。
+
+| 道具 | 内容 |
+|---|---|
+| `runtime_status` | 動いているか、ハーネスが起動したものか外部のものか、`/props` で実際に適用された n_ctx・モデル・ビルド、VRAM、GPU 使用者、最後の変更 |
+| `runtime_profiles` | プロファイル、許可されたプロファイルと範囲、今の設定、再起動の上限と次に変更できるまでの秒数 |
+| `runtime_start(profile, reason, overrides)` | 止まっているときだけ起動し、`/props` の値が要求どおりか確かめる |
+| `runtime_stop(reason, pause_jobs)` | ハーネスが起動（または adopt）したサーバーだけを止める。Qwen の作業が実行中なら `model_busy`、`pause_jobs` なら区切りで止めてから |
+| `runtime_reconfigure(reason, profile, overrides, benchmark)` | 実行中の Qwen の作業を区切りで止め（`paused_tasks`）、止めて新しい設定で起動し、`/props` で確かめる。失敗（起動失敗、タイムアウト、値の不一致、VRAM 不足）なら元の設定に戻す（`rolled_back`）。`benchmark` で変更の前後に同じ入力長で速度を測る（ウォームアップ後、中央値と最遅値） |
+
+- 起動・停止・変更は、`guard.owner_file`（`QwenLocalRuntime\runtime\gpu-owner.txt`）の最初の行が `harness` のときだけ行います。ファイルがない、読めない、別の名前のときは `gpu_not_assigned` で拒否します。ハーネスはこのファイルを読むだけで、書き換えるのは司令塔だけです。照会（status、profiles）はいつでもできます。
+- 起動・停止・変更はジョブとして実行し、`wait_seconds` を過ぎると `job_id` を返します（`job_status` で受け取ります）。モデルロックを取るので、Qwen の作業と重なりません。
+- 再起動は `min_interval_seconds` と `max_per_hour` で制限します（`rate_limited` と `retry_after_seconds`）。人は CLI の `--force` で上限を越えられます。
+- 止めた作業は `resume_workspace_task` で再開します。各実行で `/props` の n_ctx を読み直すので、圧縮のしきい値（n_ctx の 78%）も新しい値に合わせて変わります。チェックポイントの `runtime_history` に、実行ごとの n_ctx、モデル、ビルドが残ります。
+- 記録は `state_dir` の `state.json`（今のサーバーの PID と起動時刻、プロファイル、引数）、`audit.jsonl`（操作ごとの actor、reason、変更前後の値、結果、速度、所要時間）、`logs/server-*.log`（サーバーの出力）です。
+
+### 人の操作（CLI）
+
+```powershell
+# QwenLocalRuntime を置いた場所（違う場所なら書き換える）
+$root = "$env:USERPROFILE\Documents\Codex\QwenLocalRuntime"
+$py = "$root\venv\Scripts\python.exe"
+$cfg = "$root\runtime\qwen-runtime.toml"
+& $py -m qwen_local_harness.runtime status --config $cfg
+# 外部で起動したサーバーを一度だけ登録する（PID は llama-server.exe のもの）
+& $py -m qwen_local_harness.runtime adopt --config $cfg --pid <PID> --profile standard --reason "register the tuned server"
+# 範囲外の変更や上限の無視は人だけが行う
+& $py -m qwen_local_harness.runtime reconfigure --config $cfg --profile long --set ctx=49152 --benchmark --reason "..." --force
+```
+
+### 設定ファイルを Claude Code から保護する
+
+`qwen-project.toml`、`qwen-runtime.toml`、`gpu-owner.txt` は、Claude と Qwen に変更させません。ハーネスは Claude Code の権限設定を変更しないので、人が次のように設定します。
+
+1. Claude Code の設定ファイル（ユーザー全体なら `%USERPROFILE%\.claude\settings.json`、プロジェクトなら `.claude\settings.json`）を開きます。
+2. `permissions.deny` に、各ファイルの Edit と Write を加えます。Windows の絶対パスは `//C:/...` の形で書きます。下の例の `<ユーザー名>` と `C:/path/to/...` は、自分のパスに置き換えてください。
+
+```json
+{
+  "permissions": {
+    "deny": [
+      "Edit(//C:/Users/<ユーザー名>/Documents/Codex/QwenLocalRuntime/runtime/**)",
+      "Write(//C:/Users/<ユーザー名>/Documents/Codex/QwenLocalRuntime/runtime/**)",
+      "Edit(//C:/path/to/qwen-project.toml)",
+      "Write(//C:/path/to/qwen-project.toml)"
+    ]
+  }
+}
+```
+
+3. Claude Code を開き直し、設定が効いていることを確かめます（対象のファイルを編集しようとすると拒否される）。シェル経由の書き換えは deny では止められないので、ハーネス側でもプロジェクト設定のハッシュを照合しています（変更されると `halted: config_changed`）。
+
 ## 取得するログ
 
-状態ファイルの隣の `*.audit.jsonl` にツール名、引数、結果が残ります。`checkpoint.json` に進捗・圧縮の前後・差分のハッシュ・合否・最終状態が残ります。llama.cppの起動ログは別ログとして保存してください。クラウド側ホストでMCPを使う場合、ツールに渡した指示と返した差分はそのホストに送信されます。
+状態ファイルの隣の `*.audit.jsonl` にツール名、引数、結果が残ります。各行に `actor`（`qwen`・`harness`・`claude`）と時刻、Qwenの行には入力トークン数・`usage`・`timings`、`harness_gate` の行にはコマンドと設定のハッシュ・終了コード・所要時間、`claude_review` の行には判定・理由・確認範囲・任意の自己申告トークン数が入ります。`checkpoint.json` に進捗・圧縮の前後・差分のハッシュ・合否・最終状態が残ります。llama.cppの起動ログは別ログとして保存してください。クラウド側ホストでMCPを使う場合、ツールに渡した指示と返した差分はそのホストに送信されます。

@@ -1,0 +1,97 @@
+"""Operator-written project settings (qwen-project.toml) for the automatic gate."""
+import fnmatch
+import tomllib
+from pathlib import Path
+
+from .workspace import digest
+
+AUTONOMY = ("manual", "auto-until-pr", "full-auto")
+PARSERS = ("unittest", "pytest", "exit_code")
+RUNTIME_KEYS = ("ctx", "batch", "ubatch", "n_cpu_moe", "parallel")
+MAX_GATE_SECONDS = 3600  # Gate runs are background jobs, so they are no longer bound by the MCP timeout.
+
+
+def _strings(value, name, low, high):
+    if (not isinstance(value, list) or not low <= len(value) <= high
+            or not all(isinstance(item, str) and item.strip() and len(item) <= 400 for item in value)):
+        raise ValueError(f"{name} must list {low} to {high} nonempty strings")
+    return value
+
+
+def _integer(table, key, low, high, default):
+    value = table.get(key, default)
+    if type(value) is not int or not low <= value <= high:
+        raise ValueError(f"{key} must be an integer from {low} to {high}")
+    return value
+
+
+def load(path, workspace):
+    """Read and validate the settings. The file must stay outside the delegated workspace."""
+    path = Path(path).resolve(strict=True)
+    workspace = Path(workspace).resolve(strict=True)
+    if path.is_relative_to(workspace):
+        raise ValueError("Keep the project settings outside the delegated workspace")
+    data = path.read_bytes()
+    document = tomllib.loads(data.decode("utf-8-sig"))
+    unknown = set(document) - {"autonomy", "write", "gate", "review", "limits", "runtime"}
+    if unknown:
+        raise ValueError("Unknown project settings: " + ", ".join(sorted(unknown)))
+    autonomy = document.get("autonomy", "manual")
+    if autonomy not in AUTONOMY:
+        raise ValueError("autonomy must be one of " + ", ".join(AUTONOMY))
+    write = document.get("write", {})
+    gate = document.get("gate", {})
+    review = document.get("review", {})
+    limits = document.get("limits", {})
+    if not all(isinstance(table, dict) for table in (write, gate, review, limits)):
+        raise ValueError("write, gate, review and limits must be tables")
+    paths = _strings(write.get("paths"), "write.paths", 1, 64)
+    if len({item.casefold() for item in paths}) != len(paths):
+        raise ValueError("write.paths must be distinct")
+    protected = _strings(gate.get("protected", []), "gate.protected", 0, 64)
+    clash = [item for item in paths if any(fnmatch.fnmatchcase(item, pattern) for pattern in protected)]
+    if clash:
+        raise ValueError("Writable paths cannot be protected: " + ", ".join(clash))
+    settings = {
+        "path": str(path),
+        "sha256": digest(data),
+        "autonomy": autonomy,
+        "write_paths": paths,
+        "protected": protected,
+        "max_runs": _integer(gate, "max_runs", 1, 8, 3),
+        "max_rejects": _integer(review, "max_rejects", 0, 8, 2),
+        "timeout_seconds": _integer(gate, "timeout_seconds", 1, MAX_GATE_SECONDS, 120),
+        "result": gate.get("result", "exit_code"),
+        "command": None,
+        "limits": {"max_job_minutes": _integer(limits, "max_job_minutes", 1, 120, 10),
+                   "max_task_minutes": _integer(limits, "max_task_minutes", 1, 1440, 120),
+                   "max_steps": _integer(limits, "max_steps", 1, 400, 80),
+                   "no_progress_steps": _integer(limits, "no_progress_steps", 4, 60, 12)},
+    }
+    if settings["result"] not in PARSERS:
+        raise ValueError("gate.result must be one of " + ", ".join(PARSERS))
+    if autonomy != "manual":
+        settings["command"] = _strings(gate.get("command"), "gate.command", 1, 32)
+    settings["runtime"] = runtime_allowance(document.get("runtime", {}))
+    return settings
+
+
+def runtime_allowance(table):
+    """What the reviewer may choose by itself: listed profiles and [low, high] ranges per value."""
+    if not isinstance(table, dict) or set(table) - {"allowed_profiles", "ranges"}:
+        raise ValueError("[runtime] accepts allowed_profiles and ranges")
+    profiles = table.get("allowed_profiles", [])
+    if profiles:
+        _strings(profiles, "runtime.allowed_profiles", 1, 32)
+    ranges = table.get("ranges", {})
+    if not isinstance(ranges, dict) or set(ranges) - set(RUNTIME_KEYS):
+        raise ValueError("runtime.ranges accepts " + ", ".join(RUNTIME_KEYS))
+    for key, bounds in ranges.items():
+        if (not isinstance(bounds, list) or len(bounds) != 2 or not all(type(v) is int for v in bounds)
+                or not 0 <= bounds[0] <= bounds[1]):
+            raise ValueError(f"runtime.ranges.{key} must be [low, high] integers")
+    return {"allowed_profiles": list(profiles), "ranges": dict(ranges)}
+
+
+def current_sha256(path):
+    return digest(Path(path).read_bytes())

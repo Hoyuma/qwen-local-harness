@@ -23,6 +23,32 @@ class WorkflowTests(unittest.TestCase):
         self.state = self.root / "sessions" / "checkpoint.json"
         self.files = Files(self.workspace)
 
+    def test_assert_text_ignores_line_separators(self):
+        expected = "# Changelog\n\n- retries: 3 -> 7"
+        cases = {"lf": b"# Changelog\n\n- retries: 3 -> 7\n",
+                 "crlf": b"# Changelog\r\n\r\n- retries: 3 -> 7\r\n",
+                 "mixed": b"# Changelog\r\n\n- retries: 3 -> 7\r\n"}
+        for endings, data in cases.items():
+            with self.subTest(endings=endings):
+                (self.workspace / "notes.md").write_bytes(data)
+                result = self.files.assert_text("notes.md", expected, final_newline=True)
+                self.assertTrue(result["passed"], result)
+                self.assertEqual(result["line_endings"], endings)
+                self.assertEqual(result["sha256"], digest(data))
+                # Without final_newline the trailing newline is still part of the text.
+                self.assertFalse(self.files.assert_text("notes.md", expected)["passed"])
+                # Expected text written with CRLF matches either file too.
+                self.assertTrue(self.files.assert_text("notes.md", expected.replace("\n", "\r\n") + "\r\n")["passed"])
+
+    def test_assert_text_still_detects_wrong_text_and_missing_newline(self):
+        (self.workspace / "notes.md").write_bytes(b"# Changelog\r\n- retries: 3 -> 8\r\n")
+        self.assertFalse(self.files.assert_text("notes.md", "# Changelog\n- retries: 3 -> 7", True)["passed"])
+        (self.workspace / "notes.md").write_bytes(b"# Changelog\r\n- retries: 3 -> 7")
+        result = self.files.assert_text("notes.md", "# Changelog\n- retries: 3 -> 7", True)
+        self.assertFalse(result["passed"])
+        self.assertFalse(result["ends_with_newline"])
+        self.assertTrue(self.files.assert_text("notes.md", "# Changelog\n- retries: 3 -> 7")["passed"])
+
     def args(self, **changes):
         values = dict(verify=False, resume=False, accept_behavior=False, behavior_result=None,
                       refresh_behavior_request=False, request_behavior=False, workspace=self.workspace,
@@ -80,9 +106,11 @@ class WorkflowTests(unittest.TestCase):
                 patch.object(agent.time, "monotonic", side_effect=[0, 31]):
             agent.run(self.args())
         with patch.object(agent, "request") as network:
-            with self.assertRaisesRegex(ValueError, "passing operator result"):
-                agent.run(self.args(resume=True, finalize=True))
+            refused = agent.run(self.args(resume=True, finalize=True))
         network.assert_not_called()
+        self.assertEqual(refused["status"], "finalize_refused")
+        self.assertEqual(refused["checks"][0]["check"], "behavior_gate")
+        self.assertFalse(refused["checks"][0]["passed"])
 
     def test_gate_rejects_stale_multifile_result_and_operator_acceptance(self):
         other = self.workspace / "other.txt"

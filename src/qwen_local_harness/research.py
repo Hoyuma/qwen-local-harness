@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
+from . import procs
 from .qwen_propose import request, open_request
 
 REPO="microsoft/playwright-python"
@@ -77,7 +78,7 @@ class Workspace:
         if args["name"]!="sha256": raise ValueError("Command denied")
         # Fixed interpreter, code and pathname. Tool arguments never enter the command line.
         cmd=[sys.executable,"-I","-S","-c","import hashlib,pathlib;print(hashlib.sha256(pathlib.Path('report.md').read_bytes()).hexdigest())"]
-        return {"command":"sha256","sha256":subprocess.check_output(cmd,cwd=self.note.parent,timeout=5,text=True).strip()}
+        return {"command":"sha256","sha256":procs.check_output(cmd,cwd=self.note.parent,timeout=5,text=True).strip()}
 
 
 def run(folder,term,seed):

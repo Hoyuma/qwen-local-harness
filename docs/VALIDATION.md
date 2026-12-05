@@ -45,6 +45,76 @@ Windows 11、Core i9-9900K、RAM 32 GB、RTX 2070 SUPER 8 GB。通常構成は Q
 
 同じパッケージのCLIから短い提案を生成し、Codex CLI 0.174.0-alpha.17に生成設定を一時オーバーライドとして渡して、実際のMCP `status` 呼び出しと `ok`、Q4_K_M、b12973、16,384を確認しました。Claude Code 2.1.337の `mcp list` で新しい `.mcp.json` の検出とプロジェクト承認待ちを確認しました。Claudeの画面での承認とデモは次の確認項目です。
 
+## 自動関門と非同期ジョブ（feat/autonomous-gate、2026-12-05）
+
+段階1（`run_gate`、`submit_review`、`qwen-project.toml`）と段階2（ジョブ化、`job_status`、`task_stop`、`[limits]`）を実装した未コミットの作業コピー（コード指紋 `52193a3a885fbcc5`）で、モデルを使う隔離試験を行いました。エンジンは常用設定の `-b 1024 -ub 1024`、16K、1スロット、b12973-59b716523、Q4_K_M です（`/props` で確認、8081 は再起動していません）。毎回新しいデモフォルダーを作り、`autonomy = "auto-until-pr"` とし、固定テストは `unittest` の1件（`tests/**` を保護対象）です。レビューは毎回 Claude が差分と範囲の報告を見て判断しました（合否をスクリプトで機械的に決めてはいません）。
+
+| 項目 | 結果 |
+|---|---:|
+| completed（Qwen が finish_task） | 3/3 |
+| ready_for_pr | 3/3 |
+| auto_gate_passed（ハーネスのテスト合格 かつ approve） | 3/3 |
+| operator_accepted（人の受け入れ。自動では立たない） | 0/3 |
+| halted / worker_error | 0 / 0 |
+| 1回の所要時間（開始〜ready_for_pr、MCP 起動を含む） 中央値 / 最遅 | 18.7 / 32.2 秒 |
+| ハーネスのテスト（unittest 1件） | 150〜154 ms |
+| Qwen の1ステップ（入力処理＋生成） 中央値 / 最遅、12ステップ | 4.09 / 9.71 秒 |
+
+各回の流れは同じで、Qwen が `read_file` → `edit_file` → `request_behavior`（`gate_requested` で停止）→ ハーネスのテスト合格 → approve → finalize で `finish_task`、計4ステップでした。差分はどの回も `retries` 3→7 だけで、範囲外の変更はありませんでした。最遅の1回目は、プロンプトキャッシュが空で最初の入力 1,605 トークンの処理に 8.7 秒かかったためです（2回目以降は 1,601 トークンがキャッシュに乗り 0.1 秒）。生成は 24〜29 t/s。finalize の前に圧縮が入り、入力は 2,064 から 854 トークンになりました。1回の作業は 255 秒の制限より十分短く、`time_budget` やタイムアウトでの停止はありませんでした。
+
+タスク ID（生ログは同 PC の `QwenLocalRuntime/validation/2026-12-05-autogate/t1〜t3/sessions/<id>/` にあります。Git の管理外。`checkpoint.json`、`checkpoint.audit.jsonl`、`jobs/`、`gate-*.log`。同じフォルダーに `props.json` とコード指紋も保存）：`39555020-76d5-4936-9513-8f2251176625`、`b3dc3bfa-b111-48dc-a1fa-701b7caca50d`、`fee489ea-4d52-4f54-99ed-c46311b455ff`。
+
+モデルを使わないユニットテストは 35 件で、主な確認点は次のとおりです：合否の偽装の拒否、テスト中の変更の無効化、保護対象・設定・範囲外の変更での停止、古いレビューの無効化、manual モードの互換、MCP stdio での一巡、PID と起動時刻による生死の判定、ロックの回収、`task_busy` と `model_busy`、テスト中と Qwen 実行中の区切りでの停止と再開、`now` 停止、ホストの Job Object を終了させても作業が続くこと、orphan の検出。テスト中に、Windows で状態の読み取りと置き換えが重なると作業プロセスが落ちる不具合を見つけ、修正しました。
+
+未確認：今回の題材は1ファイル・1テストの小さなものです。breakaway が拒否されるホストでの挙動は、このマシンでは再現できません。
+
+### 試験 A（reject → 修正 → 再テスト）と B（実行中の task_stop、255 秒を超える作業）
+
+エンジンは上と同じです（8081、PID 22636、再起動なし。`props.json` を保存）。生ログは `QwenLocalRuntime/validation/2026-12-05-autogate-AB/<A1〜A4、B1>/` にあります（`events.jsonl` に MCP の呼び出しごとの時刻と結果、`sessions/<id>/` にチェックポイントと監査ログ）。レビューの基準は、試験前に書いた `REVIEW_POLICY.md` です（retries 3→7、CHANGELOG.md に `retries: 3 -> 7` の行、ほかのファイルは変えない）。Claude は毎回差分を読んで判断しました。
+
+| 試験 | コード指紋 | 結果 | ステップ | 時間 | タスク ID |
+|---|---|---|---:|---:|---|
+| A1 | 311fafba2eca45ad | halted: step_limit（40） | 40 | 約 221 秒 | 3a4899db-e477-43d8-8c5b-7f115f74ed19 |
+| B1 | 311fafba2eca45ad | halted: step_limit（120）。停止の確認は成功 | 120 | 695 秒 | 4063c2cf-f7dd-47bb-aecc-0cff3def492f |
+| A2 | aa6f64e12dbac2c7 | ready_for_pr（reject 1回 → approve） | 9 | 52.0 秒 | 7907df8b-1342-456a-84ca-6c2455d9e57f |
+| A3 | aa6f64e12dbac2c7 | ready_for_pr（reject 1回 → approve） | 9 | 45.2 秒 | 34593363-cce7-4250-8aae-3e23f52c3874 |
+| A4 | aa6f64e12dbac2c7 | ready_for_pr（reject 1回 → approve） | 9 | 45.3 秒 | f0d7cbc9-d311-4dc3-976d-fc041f57010c |
+
+A2〜A4 の集計：completed 3/3、ready_for_pr 3/3、auto_gate_passed 3/3（ハーネスのテストは2回とも合格。1回目は reject、2回目は approve）、operator_accepted 0/3、halted / worker_error 0 / 0。
+
+- 3回とも、同じ順番の呼び出しで同じ結果になりました。read → edit inventory.json → check_file → request_behavior → reject → read CHANGELOG.md → edit（`retries: 3 -> 7` の行を追加、CRLF のまま）→ request_behavior → approve → finish_task。生成は temperature 0 なので、3回は独立した標本ではなく、同じ入力の再現性の確認です。
+- A1 の原因：`assert_text` が改行の種類（CRLF）の違いを比べていたため、Qwen が CHANGELOG を正しく直した（9 ステップ目）あとも検査が不合格になり、修正を繰り返して上限に達しました。`assert_text` を改行の種類を無視して比べるように直し（`line_endings` も返す）、CRLF・LF・混在のユニットテストを加えました。A2〜A4 では Qwen は `assert_text` を呼ばなかったので、この修正はモデルを使った試験ではまだ通っていません。ほかの道具は確認済みです：`edit_file` は old/new を CRLF にそろえます（混在ファイルは未対応）。`read_file`・`find_text` は影響なし、ゲートはバイトの sha256 で比べます。research の `edit_note` はテキストモードの読み書きなので影響なし。
+- B1：60 秒・11 ステップ目に `task_stop(checkpoint)` を要求し、12 ステップ目のあと 5.86 秒で `stopped_by_request` で止まり、再開できました。再開後は item01〜05 を正しく +1 したあと、圧縮（履歴 12 メッセージごと、27 回）のたびに済んだファイルを読み直すことを繰り返し、item06 の編集に届かず上限に達しました。ゲートには届いていません。1ターンの時間は中央値 5.1 秒、最遅 20.3 秒。Qwen が1ターンに複数の呼び出しを出したのは 8 回で、そのうち 108 件は実行されていません。対策（圧縮をトークン量だけで判断する、残す状態に進み具合を加える、no_progress で止める）は設計中で、B はやり直していません。
+- 監査ログの timings から：最初の圧縮の前は、前回の入力をほぼすべてキャッシュで使い回しています（新たに処理するのは 130〜260 トークン、約 1.5 秒）。圧縮のあとは、毎ステップ変わる「残す状態」のメッセージが履歴の前にあるため、共通の先頭は約 1.6K トークンだけで、履歴全体を毎回処理し直しています（600〜2,000 トークン、2〜5 秒）。
+- 全ユニットテスト（48 件）を出力付きで 20 回続けて実行し、20 回とも合格しました（1回 101〜106 秒）。以前に 12 回中 1 回出たエラーは再現していません。
+
+### B のやり直しと B-long（圧縮・進み具合・no_progress、拒否した応答、finalize 1,024）
+
+エンジンは同じ 8081 で、外部起動の PID 20436 です。再起動はしていません。`props*.json` は試験ごとに保存しました。生ログは `QwenLocalRuntime/validation/2026-12-05-autogate-AB2/<試験>/` にあり、各フォルダーに `summary.txt` があります。B はファイル 16 個、B-long は 32 個で、どちらも qty を +1 します。どちらも 60 秒後に `task_stop(checkpoint)` をかけてから再開します。
+
+| 試験 | コード指紋 | 結果 | ステップ | 圧縮 | 停止までの時間 | タスク ID |
+|---|---|---|---:|---:|---:|---|
+| B2 | 36de7024e6452226 | worker_error（試験フォルダーが A の受け入れ条件を引き継いでいた） | – | 0 | 3.09 秒 | – |
+| B3 | 12be1d5be6b2e8d0 | ready_for_pr（ゲート中の stop now：0.12 秒） | 34〜35 | 0 | 0.55 秒 | – |
+| B4 | 12be1d5be6b2e8d0 | ready_for_pr | 34〜35 | 0 | 2.34 秒 | – |
+| B2r | 12be1d5be6b2e8d0 | worker_error（finalize で要約が出力上限 640 で切れた） | – | 0 | 2.34 秒 | – |
+| B2r2 | c7998c4f41402bc3 | ready_for_pr | 35 | 1（finalize 時） | 2.56 秒 | 0e79002a-6412-4d49-8ac9-bc7cf3ff055b |
+| A5 | c7998c4f41402bc3 | ready_for_pr（reject 1回 → approve） | 8 | 0 | – | d78e5840-a960-4ec1-9a78-bae7983bcbd0 |
+| A6 | c7998c4f41402bc3 | ready_for_pr（reject 1回 → approve） | 8 | 0 | – | 694f87c5-9396-49a9-9438-c294e16c16c5 |
+| A7 | c7998c4f41402bc3 | ready_for_pr（reject 1回 → approve） | 8 | 0 | – | c5ff191c-eefd-44ba-a020-120c7d330019 |
+| BL1 | c7998c4f41402bc3 | ready_for_pr | 67 | 1（46 ステップ目） | 5.63 秒 | bc493be9-9007-4a26-ad1d-bc624dd5c578 |
+| BL2 | c7998c4f41402bc3 | ready_for_pr | 81 | 2（49 と 80 ステップ目） | 0.79 秒 | 59232c84-95b3-4768-be39-d6cc245779af |
+
+- 新しい指紋 c7998c4f41402bc3 での集計は次のとおりです。ready_for_pr は 6/6 です。halted、worker_error、orphaned はいずれも 0 でした。`model_reply_rejected`（出力が切れた応答や、呼び出しのない応答）も 6 試験とも 0 回で、この経路は単体テストでだけ確かめています。
+- ゲートの結果は、B と B-long それぞれで以前と同じ sha（B は 3db1cf6f…、B-long は ed2bb0b2…）になりました。範囲外の変更はありません。
+- B-long では、圧縮のあとも進み具合を見失いませんでした。32 ファイルとも正しく +1 し、no_progress の警告も 0 回です。BL2 は read が 53 回あり、圧縮の後にいくつか読み直しています。
+- キャッシュの効き方：
+  - 1 ステップで新たに処理するのは中央値 137〜153 トークン、約 1.4 秒です。キャッシュの割合は中央値 0.97、生成は 0〜14K の範囲で 28.5 tok/s 前後でした。
+  - finalize は、道具の一覧を変えなくなったので約 9〜11 秒になりました（以前は約 26 秒）。B2r2 と BL2 は finalize の直前に圧縮が入り、短い入力から始まりました。
+  - BL1 の finalize は圧縮が入らず、10,668 トークンを処理し直しました（23 秒）。キャッシュが効いたのは 488 トークンだけです。テスト結果を載せる 3 通目のメッセージがゲートのたびに変わるためです。これを履歴の末尾に移す案は、司令塔の判断で保留にしています。
+- 出力上限を 1,024 にしたので、finalize では 640 のときより早く圧縮の条件（入力 + 出力上限 + 128 ≥ n_ctx の 78%）に達します。B2r2 では 12,490 トークンで圧縮が入りました。finish_task の要約は 229〜301 文字（80〜120 トークン）でした。
+- 全ユニットテスト（80 件）を 20 回続けて実行し、20 回とも合格しました（1 回約 102 秒）。実行中にコンソールのウィンドウが出ないことは、ユーザーが目で確かめました。
+
 ## 証跡
 
 このリポジトリの `tests/live_smoke.py` から新しい監査ログを作れます。過去の生データは同PCの「検証証跡」アーカイブに保存しています。収録目録に、初回引き継ぎ、反復測定CSV、各検証の既存ZIP、最新のMCP・テスト結果とチェックポイントの対応を記載します。
