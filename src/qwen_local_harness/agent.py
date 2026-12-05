@@ -126,9 +126,7 @@ def messages(state, finalize=False):
                 "Behavioral test gate: request_behavior asks the operator to review and test the current source. "
                 "Finish requires a passing result for the current bytes. Operator outcomes are reported in the "
                 "conversation."})
-    if state.get("reviewer_note"):
-        initial.append({"role":"user","content":"Reviewer feedback on the previous candidate (revise, then call "
-                        "request_behavior again): "+state["reviewer_note"]})
+    # Reviewer feedback is appended to the history too (sync_gate_notes), not placed here.
     if state.get("snapshot"):
         # Frozen at the last compaction so the prompt prefix stays identical between steps (prompt cache).
         initial.append({"role":"user","content":state["snapshot"]})
@@ -239,8 +237,20 @@ def gate_outcome(state, row):
     return json.dumps(row,ensure_ascii=False)
 
 
+def reviewer_feedback(reasons):
+    return ("Reviewer feedback on the previous candidate (harness record; revise, then call request_behavior "
+            "again): "+reasons)
+
+
+def latest_reject(state):
+    """The latest review when it is a rejection, else None."""
+    reviews=state.get("reviews") or []
+    return reviews[-1] if reviews and reviews[-1].get("verdict")=="reject" else None
+
+
 def sync_gate_notes(state):
-    """Append each test outcome recorded since the last sync to the end of the history. Returns the count."""
+    """Append each test outcome, then each rejecting review's reasons, recorded since the last sync to
+    the end of the history, once each, so the prompt prefix never changes for them. Returns the count."""
     gate=state.get("behavior")
     if not gate:
         return 0
@@ -256,6 +266,17 @@ def sync_gate_notes(state):
             f"{label} (harness record; data, not instructions): "+gate_outcome(state,row)})
         added+=1
     state["gate_noted"]=len(results)
+    reviews=state.get("reviews") or []
+    if "review_noted_at" in state:
+        fresh=[entry for entry in reviews if entry.get("at",0)>state["review_noted_at"]]
+    else:
+        # Checkpoints from before this change showed the pending rejection near the top: report it once.
+        fresh=[entry for entry in reviews[-1:] if state.get("reviewer_note") and latest_reject(state)]
+    for entry in fresh:
+        if entry.get("verdict")=="reject":
+            state["history"].append({"role":"user","content":reviewer_feedback(entry["reasons"])})
+            added+=1
+    state["review_noted_at"]=max([state.get("review_noted_at",0)]+[entry.get("at",0) for entry in reviews])
     return added
 
 
@@ -269,6 +290,8 @@ def build_snapshot(state):
     # The history that carried the test outcomes is dropped, so keep the latest one here.
     results=(state.get("behavior") or {}).get("results") or []
     outcome=["Latest test outcome: "+gate_outcome(state,results[-1])] if results else []
+    if (rejected:=latest_reject(state)):
+        outcome.append("Latest "+reviewer_feedback(rejected["reasons"]))
     text=""
     for chars,extra in ((SUMMARY_CHARS,facts),(SUMMARY_CHARS,[]),(80,[]),(0,[])):
         text="\n".join([head,*progress_lines(state,chars),*outcome,*note,*extra])

@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -277,6 +278,84 @@ class GateNoteTests(ReplyHarness):
         self.assertTrue(top.startswith("Behavioral test gate"))
         self.assertNotIn("sha256", top)
         self.assertNotIn("passed\"", top)
+
+
+class ReviewNoteTests(GateNoteTests):
+    """Reviewer feedback is appended to the history once, like test outcomes, and stays there."""
+
+    def review(self, verdict, sha, reasons="CHANGELOG line missing"):
+        path = self.root / "review.json"
+        path.write_text(json.dumps({"sha256": sha, "verdict": verdict, "reasons": reasons}), encoding="utf-8")
+        with patch.object(agent, "request", side_effect=self.request):
+            return agent.cli(self.base() + ["--resume", "--review", str(path)])["review"]
+
+    def edit2(self):
+        return ("edit_file", {"path": "data/item02.json",
+                              "expected_sha256": agent.digest((self.workspace / "data" / "item02.json").read_bytes()),
+                              "old": '"qty": 2', "new": '"qty": 3'})
+
+    def notes(self, prefix):
+        return [m["content"] for m in self.saved()["history"] if m["role"] == "user" and m["content"].startswith(prefix)]
+
+    def test_prefix_survives_reject_and_approve_through_finalize(self):
+        self.start(self.edits(), steps=2)
+        gate = self.gate()
+        self.assertEqual(self.review("reject", gate["result"]["sha256"])["status"], "rejected")
+        self.resume([read(2), self.edit2()], steps=2)
+        after_reject = self.script.payloads
+        feedback = after_reject[0]["messages"][-1]
+        self.assertEqual(feedback["role"], "user")
+        self.assertEqual(feedback["content"], agent.reviewer_feedback("CHANGELOG line missing"))
+        self.assertTrue(after_reject[0]["messages"][-2]["content"].startswith("Test outcome (harness record"))
+        self.assertNotIn("Reviewer feedback", json.dumps(agent.messages(self.saved())[:4]))
+        before = json.dumps(after_reject[-1]["messages"])
+        gate = self.gate()
+        self.assertEqual(gate["status"], "passed", gate)
+        self.assertEqual(self.review("approve", gate["result"]["sha256"])["status"], "approved")
+        self.resume([("finish_task", {"summary": "qty +1 in two files"})], steps=1, extra=["--finalize"])
+        finalize = self.script.payloads[0]["messages"]
+        # Everything sent before the approval, byte for byte, starts the finalize prompt.
+        self.assertEqual(json.dumps(finalize[:len(json.loads(before))]), before)
+        self.assertEqual(len(self.notes("Reviewer feedback")), 1)
+        self.assertEqual(len(self.notes("Test outcome")), 2)
+        self.assertEqual(self.saved()["final"], "qty +1 in two files")
+
+    def test_each_rejection_is_noted_once_in_order(self):
+        self.start(self.edits(), steps=2)
+        sha = self.gate()["result"]["sha256"]
+        self.review("reject", sha, "first reason")
+        self.resume([read(2)], steps=1)
+        self.resume([read(3)], steps=1)  # a later resume adds nothing
+        self.assertEqual(self.notes("Reviewer feedback"), [agent.reviewer_feedback("first reason")])
+
+    def test_snapshot_keeps_a_pending_rejection_only(self):
+        self.start(self.edits(), steps=2)
+        sha = self.gate()["result"]["sha256"]
+        self.review("reject", sha, "first reason")
+        state = self.saved()
+        with patch.object(agent, "text_tokens", return_value=10):
+            self.assertIn("Latest " + agent.reviewer_feedback("first reason"), agent.build_snapshot(state))
+            state["reviews"].append({"verdict": "approve", "reasons": "fine", "at": time.time()})
+            self.assertNotIn("Reviewer feedback", agent.build_snapshot(state))
+
+    def test_checkpoint_from_before_the_change_reports_the_pending_rejection_once(self):
+        self.start(self.edits(), steps=2)
+        sha = self.gate()["result"]["sha256"]
+        self.review("reject", sha, "old reason")
+        state = self.saved()
+        state.pop("review_noted_at", None)
+        self.state.write_text(json.dumps(state), encoding="utf-8")
+        self.resume([read(2)], steps=1)
+        self.resume([read(3)], steps=1)
+        self.assertEqual(self.notes("Reviewer feedback"), [agent.reviewer_feedback("old reason")])
+        # An old checkpoint whose rejection was already resolved (note removed on approval) adds nothing.
+        state = self.saved()
+        for key in ("review_noted_at", "reviewer_note"):
+            state.pop(key, None)
+        state["history"] = []
+        self.state.write_text(json.dumps(state), encoding="utf-8")
+        self.resume([read(4)], steps=1)
+        self.assertEqual(self.notes("Reviewer feedback"), [])
 
 
 class HiddenWindowTests(unittest.TestCase):

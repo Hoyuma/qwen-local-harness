@@ -120,8 +120,10 @@ class AutoGateTests(unittest.TestCase):
         rejected = self.review("reject")
         self.assertEqual(rejected["status"], "rejected")
         self.assertEqual(self.saved()["reviewer_note"], "checked diff")
-        content = json.dumps(agent.messages(self.saved()))
-        self.assertIn("Reviewer feedback", content)
+        state = self.saved()
+        self.assertNotIn("Reviewer feedback", json.dumps(agent.messages(state)))
+        agent.sync_gate_notes(state)  # the next run appends the feedback to the history
+        self.assertEqual(agent.messages(state)[-1]["content"], agent.reviewer_feedback("checked diff"))
         self.assertEqual(self.review("reject")["status"], "halted")
         self.assertIn("halted", agent.run(self.args(run_gate=True)))
 

@@ -43,7 +43,7 @@
   - 監査ログに `model_reply_rejected` として、`finish_reason`、`usage`、`timings`、出力上限、本文と呼び出しの先頭 400 文字を残します。
   - Qwen には「切れた／呼び出しがなかったので、完全な呼び出しを 1 つ送ること」と履歴の末尾に伝えて、やり直させます（finalize では要約を 600 文字以内にするよう添えます）。
   - 2 回続くと `pause_reason: model_reply_invalid` で止まります。再開すると数え直します。進展のないステップとしても数えます。
-- finalize でも道具の一覧は変えません（プロンプトのキャッシュを生かすため）。`finish_task` 以外の呼び出しはエラーとして返します。指示文で要約を 600 文字以内に求めます。テストの結果は、先頭のメッセージには埋め込まず、ゲートの実行後に履歴の末尾へ追記します（`Test outcome (harness record ...)`、manual では `Operator outcome`）。そのため、ゲートの前後でプロンプトの先頭がそろい、キャッシュが効きます。圧縮のスナップショットには、最新の結果を載せます。reject したときのレビューの理由は、今も先頭近くに置いています。
+- finalize でも道具の一覧は変えません（プロンプトのキャッシュを生かすため）。`finish_task` 以外の呼び出しはエラーとして返します。指示文で要約を 600 文字以内に求めます。テストの結果は、先頭のメッセージには埋め込まず、ゲートの実行後に履歴の末尾へ追記します（`Test outcome (harness record ...)`、manual では `Operator outcome`）。そのため、ゲートの前後でプロンプトの先頭がそろい、キャッシュが効きます。圧縮のスナップショットには、最新の結果を載せます。reject したときのレビューの理由も、次の実行の初めに、テストの結果のあとへ 1 回だけ追記します（`Reviewer feedback on the previous candidate (harness record; ...)`）。approve しても消さないので、reject と approve の前後でもプロンプトの先頭は変わりません。スナップショットには、最後のレビューが reject のときだけ、その理由を載せます。
 
 <a id="demo-approval"></a>
 ## UIデモのテスト登録
@@ -115,7 +115,7 @@ max_rejects = 2                   # 0〜8
    - finalize の前提を満たさないときは、Qwen を呼ばずに `status: finalize_refused` を返します。前提とは、現在のソースに対するテストの合格と承認のレビュー（ゲートの条件、`behavior_gate`）、および受け入れ条件です。
    - 返り値の `checks` に条件ごとの合否が入り、監査ログにも `finalize_refused` として残ります。ジョブは `finished` で、タスクの状態は変わりません（`task_status`）。
    - 条件を満たしてから、もう一度 finalize してください。`worker_error` は予期しない例外のときだけです。
-   - reject → 理由がQwenへの注記になり、`resume_workspace_task` で修正させる
+   - reject → 理由が履歴の末尾への注記になり、`resume_workspace_task` で修正させる
 
 レビューは現在のSHA-256にだけ結び付くため、ソースが変わると無効になります。レビューに合否や件数を含めることはできません（フィールドを拒否）。`operator_accepted` は自動では立ちません。`--verify` は `passed`、`auto_gate_passed`、`operator_accepted` を分けて返します。
 
