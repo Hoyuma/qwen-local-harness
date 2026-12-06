@@ -343,6 +343,10 @@ UNITTEST_SELECTOR = re.compile(r"[A-Za-z_][\w.]*")
 PYTEST_SELECTOR = re.compile(r"[\w./-]+\.py(::[\w\[\]-]+)*")
 SELF_TEST_NOTE = ("Self-test result for your information only: it does not count for the gate. "
                   "Call request_behavior when the change is ready.")
+SELF_TEST_TIMEOUT_NOTE = ("The tests did not finish within {seconds} s. This run was not counted. The full tests take "
+                          "longer: pass a selector for one test, or call request_behavior when the change is ready.")
+SELF_TEST_CACHED_NOTE = ("These files were already tested without a selector; this is that result, not a new run. "
+                         "Change the files first, or call request_behavior when the change is ready.")
 
 
 def self_test_command(argv, kind, selector, protected):
@@ -377,6 +381,17 @@ def run_self_test(files, state, checkpoint, selector=None):
     if not is_auto(state) or not state.get("behavior"):
         raise ValueError("run_tests is available only with an automatic test gate")
     limits = state["project"]["limits"]
+    if not selector:
+        # A full run on files already fully tested repeats it: return that result instead.
+        current = behavior.snapshot(files, state["behavior"])
+        earlier = next((entry for entry in reversed(state.get("self_tests", []))
+                        if entry["selector"] is None and entry["sha256"] == current
+                        and entry["status"] in ("passed", "failed")), None)
+        if earlier:
+            if reason := guard(files, state):
+                return halt(state, reason)
+            return {**{key: earlier[key] for key in ("status", "passed", "failed", "failures", "duration_ms")},
+                    "cached": True, "run": earlier["run"], "note": SELF_TEST_CACHED_NOTE}
     budget = limits.get("self_test_runs", project.SELF_TEST_RUNS)
     used = state.get("self_test_count", 0)
     if used >= budget:
@@ -387,13 +402,21 @@ def run_self_test(files, state, checkpoint, selector=None):
     settings = project.load(state["project"]["path"], files.root)
     argv, extra_env = self_test_command(_command(settings["command"]), settings["result"], selector,
                                         state["project"]["protected"])
-    timeout = min(limits.get("self_test_timeout_seconds", settings["timeout_seconds"]), settings["timeout_seconds"])
+    timeout = min(limits.get("self_test_timeout_seconds", project.SELF_TEST_SECONDS), settings["timeout_seconds"])
     outcome = _execute(argv, files.root, timeout, checkpoint, extra_env)
     if outcome["stopped"]:
         state["pause_reason"] = "stopped_by_request"
         return {"status": "stopped", "note": "The self-test was stopped; no result was recorded."}
     if reason := guard(files, state):
         return halt(state, {**reason, "during": "self_test"})
+    if outcome["timed_out"]:
+        # Not a failure (no test_failed signal) and not a used run; recorded for the operator.
+        entry = {"run": None, "selector": selector, "sha256": behavior.snapshot(files, state["behavior"]),
+                 "status": "timed_out", "timeout_seconds": timeout, "duration_ms": outcome["duration_ms"],
+                 "at": time.time()}
+        state["self_tests"] = (state.get("self_tests", []) + [entry])[-16:]
+        return {"status": "timed_out", "timeout_seconds": timeout, "duration_ms": outcome["duration_ms"],
+                "runs_left": budget - used, "note": SELF_TEST_TIMEOUT_NOTE.format(seconds=timeout)}
     passed, failed, failures = parse(settings["result"], outcome["output"], outcome["exit_code"],
                                      outcome["timed_out"])
     number = used + 1

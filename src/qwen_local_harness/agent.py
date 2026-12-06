@@ -58,7 +58,9 @@ TOOLS = {
                    {"view":"string"}, {}),
     "run_tests": ("Run the operator's fixed tests yourself, optionally narrowed by selector (a unittest name such as "
                   "test_module.TestClass.test_method, or a pytest node id). For information only: it does not count "
-                  "for the gate and has a limited number of runs.", {}, {"selector":"string"}),
+                  "for the gate and has a limited number of runs. Without a selector it runs the same tests as the "
+                  "gate, which may be slow; when the change is ready, call request_behavior instead.",
+                  {}, {"selector":"string"}),
     "request_behavior": ("Request the operator's behavioral tests for the current source. The task pauses until results arrive.",
                          {}, {}),
     "search_public": ("Search the public Playwright Python issue tracker.", {"query":"string"}, {}),
