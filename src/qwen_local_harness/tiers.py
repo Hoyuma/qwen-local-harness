@@ -79,6 +79,11 @@ def apply(state, audit):
         return None
     kinds = [item["kind"] for item in queue]
     serious = [kind for kind in kinds if kind not in BENIGN]
+    if kinds == ["compaction"] and state.get("plan") and not state.get("plan_required"):
+        # The plan survives in the compaction snapshot; with no other signal a review adds steps
+        # (and a compaction sooner) without new information.
+        audit("plan_review_skipped", {"signals": kinds, "step": state["steps"], "reason": "plan_kept"})
+        return None
     if state.get("tier", "light") == "light":
         if not serious or state.get("tier_fixed"):
             return None

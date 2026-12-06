@@ -96,5 +96,6 @@ Claude Codeを利用するには各PCで認証します。Claude Desktopでは *
 - [次のセッションへの引き継ぎ](docs/HANDOFF.md)
 - [試行履歴・評価・ロードマップ](docs/VALIDATION.md)
 - テストは `python -m unittest discover -s tests -v`。モデルを使う隔離試験は `python -X utf8 tests/live_smoke.py runtime/live --repeat 3`。
+- 対応する最も古い Python（3.11）での合否は、PR の CI（3.11、ubuntu・macOS・Windows）を正とします。手元の Python が新しいときは、バージョンで分かれる処理（`sys.version_info` の分岐）を、`unittest.mock.patch.object(sys, "version_info", (3, 11, 9))` で差し替えて両方の側を確かめてください。
 
 モデル、Python環境、認証、チェックポイント、機種固有の絶対パスや実行ログは各PCで管理します。公開配布時のライセンスはリポジトリ管理者が決定してください。
