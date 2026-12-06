@@ -129,13 +129,15 @@ mode = "auto"                     # auto | light | deliberate（段の固定）
 think_steps = 0                   # 思考してよいステップの数（0〜12、0 で無効）
 [limits]
 self_test_runs = 6                # Qwen の run_tests の回数（0〜20、0 で一覧から外す）
-self_test_timeout_seconds = 120   # run_tests の時間の上限（gate の timeout_seconds を超えない）
+self_test_timeout_seconds = 120   # run_tests の時間の上限（既定は 120 と gate の timeout_seconds の小さいほう。gate を超えない）
 ```
 
 `run_tests(selector?)` は、自動モードでゲートがあるときだけ Qwen の道具の一覧に入ります。`[gate] command` と同じコマンドを、Qwen が自分で実行します。
 - `selector` で絞り込めます。unittest では `-k` に渡す名前（例 `test_module.TestClass.test_method`）、pytest ではノード ID（例 `tests/test_x.py::test_y`）です。どちらも protected のテストファイルを指すものだけを受け付け、それ以外の引数やオプションは渡せません。
 - 結果は参考の情報です。`checkpoint.json` の `self_tests` とログ `self-test-<n>.log` に残し、ゲートの結果（`behavior.results`）には入れません。`max_runs` も減りません。終わるには、今までどおり `request_behavior` → `run_gate` → レビューが必要です。
 - 実行の前後に、ゲートと同じ確認をします（設定、protected、範囲外の変更）。`task_stop` で止まり、止めたときは何も記録しません。
+- 時間の上限を超えたときは `status: timed_out` を返します。失敗とは扱わず（`test_failed` の合図を出さず）、回数も減らしません。`self_tests` には記録します。ゲート自身のタイムアウトは、今までどおり失敗です。
+- selector なしの実行は、ゲートと同じテストです（道具の説明でも伝え、変更ができたら `request_behavior` を呼ぶよう促します）。同じスナップショットで selector なしの結果（合格か不合格）がすでにあれば、実行せずにその結果を `cached: true` で返し、回数も減らしません。
 - Qwen に返すのは、合否の数、失敗名（12 件まで）、出力の末尾 1,500 文字、残りの回数です。Qwen の書いたコードがホスト上で実行される回数はその分増えます。0 にすれば、今までと同じです。
 
 タスク開始時に、設定のSHA-256、protectedに一致するファイル一覧、作業コピー全体の一覧、書き込み対象の元テキスト（`baseline.json`）を固定します。以後、次のいずれかで `halted` になり、人への通知対象になります（`notify_operator: true`）。

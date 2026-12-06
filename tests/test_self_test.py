@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from qwen_local_harness import agent, autogate, project
+from qwen_local_harness import agent, autogate, project, tiers
 from qwen_local_harness.workspace import Files
 from test_autogate import CONFIG, AutoGateTests
 
@@ -62,6 +62,7 @@ class SelfTestTests(SelfTestBase):
         state = self.saved()
         state["project"]["limits"]["self_test_runs"] = 1
         self.assertEqual(self.run_tests(state)[0]["status"], "failed")
+        self.edit(8)  # changed files: not the earlier result, so the limit applies
         with patch.object(autogate, "_execute", side_effect=AssertionError("ran")):
             result, _ = self.run_tests(state)
         self.assertEqual(result["status"], "self_test_budget_exhausted")
@@ -92,6 +93,68 @@ class SelfTestTests(SelfTestBase):
         saved = self.saved()
         self.assertEqual(len(saved["behavior"]["results"]), 1)
         self.assertEqual(saved["self_test_count"], 1)
+
+
+class SlowTestTests(SelfTestBase):
+    TIMED_OUT = {"exit_code": None, "timed_out": True, "stopped": False, "output": "", "duration_ms": 120000}
+
+    def test_timeout_is_not_a_failure_and_does_not_use_a_run(self):
+        with patch.object(autogate, "_execute", return_value=self.TIMED_OUT) as execute:
+            result, state = self.run_tests()
+        self.assertEqual(execute.call_args.args[2], 60)  # the fixture's gate allows 60 s
+        self.assertEqual(result["status"], "timed_out")
+        self.assertEqual(result["runs_left"], project.SELF_TEST_RUNS)
+        self.assertIn("pass a selector", result["note"])
+        self.assertNotIn("self_test_count", state)
+        self.assertEqual(state["self_tests"][-1]["status"], "timed_out")
+        # No test_failed signal: tiers only reacts to status "failed".
+        tiers.after_step(state, "run_tests", {}, result)
+        self.assertNotIn("test_failed", json.dumps(state))
+        failed = dict(result, status="failed")
+        tiers.after_step(state, "run_tests", {}, failed)  # the same call with a failure does signal
+        self.assertIn("test_failed", json.dumps(state))
+        # A timed-out run is not reused as a cached result.
+        with patch.object(autogate, "_execute", return_value=self.TIMED_OUT) as execute:
+            self.run_tests(state)
+        execute.assert_called_once()
+
+    def test_default_limit_is_120_seconds_under_a_longer_gate(self):
+        self.config.write_text(CONFIG.format(autonomy="auto-until-pr", max_runs=3, max_rejects=1)
+                               .replace("timeout_seconds = 60", "timeout_seconds = 400"), encoding="utf-8")
+        self.assertEqual(project.load(self.config, self.workspace)["limits"]["self_test_timeout_seconds"], 120)
+        self.config.write_text(CONFIG.format(autonomy="auto-until-pr", max_runs=3, max_rejects=1)
+                               .replace("timeout_seconds = 60", "timeout_seconds = 400")
+                               + "[limits]\nself_test_timeout_seconds = 300\n", encoding="utf-8")
+        self.assertEqual(project.load(self.config, self.workspace)["limits"]["self_test_timeout_seconds"], 300)
+        # A checkpoint without the limit falls back to 120 too, capped by the gate (60 s here).
+        self.config.write_text(CONFIG.format(autonomy="auto-until-pr", max_runs=3, max_rejects=1), encoding="utf-8")
+        state = self.saved()
+        del state["project"]["limits"]["self_test_timeout_seconds"]
+        with patch.object(autogate, "_execute", return_value=self.TIMED_OUT) as execute:
+            self.run_tests(state)
+        self.assertEqual(execute.call_args.args[2], 60)
+
+    def test_full_run_on_already_tested_files_returns_the_earlier_result(self):
+        self.edit(7)
+        first, state = self.run_tests()
+        self.assertEqual(first["status"], "passed")
+        with patch.object(autogate, "_execute", side_effect=AssertionError("ran")):
+            again, state = self.run_tests(state)
+        self.assertEqual((again["status"], again["cached"], again["run"]), ("passed", True, 1))
+        self.assertIn("already tested", again["note"])
+        self.assertEqual(state["self_test_count"], 1)
+        # A selector, or changed files, run again.
+        self.assertNotIn("cached", self.run_tests(state, selector="test_inventory.Inventory.test_values")[0])
+        self.edit(8)
+        changed, state = self.run_tests(state)
+        self.assertNotIn("cached", changed)
+        self.assertEqual(changed["status"], "failed")
+        self.assertEqual(state["self_test_count"], 3)
+
+    def test_description_points_full_runs_to_request_behavior(self):
+        text = agent.TOOLS["run_tests"][0]
+        self.assertIn("Without a selector it runs the same tests as the gate", text)
+        self.assertIn("call request_behavior instead", text)
 
 
 class SelfTestListingTests(SelfTestBase):

@@ -11,6 +11,7 @@ AUTONOMY = ("manual", "auto-until-pr", "full-auto")
 PARSERS = ("unittest", "pytest", "exit_code")
 RUNTIME_KEYS = ("ctx", "batch", "ubatch", "n_cpu_moe", "parallel")
 SELF_TEST_RUNS = 6
+SELF_TEST_SECONDS = 120          # default run_tests time limit (never above the gate's)
 SCHEMAS = (1,)           # settings file versions this harness reads; a missing schema means 1
 RESERVED_BRANCHES = ("main", "master")
 MAX_GATE_SECONDS = 3600  # Gate runs are background jobs, so they are no longer bound by the MCP timeout.
@@ -95,7 +96,8 @@ def load(path, workspace):
                    "self_test_runs": _integer(limits, "self_test_runs", 0, 20, SELF_TEST_RUNS)},
     }
     settings["limits"]["self_test_timeout_seconds"] = min(
-        _integer(limits, "self_test_timeout_seconds", 1, MAX_GATE_SECONDS, settings["timeout_seconds"]),
+        _integer(limits, "self_test_timeout_seconds", 1, MAX_GATE_SECONDS,
+                 min(SELF_TEST_SECONDS, settings["timeout_seconds"])),
         settings["timeout_seconds"])
     if settings["result"] not in PARSERS:
         raise ValueError("gate.result must be one of " + ", ".join(PARSERS))
