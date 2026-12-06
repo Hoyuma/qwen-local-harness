@@ -37,6 +37,10 @@ class ToolCallTextReplyTests(ReplyHarness):
         for previous, current in zip(sent, sent[1:]):
             self.assertEqual(current[:len(previous)], previous)
 
+    def test_every_request_asks_for_one_tool_call(self):
+        self.start([read(1), read(2)], steps=2)
+        self.assertEqual([payload.get("parallel_tool_calls") for payload in self.script.payloads], [False, False])
+
     def test_plain_talk_keeps_the_no_tool_call_reason(self):
         self.start([read(1), {"finish_reason": "stop", "content": "Done."}, read(2)], steps=3)
         self.assertEqual(self.events("model_reply_rejected")[0]["result"]["reason"], "no_tool_call")

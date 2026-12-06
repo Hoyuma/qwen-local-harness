@@ -65,8 +65,8 @@ TOOLS = {
     "read_public": ("Read an issue number returned by search_public.", {"number":"integer"}, {}),
     "update_plan": ("Record your plan: the goal (done condition), numbered steps with status todo, doing or done, "
                     "the next action, assumptions marked verified or not, and evidence you checked. Use exact file "
-                    "names and values; the latest plan is kept across context compaction. The first plan needs goal "
-                    "and steps. Later, send next plus only what changed: step_status for steps whose status changed "
+                    "names and values; the latest plan is kept across context compaction. First send goal and "
+                    "steps (without goal, the task's first line is used). Later, send next plus only what changed: step_status for steps whose status changed "
                     "(by number), and assumptions or evidence if they changed; send goal or steps only to replace them.",
                     {"next":"string"},
                     {"goal":"string","steps":PLAN_STEPS,"step_status":PLAN_STEP_STATUS,
@@ -631,15 +631,24 @@ def status_line(steps):
     return "; ".join(parts)
 
 
-def merge_plan(previous, update):
+def goal_from(objective):
+    """The first nonempty line of the task, within the 300-character goal limit."""
+    line=next((line.strip() for line in objective.splitlines() if line.strip()),"")
+    return line if len(line)<=300 else line[:297]+"..."
+
+
+def merge_plan(previous, update, objective=""):
     """The plan after an update_plan call. goal and steps together replace the whole plan (as a
-    first plan must); otherwise the fields sent replace or, for step_status, change the previous plan."""
+    first plan must; a first plan without goal takes it from the task); otherwise the fields sent
+    replace or, for step_status, change the previous plan."""
     if "steps" in update and "step_status" in update:
         raise ValueError("Send steps (to replace them) or step_status (to change statuses), not both")
+    if not previous and "steps" in update and "goal" not in update and goal_from(objective):
+        update={**update,"goal":goal_from(objective)}
     if "goal" in update and "steps" in update:
         return {key:update[key] for key in PLAN_KEYS if key in update}
     if not previous:
-        raise ValueError("The first plan needs goal and steps")
+        raise ValueError("The first plan needs steps (and goal)")
     plan=json.loads(json.dumps(previous))
     for key in ("goal","steps","assumptions","evidence","next"):
         if key in update:
@@ -657,7 +666,7 @@ def record_plan(state, update):
     After a serious review signal the update must change more than next (a review, not a renaming
     of the next action); needs_guidance stays the limit on repeated signals."""
     previous=state.get("plan")
-    plan=merge_plan(previous,update)
+    plan=merge_plan(previous,update,state.get("objective") or "")
     texts=[plan["goal"],plan["next"],*(step["text"] for step in plan["steps"]),
            *(item["text"] for item in plan.get("assumptions",[])),*plan.get("evidence",[])]
     if any(not text.strip() for text in texts):
@@ -678,6 +687,8 @@ def record_plan(state, update):
             "steps_left":sum(step["status"]!="done" for step in plan["steps"]),"status":status_line(plan["steps"])}
     if "steps" in update:
         result["steps"]=numbered_steps(plan["steps"])  # the numbers step_status uses, shown once
+    if "goal" not in update and not previous:
+        result["goal_from_task"]=plan["goal"]
     result["plan_sha256"]=digest(json.dumps(plan,sort_keys=True,ensure_ascii=False).encode("utf-8"))
     return result
 
@@ -996,6 +1007,9 @@ def run(args):
         try:
             with open_request("/v1/chat/completions",{"model":props["model_alias"],"messages":conversation,
                 "tools":tools,"tool_choice":"required","temperature":0,"max_tokens":step_output,
+                # Only the first call runs; ask for one. The Qwen template does not read this field
+                # (the prompt is byte-identical), so it costs nothing where the server ignores it.
+                "parallel_tool_calls":False,
                 "chat_template_kwargs":THINK_KWARGS if thinking else KWARGS},
                 min(240 if thinking else 120,remaining)) as response:
                 body=json.load(response)

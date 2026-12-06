@@ -56,9 +56,24 @@ class PlanValidationTests(unittest.TestCase):
         self.assertEqual(state["plan"]["goal"], PLAN["goal"])
         self.assertEqual(state["plan_updates"], 4)
 
+    def test_first_plan_without_goal_takes_the_task_line(self):
+        state = {"objective": "\n  Add 1 to qty in data/item01-04.json.\nKeep other keys.\n"}
+        result, state = self.dispatch({"next": "read item01", "steps": PLAN["steps"]}, state)
+        self.assertTrue(result["accepted"])
+        self.assertEqual(result["goal_from_task"], "Add 1 to qty in data/item01-04.json.")
+        self.assertEqual(state["plan"]["goal"], "Add 1 to qty in data/item01-04.json.")
+        # Later updates without goal keep it, and do not report goal_from_task.
+        result, state = self.dispatch({"next": "edit item01", "step_status": [{"step": 2, "status": "done"}]}, state)
+        self.assertNotIn("goal_from_task", result)
+        self.assertEqual(state["plan"]["goal"], "Add 1 to qty in data/item01-04.json.")
+        self.assertEqual(agent.goal_from("x" * 400), "x" * 297 + "...")
+        self.assertIn("First send goal and steps", agent.TOOLS["update_plan"][0])
+
     def test_partial_update_errors(self):
-        with self.assertRaisesRegex(ValueError, "The first plan needs goal and steps"):
+        with self.assertRaisesRegex(ValueError, "The first plan needs steps"):
             self.dispatch({"next": "x", "step_status": [{"step": 1, "status": "done"}]})
+        with self.assertRaisesRegex(ValueError, "The first plan needs steps"):  # no task to take goal from
+            self.dispatch({"next": "x", "steps": PLAN["steps"]})
         _, state = self.dispatch(PLAN)
         with self.assertRaisesRegex(ValueError, "No step 4; the steps are: 1 edit data/item01.json / 2 "):
             self.dispatch({"next": "x", "step_status": [{"step": 4, "status": "done"}]}, state)
