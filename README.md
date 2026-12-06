@@ -2,18 +2,18 @@
 
 Qwen4-35B-A3B をローカルで動かし、指定した作業フォルダーでファイル編集、検査、公開 Issue の調査、作業の中断・再開を行う Python ハーネスです。CLI から直接利用でき、Claude Code や Codex にはローカル stdio MCP サーバーとして接続できます。
 
-Python 3.11 以上と、Qwen4 に対応した llama.cpp ビルド、Qwen4-35B-A3B の GGUF が必要です。この版の実機検証は Windows、llama.cpp b12973、Q4_K_M、16K で行いました。
+Python 3.11 以上と、Qwen4 に対応した llama.cpp ビルド、Qwen4-35B-A3B の GGUF が必要です。この版の実機検証は Windows、llama.cpp b13016、unsloth の UD-IQ4_XS、16K で行いました（それ以前は b12973 と Q4_K_M）。
 
 ## 1. Qwen を起動する
 
 ハードウェアに合った llama.cpp を用意し、GGUF の実パスを指定します。別の端末でヘルスチェックを実行し、`status: ok` を確認してください。
 
 ```sh
-llama-server -m "/path/to/Qwen4-35B-A3B-Q4_K_M.gguf" -c 16384 -np 1 --host 127.0.0.1 --port 8081 --no-mmproj
+llama-server -m "/path/to/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf" -c 16384 -np 1 --host 127.0.0.1 --port 8081 --no-mmproj
 curl http://127.0.0.1:8081/health
 ```
 
-利用するバイナリで `--help` を確認してください。GPUオフロードとバッチは機種ごとに調整します。Qwenが大きすぎるシステムでは、同じ35B系列内の量子化や短いコンテキストを検討してください。エンジンは `/props`、`/apply-template`、`/tokenize`、`/v1/chat/completions` を使います。loopback の別ポートを使う場合は `QWEN_BASE_URL` を設定します。
+利用するバイナリで `--help` を確認してください。分割された GGUF は 1 つ目のファイルを渡すと残りも読み込みます。GPUオフロードとバッチは機種ごとに調整します（検証機の設定は [examples/qwen-runtime.example.toml](examples/qwen-runtime.example.toml) の `profiles.standard`）。Qwenが大きすぎるシステムでは、同じ35B系列内の量子化や短いコンテキストを検討してください。エンジンは `/props`、`/apply-template`、`/tokenize`、`/v1/chat/completions` を使います。loopback の別ポートを使う場合は `QWEN_BASE_URL` を設定します。
 
 ### ハーネスを介さず会話する
 

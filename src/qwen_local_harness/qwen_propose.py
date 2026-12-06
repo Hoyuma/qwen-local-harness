@@ -1,4 +1,4 @@
-"""Local Qwen connection prototype for llama.cpp b12973."""
+"""Local Qwen connection prototype for llama.cpp (checked with b12973 and b13016)."""
 import argparse
 import json
 import ipaddress
