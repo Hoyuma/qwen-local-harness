@@ -176,6 +176,22 @@ class ApplyTests(unittest.TestCase):
         self.assertEqual(deliberate["review_counts"], {})
         self.assertIn("conversation was compacted", deliberate["history"][-1]["content"])
 
+    def test_compaction_alone_skips_the_review_when_a_plan_exists(self):
+        events = []
+        state = {**self.state("deliberate"), "plan": {"goal": "qty +1"}}
+        tiers.signal(state, "compaction")
+        self.assertIsNone(tiers.apply(state, lambda name, data: events.append((name, data))))
+        self.assertEqual((state["history"], state.get("plan_required")), ([], None))
+        self.assertEqual(events, [("plan_review_skipped", {"signals": ["compaction"], "step": 7, "reason": "plan_kept"})])
+        # Another signal with the compaction, or a review still owed, keeps the review.
+        tiers.signal(state, "compaction")
+        tiers.signal(state, "same_error")
+        tiers.apply(state, lambda *a: None)
+        self.assertEqual(state["plan_required"]["signals"], ["compaction", "same_error"])
+        tiers.signal(state, "compaction")
+        tiers.apply(state, lambda *a: None)
+        self.assertEqual(len(state["history"]), 2)
+
     def test_quiet_steps_settle_the_review_focus(self):
         state = self.state("deliberate")
         tiers.signal(state, "same_error")
