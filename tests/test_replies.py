@@ -15,7 +15,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 from qwen_local_harness import agent, jobs, procs
-from test_progress import Harness, read, size
+from test_progress import WRITABLE, Harness, read, size
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "qwen_local_harness"
 
@@ -389,6 +389,43 @@ class GateNoteTests(ReplyHarness):
         self.assertTrue(top.startswith("Behavioral test gate"))
         self.assertNotIn("sha256", top)
         self.assertNotIn("passed\"", top)
+
+
+class GateManifestTests(GateNoteTests):
+    """Qwen's copy of request_behavior's result carries a file count instead of the gate manifest;
+    the checkpoint, the audit log and the gate results (operator and MCP) keep the manifest."""
+
+    def test_qwen_sees_a_count_and_every_record_keeps_the_manifest(self):
+        result = self.start(self.edits() + [("request_behavior", {})], steps=3)
+        self.assertEqual(result["pause_reason"], "gate_requested")
+        state = self.saved()
+        pending = state["behavior"]["pending"]
+        self.assertEqual(sorted(pending["manifest"]), sorted(WRITABLE))
+        shown = json.loads(state["history"][-1]["content"])
+        self.assertEqual(shown, {"status": "operator_review_required", "request_id": pending["request_id"],
+                                 "files": len(WRITABLE), "sha256": pending["sha256"]})
+        audited = self.events("request_behavior")[-1]["result"]
+        self.assertEqual(audited["manifest"], pending["manifest"])
+        gate = self.gate()
+        self.assertEqual(gate["status"], "passed", gate)
+        self.assertEqual(gate["result"]["manifest"], pending["manifest"])
+        self.assertNotIn('"manifest"', json.dumps(agent.messages(self.saved())))
+
+    def test_after_a_reject_qwen_still_has_the_paths_to_fix(self):
+        # The manifest never told Qwen what to fix: its own edit results name the files it changed,
+        # and the reviewer's reasons name what to change next.
+        self.start(self.edits() + [("request_behavior", {})], steps=3)
+        gate = self.gate()
+        path = self.root / "review.json"
+        path.write_text(json.dumps({"sha256": gate["result"]["sha256"], "verdict": "reject",
+                                    "reasons": "data/item02.json still has qty 2"}), encoding="utf-8")
+        with patch.object(agent, "request", side_effect=self.request):
+            self.assertEqual(agent.cli(self.base() + ["--resume", "--review", str(path)])["review"]["status"],
+                             "rejected")
+        self.resume([read(2)], steps=1)
+        sent = json.dumps(self.script.payloads[0]["messages"])
+        self.assertIn("data/item02.json still has qty 2", sent)
+        self.assertIn('\\"path\\": \\"data/item01.json\\"', sent)  # the edit result in the history
 
 
 class ReviewNoteTests(GateNoteTests):

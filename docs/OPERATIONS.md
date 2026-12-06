@@ -165,6 +165,7 @@ max_pattern_files = 50               # パターンに一致してよいファ�
 ### 流れ（auto-until-pr / full-auto）
 
 1. `run_workspace_task` → Qwenが編集し `request_behavior` を呼ぶと `pause_reason: gate_requested` で止まる
+   - Qwen の履歴に入る `request_behavior` の結果では、ファイルごとの sha256 の一覧（manifest）を件数（`files`）に置き換えます。1 ファイルあたり約 67 トークンで、そのあとのすべての要求に残るためです。`sha256` と `request_id` は残します。checkpoint（`behavior.pending`、`behavior.results`）、監査ログ、`run_gate` やレビューの結果には、manifest がそのまま残ります。直すファイルは、Qwen 自身の編集の結果と、レビューの理由に書かれたパスで伝わります。
 2. `run_gate(task_id)` → ハーネスが設定のコマンドを実行。結果は `source: "harness"` で記録され、`scope`（範囲外の変更）と `diff`（元テキストとの差分）を返す。全出力は `sessions/<task>/gate-<request_id>.log`
 3. 合格なら `submit_review(task_id, sha256, verdict, reasons, scope_checked)`。不合格なら `resume_workspace_task` で診断をQwenに返す
 4. approve → `resume_workspace_task(finalize=true)` → 状態は `ready_for_pr`。
