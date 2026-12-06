@@ -169,10 +169,10 @@ class FinalizeRequestTests(ReplyHarness):
         self.assertEqual(payload["tools"], self.before["tools"])
         self.assertIn("finish_task", [tool["function"]["name"] for tool in payload["tools"]])
         self.assertGreater(len(payload["tools"]), 1)
-        # The system prompt (with the tool schemas) and the objective match the earlier prompts. The next
-        # message lists the gate outcomes, so it changes after a gate run; the cache is reused up to there.
-        self.assertEqual(payload["messages"][:2], self.before["messages"][:2])
-        self.assertNotEqual(payload["messages"][2], self.before["messages"][2])
+        # The whole earlier prompt, byte for byte, is the start of the finalize prompt: the gate outcome
+        # is appended to the history instead of changing a message near the top.
+        before = self.before["messages"]
+        self.assertEqual(json.dumps(payload["messages"][:len(before)]), json.dumps(before))
         self.assertIn(f"within {agent.SUMMARY_LIMIT} characters", payload["messages"][-1]["content"])
 
     def test_finalize_rejects_other_tools(self):
@@ -314,6 +314,78 @@ class ReviewedCommandPathTests(unittest.TestCase):
     def test_json_validate_still_requires_a_json_path(self):
         with self.assertRaises(ValueError):
             agent.dispatch("run_reviewed_command", {"profile": "json_validate"}, self.files, None, {})
+
+
+class GateNoteTests(ReplyHarness):
+    def edits(self):
+        turns = [read(1)]
+        turns.append(("edit_file", {"path": "data/item01.json",
+                                    "expected_sha256": agent.digest((self.workspace / "data" / "item01.json").read_bytes()),
+                                    "old": '"qty": 1', "new": '"qty": 2'}))
+        return turns
+
+    def gate(self):
+        with patch.object(agent, "request", side_effect=self.request):
+            return agent.cli(self.base() + ["--resume", "--run-gate"])["gate"]
+
+    def test_prompt_prefix_is_byte_identical_across_a_gate_run(self):
+        self.start(self.edits(), steps=2)
+        before = json.dumps(self.script.payloads[-1]["messages"], ensure_ascii=False).encode()
+        self.assertEqual(self.gate()["status"], "passed")
+        self.resume([read(2)], steps=1)
+        after = self.script.payloads[0]["messages"]
+        count = len(json.loads(before))
+        self.assertEqual(json.dumps(after[:count], ensure_ascii=False).encode(), before)
+        note = after[-1]
+        self.assertEqual(note["role"], "user")
+        self.assertTrue(note["content"].startswith("Test outcome (harness record"))
+        self.assertIn('"status": "passed"', note["content"])
+        self.assertNotIn("Test outcome (", json.dumps(after[:count]))
+        # The note is added once; a later resume does not repeat it.
+        self.resume([read(3)], steps=1)
+        notes = [m for m in self.saved()["history"] if m["role"] == "user" and m["content"].startswith("Test outcome")]
+        self.assertEqual(len(notes), 1)
+
+    def test_failed_outcome_is_reported_and_each_gate_run_adds_one_note(self):
+        self.start(self.edits(), steps=2)
+        state = self.saved()  # a recorded failing result, as run_gate stores it (changing the config would halt)
+        state["behavior"]["results"].append({"status": "failed", "passed": 0, "failed": 1,
+                                             "failures": ["test_x"], "sha256": "a" * 64, "extra": "hidden"})
+        self.state.write_text(json.dumps(state), encoding="utf-8")
+        self.resume([read(2)], steps=1)
+        notes = [m["content"] for m in self.saved()["history"] if m["role"] == "user"]
+        self.assertEqual(len(notes), 1)
+        self.assertIn('"failures": ["test_x"]', notes[0])
+        self.assertNotIn("hidden", notes[0])  # automatic mode shows the selected fields only
+
+    def test_checkpoint_from_before_the_change_reports_the_latest_outcome_once(self):
+        self.start(self.edits(), steps=2)
+        self.gate()
+        state = self.saved()
+        state.pop("gate_noted", None)
+        state["behavior"]["results"].insert(0, {"status": "failed", "sha256": "b" * 64})
+        self.state.write_text(json.dumps(state), encoding="utf-8")
+        self.resume([read(2)], steps=1)
+        notes = [m["content"] for m in self.saved()["history"] if m["role"] == "user"]
+        self.assertEqual(len(notes), 1)
+        self.assertIn('"status": "passed"', notes[0])
+
+    def test_compaction_snapshot_keeps_the_latest_outcome(self):
+        self.start(self.edits(), steps=2)
+        self.gate()
+        state = self.saved()
+        agent.sync_gate_notes(state)
+        with patch.object(agent, "text_tokens", return_value=10):
+            snapshot = agent.build_snapshot(state)
+        self.assertIn('Latest test outcome: {"status": "passed"', snapshot)
+
+    def test_gate_message_near_the_top_has_no_outcomes(self):
+        self.start(self.edits(), steps=2)
+        self.gate()
+        top = agent.messages(self.saved())[2]["content"]
+        self.assertTrue(top.startswith("Behavioral test gate"))
+        self.assertNotIn("sha256", top)
+        self.assertNotIn("passed\"", top)
 
 
 class HiddenWindowTests(unittest.TestCase):
