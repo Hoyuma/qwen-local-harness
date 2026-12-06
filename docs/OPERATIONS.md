@@ -328,6 +328,52 @@ $cfg = "$root\runtime\qwen-runtime.toml"
 
 3. Claude Code を開き直し、設定が効いていることを確かめます（対象のファイルを編集しようとすると拒否される）。シェル経由の書き換えは deny では止められないので、ハーネス側でもプロジェクト設定のハッシュを照合しています（変更されると `halted: config_changed`）。
 
+## 操作画面（見るだけ、C1）
+
+サーバー、GPU の使用者、ジョブとタスク、記録、プロジェクトを 1 つの窓で見る画面です。C1 は**見るだけ**で、画面からは何も変えません（起動・停止・adopt・タスクの停止などは C2 以降）。モデルと GPU は使わず、サーバーには `/health` と `/props` を読みに行くだけです。
+
+```powershell
+$root = "$env:USERPROFILE\Documents\Codex\QwenLocalRuntime"
+& "$root\venv\Scripts\pythonw.exe" -m qwen_local_harness.console --home "$root\runtime"
+```
+
+- `127.0.0.1` の 8090〜8099 のうち空いているポートで待ち受け、Edge のアプリの窓を開きます（Edge がなければ既定のブラウザー）。
+- `--home` のフォルダー（runtime のフォルダー）から読むもの：
+  - `gpu-owner.txt`、`gpu-owner-history.jsonl`
+  - `qwen-runtime.toml`（あれば。`QWEN_RUNTIME_CONFIG` か `--runtime-config` でも指定できます）
+  - `console\projects.toml`（プロジェクトの登録簿。`--projects` で別の場所も指定できます）
+- `qwen-runtime.toml` がないときは、`QWEN_BASE_URL`（既定 `http://127.0.0.1:8081`）の `/health` と `/props` を読んで表示し、設定の作り方を案内します。
+- 二重起動はしません：`console\console.lock` があり、その画面が動いていれば、2 回目の起動は窓を開き直すだけです。
+- 窓を閉じて 15 分たつと終わります（`--idle-minutes` で変えられます）。
+
+### プロジェクトの登録簿（人が書く）
+
+C1 では、画面から登録簿を変えられません。`<runtime>\console\projects.toml` を人が書きます。
+
+```toml
+[[project]]
+name = "inventory"
+parent = "C:/work/qwen/inventory"
+```
+
+`parent` は次のどちらかとして読みます。
+- **project_prepare の親フォルダー**：`sessions\`、`qwen-project.toml`、`repo\`、`prepared.json`。
+- **旧式**：フォルダーの `.mcp.json` の env に `QWEN_AGENT_SESSIONS` があれば、そこに書かれたパス（`QWEN_AGENT_WORKSPACE`、`QWEN_PROJECT_CONFIG` なども）を使います。
+
+### 守り
+
+- 待ち受けは `127.0.0.1` だけです。`Host` が `127.0.0.1:<port>` か `localhost:<port>` でなければ 421 で断ります。
+- 合言葉はディスクにも環境変数にも書きません。
+  - 窓の URL の `#k=` の後ろに一度だけの値を入れ、ページが `/login` で HttpOnly・SameSite=Strict の Cookie に替えます。
+  - 値は 1 回使うか 60 秒で無効になります。期限が切れたら、もう一度起動すれば新しい窓が開きます。
+- POST は、`Origin` が `http://127.0.0.1:<port>` と完全に一致し、`Content-Type: application/json` と `X-Qwen-Console` ヘッダーがあるときだけ受け付けます。`/api/` の POST には、セッションの CSRF の値も要ります。
+- CORS のヘッダーは返しません。すべての応答に CSP（`default-src 'self'; frame-ancestors 'none'`）、`nosniff`、`no-store` を付けます。
+- 画面は値を `textContent` だけで書くので、監査ログや Qwen の出力にスクリプトが入っていても実行されません。
+- C1 の POST は `/login`、`/api/heartbeat`、`/reopen`（2 回目の起動が、動いている画面に窓を開かせる）だけです。`/reopen` は一度だけの値を返さず、画面のプロセスが自分で窓を開きます。
+- 注意：窓を開くときの値は Edge のコマンド行に載るので、同じユーザーのプロセスからは読めます。1 回使えば無効になります。人だけの操作を入れる C2 では、ネイティブの確認ダイアログで別に守ります。
+
+読むだけの API（JSON、Cookie が要る）：`/api/status`、`/api/server`、`/api/tasks`、`/api/tasks/{id}`、`/api/tasks/{id}/audit?n=&names=&actors=`、`/api/records`、`/api/projects`、`/api/speed`。中身は `runtime` と `tasks` の関数を直接呼び、MCP のモジュールは使いません。
+
 ## 取得するログ
 
 状態ファイルの隣の `*.audit.jsonl` にツール名、引数、結果が残ります。各行に `actor`（`qwen`・`harness`・`claude`）と時刻、Qwenの行には入力トークン数・`usage`・`timings`、`harness_gate` の行にはコマンドと設定のハッシュ・終了コード・所要時間、`claude_review` の行には判定・理由・確認範囲・任意の自己申告トークン数が入ります。`checkpoint.json` に進捗・圧縮の前後・差分のハッシュ・合否・最終状態が残ります。llama.cppの起動ログは別ログとして保存してください。クラウド側ホストでMCPを使う場合、ツールに渡した指示と返した差分はそのホストに送信されます。
