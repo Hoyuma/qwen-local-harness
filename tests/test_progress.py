@@ -26,6 +26,8 @@ max_runs = 3
 [limits]
 max_steps = 300
 {extra}
+[agent]
+mode = "{mode}"
 '''
 
 
@@ -97,9 +99,10 @@ class Harness(unittest.TestCase):
     def base(self):
         return ["--workspace", str(self.workspace), "--state", str(self.state), "--turn-seconds", "600"]
 
-    def project(self, autonomy="auto-until-pr", extra=""):
+    def project(self, autonomy="auto-until-pr", extra="", mode="light"):
+        # Light by default: these tests script other mechanics; tiers have their own tests.
         config = self.root / "qwen-project.toml"
-        config.write_text(CONFIG.format(autonomy=autonomy, paths=json.dumps(WRITABLE), extra=extra),
+        config.write_text(CONFIG.format(autonomy=autonomy, paths=json.dumps(WRITABLE), extra=extra, mode=mode),
                           encoding="utf-8")
         return ["--project-config", str(config)]
 

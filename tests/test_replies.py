@@ -41,8 +41,10 @@ class Replies:
         turn = self.turns.pop(0)
         if isinstance(turn, tuple):
             turn = {"finish_reason": "tool_calls", "tool_calls": [call(*turn, index=len(self.payloads))]}
-        body = {"choices": [{"finish_reason": turn["finish_reason"], "message": {
-            "role": "assistant", "content": turn.get("content"), "tool_calls": turn.get("tool_calls")}}],
+        message = {"role": "assistant", "content": turn.get("content"), "tool_calls": turn.get("tool_calls")}
+        if "reasoning_content" in turn:
+            message["reasoning_content"] = turn["reasoning_content"]
+        body = {"choices": [{"finish_reason": turn["finish_reason"], "message": message}],
             "usage": {"prompt_tokens": 900, "completion_tokens": 640}, "timings": {"predicted_n": 640}}
         return contextlib.nullcontext(io.BytesIO(json.dumps(body).encode()))
 

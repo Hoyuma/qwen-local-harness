@@ -3,11 +3,13 @@ import fnmatch
 import tomllib
 from pathlib import Path
 
+from . import tiers
 from .workspace import digest
 
 AUTONOMY = ("manual", "auto-until-pr", "full-auto")
 PARSERS = ("unittest", "pytest", "exit_code")
 RUNTIME_KEYS = ("ctx", "batch", "ubatch", "n_cpu_moe", "parallel")
+SELF_TEST_RUNS = 6
 MAX_GATE_SECONDS = 3600  # Gate runs are background jobs, so they are no longer bound by the MCP timeout.
 
 
@@ -33,7 +35,7 @@ def load(path, workspace):
         raise ValueError("Keep the project settings outside the delegated workspace")
     data = path.read_bytes()
     document = tomllib.loads(data.decode("utf-8-sig"))
-    unknown = set(document) - {"autonomy", "write", "gate", "review", "limits", "runtime"}
+    unknown = set(document) - {"autonomy", "write", "gate", "review", "limits", "runtime", "agent"}
     if unknown:
         raise ValueError("Unknown project settings: " + ", ".join(sorted(unknown)))
     autonomy = document.get("autonomy", "manual")
@@ -66,13 +68,27 @@ def load(path, workspace):
         "limits": {"max_job_minutes": _integer(limits, "max_job_minutes", 1, 120, 10),
                    "max_task_minutes": _integer(limits, "max_task_minutes", 1, 1440, 120),
                    "max_steps": _integer(limits, "max_steps", 1, 400, 80),
-                   "no_progress_steps": _integer(limits, "no_progress_steps", 4, 60, 12)},
+                   "no_progress_steps": _integer(limits, "no_progress_steps", 4, 60, 12),
+                   # Qwen's own test runs (run_tests): 0 removes the tool; never longer than the gate.
+                   "self_test_runs": _integer(limits, "self_test_runs", 0, 20, SELF_TEST_RUNS)},
     }
+    settings["limits"]["self_test_timeout_seconds"] = min(
+        _integer(limits, "self_test_timeout_seconds", 1, MAX_GATE_SECONDS, settings["timeout_seconds"]),
+        settings["timeout_seconds"])
     if settings["result"] not in PARSERS:
         raise ValueError("gate.result must be one of " + ", ".join(PARSERS))
     if autonomy != "manual":
         settings["command"] = _strings(gate.get("command"), "gate.command", 1, 32)
     settings["runtime"] = runtime_allowance(document.get("runtime", {}))
+    agent = document.get("agent", {})
+    if not isinstance(agent, dict) or set(agent) - {"mode", "think_steps"}:
+        raise ValueError("agent takes only mode and think_steps")
+    if agent.get("mode", "auto") not in tiers.MODES:
+        raise ValueError("agent.mode must be one of " + ", ".join(tiers.MODES))
+    # Steps that may think (deliberate plan reviews only). 0, the default, keeps thinking off until
+    # the template check and live measurements set a default.
+    settings["agent"] = {"mode": agent.get("mode", "auto"),
+                         "think_steps": _integer(agent, "think_steps", 0, 12, tiers.THINK_STEPS)}
     return settings
 
 

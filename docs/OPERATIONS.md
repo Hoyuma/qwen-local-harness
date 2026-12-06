@@ -7,7 +7,9 @@
 | エンジン・モデル・コンテキストを確認 | MCP `status` |
 | テキストだけの提案 | MCP `propose(task)` または `qwen_local_harness.qwen_propose` |
 | 作業を開始・再開・確認 | MCP `run_workspace_task(task, steps)`、`resume_workspace_task(task_id, steps, finalize)`、`workspace_task_status(task_id)`。操作する呼び出しの既定は3ステップ |
-| ファイルを扱う | Qwenの `list_files`、`read_file`、`find_text`、`create_file`、`make_directory`、`edit_file`、`ensure_final_newline`、`list_changes` |
+| ファイルを扱う | Qwenの `list_files`、`read_file`、`find_text`、`create_file`、`make_directory`、`edit_file`、`edit_file_multi`、`ensure_final_newline`、`list_changes` |
+| 複数か所の編集 | `edit_file_multi(path, expected_sha256, edits)` は 1 つのファイルの最大 8 か所を 1 回で書き換える。どの `old` も 1 回だけ現れ、互いに重ならないときだけ書き、1 件でも満たさなければ何も書かない。差分は 1 つにまとめて返す |
+| 検索 | `find_text` は文字列のほかに、`regex=true` で Python の正規表現、`glob`（ファイル名、例 `*.py`）、`offset`（続きの取得、`next_offset` を返す）。1 回 20 件、200 ファイルまで。正規表現は子プロセスで 3 秒まで、各行の先頭 2,000 文字だけを調べる |
 | ファイルの検査 | Qwenの `check_file` はJSON・Python構文・SHA-256。`assert_text` と `assert_json_value` は独立条件にも指定可能 |
 | 固定コマンド | Qwenの `run_reviewed_command` は `python_version`（path なし）と `json_validate`。引数は定義済み項目だけ |
 | Gitの確認 | `--allow-git-review` で `git_review` を有効化。状態、ステージ済み・未ステージ差分の照会 |
@@ -15,7 +17,8 @@
 | Playwright | MCP `verify_browser_fixture`。外部通信を止めた専用HTMLで表示の読み取り、ボタンクリック、動的な値の提出を試す |
 | 失敗を見て修正する | MCP `verify_repair_fixture` は固定CPython算術。実プロジェクトではQwenの `request_behavior`、操作者のテスト・結果登録・再開 |
 | 自動関門 | MCP `run_gate(task_id)`、`submit_review(task_id, sha256, verdict, reasons, scope_checked)`。[自動関門](#auto-gate)を参照 |
-| 進行状態を記録 | Qwenの `save_progress` と `finish_task`、操作者の `--verify` と `--accept-behavior` |
+| 進行状態を記録 | Qwenの `update_plan` と `finish_task`、操作者の `--verify` と `--accept-behavior` |
+| 計画 | `update_plan(goal, steps, next, assumptions?, evidence?)`。goal は完了の条件（300 文字まで）、steps は `{text, status: todo|doing|done}` を 12 件まで、next は次の一手（200 文字まで）、assumptions は `{text, verified}` を 6 件まで、evidence は確かめた根拠を 6 件まで。全体は JSON で 1,600 文字（約 400 トークン）まで。最新の計画は `checkpoint.json` の `plan` に残り、圧縮のスナップショットに載る。`save_progress` の代わり（古いチェックポイントのメモは今までどおりスナップショットに出す） |
 
 未知のリポジトリは専用の作業コピーへ入れます。編集対象は `--write-path` またはMCPの `QWEN_AGENT_WRITE_PATHS` に相対パスで指定し、MCPの未指定時は読み取り専用です。CLIは `--read-only` か書き込み先を明示して使います。モデルが提案したコマンドは人が確認して、必要なテストだけを別のシェルで実行します。Playwrightの現行対象は固定フィクスチャ、検索の現行対象は指定された公開Issueです。
 
@@ -29,7 +32,7 @@
 - 圧縮で残す状態は、圧縮した時点で固定します。次の圧縮まで同じ文面なので、その後のステップでもプロンプトの先頭が変わらず、llama.cpp のキャッシュが効きます。残す状態の中身は次のとおりです。
   - 済んだ変更：ファイルごとの要約（例：`"qty": 5 → "qty": 6`。1 件 200 文字まで、64 件まで）
   - write.paths のうち、まだ変えていないファイル（64 件まで）
-  - `save_progress` のメモ
+  - `update_plan` の最新の計画（古いチェックポイントでは `save_progress` のメモ）
   - 最近の道具の結果
   - 全体は 2,000 トークンまでです。超えたら、道具の結果、要約の長さ（80 文字）、パスだけ、の順に削ります。
   - 記録はチェックポイントの `progress`（変更、読んだパス）と `snapshot` に残り、停止と再開の後も消えません。
@@ -49,6 +52,25 @@
   - 監査ログには、該当した引数の名前（`misparsed`）と、生の arguments（先頭 2,000 文字）を残します。
   - Qwen には「空の文字列を送らないこと。edit_file で削除するときは、前後の 1 行を old と new の両方に含め、new を空にしないこと」と伝えます。指示文と edit_file の説明にも同じことを書いてあります。`run_reviewed_command` の python_version は、path を省略して呼べます。
   - 副作用：これらの書式を中身に含むファイル（llama.cpp のパーサーやそのテストなど）は、Qwen が編集できません。この検出は設定では切れません。
+- 段（light と deliberate）：タスクの初めに、ハーネスが規則で決めます。
+  - `qwen-project.toml` の `[agent] mode`（`auto` | `light` | `deliberate`、既定 `auto`）で人が指定すると、その段に固定します。合図があっても上げません（light に固定すると、段がなかったときと同じ動きです）。
+  - `auto` のときは、write.paths が 3 件以上か、まだない書き込み先（作るファイル）があれば deliberate、それ以外は light です。
+  - deliberate で始まるタスクは、最初に `update_plan` を求めます。
+  - 作業中の合図：テストの失敗（`run_tests` かゲート）、reject、同じエラーの 2 回目（警告と同じ条件）、進展のないステップの警告、やり直し（同じパスへの 5 回目の書き込み、または前の版に戻した書き込み）、受け付けなかった応答（続けての 1 回目）、`update_plan` で確かめていない仮定を出したままの書き込み（light のとき）、圧縮（deliberate のときだけ）。
+  - 合図があると、light は deliberate に上がります（監査ログの `tier_change`）。そして履歴の末尾に見直しの通知を足し（`plan_review_required`）、`update_plan` が来るまで、ほかの道具はエラーで返します。このエラーは同じエラーの数に入れず、進展のないステップとして数えます。
+  - 同じ種類の合図で 2 回見直したあと、その合図がまた出たら `halted: needs_guidance` で止めます。止めるときは、計画を添えます。圧縮と deliberate の開始は、この数に入れません。
+  - finalize では見直しを求めません。
+  - `job_status` の `progress.tier` に今の段を出します。
+- 思考：deliberate の段で見直しを求められたステップ（最初の計画と、合図に応える `update_plan`）でだけ、`enable_thinking: true`（`reasoning_effort: low`）で頼みます。
+  - そのステップだけ出力の上限を 2,048 にし、圧縮と余白の計算にも同じ値を使います。切れたら、ほかと同じく受け付けなかった応答として扱います。
+  - 回数の上限は `[agent] think_steps`（0〜12、**既定 0 で無効**）です。既定の値は、テンプレートの確認と実機の測定のあとで決めます。
+  - 思考の本文は履歴に残しません。監査ログの `thinking` に、先頭 400 文字とトークン数を残します。頼んでいないのに思考が返ってきたときも同じです（`requested: false`）。
+  - `job_status` の `progress.think_used` に使った回数を出します。
+  - 注意：テンプレートによっては、思考の有無で system の先頭行が変わります（Qwen4 の ggml-org 版は `Reasoning effort is set to off.`）。その場合、思考するステップと、その次のステップで、プロンプトの全体を処理し直します。モデルを替えたら、次の手順で確かめてから有効にしてください。
+    ```powershell
+    & $py -m qwen_local_harness.template_probe <試行のフォルダか checkpoint.json> --out <出力先>
+    ```
+    サーバーの /props からテンプレートを取り出して保存し（ファイル名に SHA-256 の先頭）、/apply-template で 4 通りを比べます。結果は report.txt と report.json に書きます。比べるのは、生成プロンプトありで思考のオンとオフ、生成プロンプトなしで同じ比較、前の assistant ターンに思考の本文があるときとないとき（思考オフ、思考オン）です。先頭が保たれないときは、終了コードが 1 になります。
 - finalize でも道具の一覧は変えません（プロンプトのキャッシュを生かすため）。`finish_task` 以外の呼び出しはエラーとして返します。指示文で要約を 600 文字以内に求めます。テストの結果は、先頭のメッセージには埋め込まず、ゲートの実行後に履歴の末尾へ追記します（`Test outcome (harness record ...)`、manual では `Operator outcome`）。そのため、ゲートの前後でプロンプトの先頭がそろい、キャッシュが効きます。圧縮のスナップショットには、最新の結果を載せます。reject したときのレビューの理由も、次の実行の初めに、テストの結果のあとへ 1 回だけ追記します（`Reviewer feedback on the previous candidate (harness record; ...)`）。approve しても消さないので、reject と approve の前後でもプロンプトの先頭は変わりません。スナップショットには、最後のレビューが reject のときだけ、その理由を載せます。
 
 <a id="demo-approval"></a>
@@ -98,7 +120,19 @@ max_runs = 3                      # 1〜8
 protected = ["tests/**"]          # 書き込み先と重ねられない
 [review]
 max_rejects = 2                   # 0〜8
+[agent]
+mode = "auto"                     # auto | light | deliberate（段の固定）
+think_steps = 0                   # 思考してよいステップの数（0〜12、0 で無効）
+[limits]
+self_test_runs = 6                # Qwen の run_tests の回数（0〜20、0 で一覧から外す）
+self_test_timeout_seconds = 120   # run_tests の時間の上限（gate の timeout_seconds を超えない）
 ```
+
+`run_tests(selector?)` は、自動モードでゲートがあるときだけ Qwen の道具の一覧に入ります。`[gate] command` と同じコマンドを、Qwen が自分で実行します。
+- `selector` で絞り込めます。unittest では `-k` に渡す名前（例 `test_module.TestClass.test_method`）、pytest ではノード ID（例 `tests/test_x.py::test_y`）です。どちらも protected のテストファイルを指すものだけを受け付け、それ以外の引数やオプションは渡せません。
+- 結果は参考の情報です。`checkpoint.json` の `self_tests` とログ `self-test-<n>.log` に残し、ゲートの結果（`behavior.results`）には入れません。`max_runs` も減りません。終わるには、今までどおり `request_behavior` → `run_gate` → レビューが必要です。
+- 実行の前後に、ゲートと同じ確認をします（設定、protected、範囲外の変更）。`task_stop` で止まり、止めたときは何も記録しません。
+- Qwen に返すのは、合否の数、失敗名（12 件まで）、出力の末尾 1,500 文字、残りの回数です。Qwen の書いたコードがホスト上で実行される回数はその分増えます。0 にすれば、今までと同じです。
 
 タスク開始時に、設定のSHA-256、protectedに一致するファイル一覧、作業コピー全体の一覧、書き込み対象の元テキスト（`baseline.json`）を固定します。以後、次のいずれかで `halted` になり、人への通知対象になります（`notify_operator: true`）。
 

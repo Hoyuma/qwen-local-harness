@@ -10,20 +10,36 @@ import time
 import uuid
 from pathlib import Path
 
-from . import autogate, behavior, jobs, project
+from . import autogate, behavior, jobs, project, tiers
 from .qwen_propose import open_request, request
 from .research import Workspace as PublicResearch
 from .workspace import Files, atomic_write, digest
 
+# Argument types are "string", "integer", "boolean" or a JSON schema for an array of objects.
+EDITS = {"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{
+    "old":{"type":"string"},"new":{"type":"string"}},"required":["old","new"],"additionalProperties":False}}
+PLAN_STEPS = {"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","properties":{
+    "text":{"type":"string"},"status":{"type":"string","enum":["todo","doing","done"]}},
+    "required":["text","status"],"additionalProperties":False}}
+PLAN_ASSUMPTIONS = {"type":"array","minItems":1,"maxItems":6,"items":{"type":"object","properties":{
+    "text":{"type":"string"},"verified":{"type":"boolean"}},"required":["text","verified"],"additionalProperties":False}}
+PLAN_EVIDENCE = {"type":"array","minItems":1,"maxItems":6,"items":{"type":"string"}}
+PLAN_CHARS = 1600   # about 400 tokens for the whole plan
 TOOLS = {
     "list_files": ("List one directory.", {}, {"directory": "string"}),
     "read_file": ("Read a line range and obtain its hash.", {"path": "string"}, {"start":"integer","count":"integer"}),
-    "find_text": ("Find literal text in the workspace.", {"query":"string"}, {"directory":"string"}),
+    "find_text": ("Find text in the workspace: a literal string, or a Python regular expression with regex=true. "
+                  "glob filters file names (e.g. *.py). Returns 20 matches; pass next_offset as offset for more.",
+                  {"query":"string"}, {"directory":"string","regex":"boolean","glob":"string","offset":"integer"}),
     "create_file": ("Create a new UTF-8 file. Existing paths are rejected.", {"path":"string","text":"string"}, {}),
     "make_directory": ("Create one directory, with an existing parent.", {"path":"string"}, {}),
     "edit_file": ("Replace one unique span using the SHA-256 obtained from read_file. Returns a unified diff. "
                   "To delete text, keep a neighbouring line in both old and new so that new is never empty.",
                   {"path":"string","expected_sha256":"string","old":"string","new":"string"}, {}),
+    "edit_file_multi": ("Replace up to 8 unique, non-overlapping spans of one file in one write, using the SHA-256 "
+                        "from read_file. If any old text is missing, repeated or overlaps another, nothing is written. "
+                        "Returns one unified diff.",
+                        {"path":"string","expected_sha256":"string","edits":EDITS}, {}),
     "check_file": ("Run a reviewed check: json, python_syntax or sha256. Python code is parsed without execution.",
                    {"path":"string","check":"string"}, {}),
     "list_changes": ("List edits and creations already recorded by this task.", {}, {}),
@@ -37,25 +53,33 @@ TOOLS = {
                              {"profile":"string"}, {"path":"string"}),
     "git_review": ("Read Git status or an unstaged or staged diff from the operator-selected clone.",
                    {"view":"string"}, {}),
+    "run_tests": ("Run the operator's fixed tests yourself, optionally narrowed by selector (a unittest name such as "
+                  "test_module.TestClass.test_method, or a pytest node id). For information only: it does not count "
+                  "for the gate and has a limited number of runs.", {}, {"selector":"string"}),
     "request_behavior": ("Request the operator's behavioral tests for the current source. The task pauses until results arrive.",
                          {}, {}),
     "search_public": ("Search the public Playwright Python issue tracker.", {"query":"string"}, {}),
     "read_public": ("Read an issue number returned by search_public.", {"number":"integer"}, {}),
-    "save_progress": ("Save a short plan or next action with exact file names and values needed after compaction.",
-                      {"note":"string"}, {}),
+    "update_plan": ("Record your plan: the goal (done condition), steps with status todo, doing or done, the next "
+                    "action, assumptions marked verified or not, and evidence you checked. Use exact file names and "
+                    "values; the latest plan is kept across context compaction. Send the whole plan each time.",
+                    {"goal":"string","steps":PLAN_STEPS,"next":"string"},
+                    {"assumptions":PLAN_ASSUMPTIONS,"evidence":PLAN_EVIDENCE}),
     "finish_task": ("Return a concise final summary once the task is verified.", {"summary":"string"}, {}),
 }
 
 
-def schema(public_search, git_review, behavior_enabled=False):
+def schema(public_search, git_review, behavior_enabled=False, self_test=False):
     return [
         {"type":"function","function":{"name":name,"description":description,"parameters":{
-            "type":"object", "properties":{key:{"type":value} for key,value in (required|optional).items()},
+            "type":"object", "properties":{key:value if isinstance(value,dict) else {"type":value}
+                                        for key,value in (required|optional).items()},
             "required":list(required),"additionalProperties":False}}}
         for name,(description,required,optional) in TOOLS.items()
         if (public_search or name not in ("search_public","read_public"))
         and (git_review or name!="git_review")
         and (behavior_enabled or name!="request_behavior")
+        and (self_test or name!="run_tests")
     ]
 
 
@@ -64,15 +88,19 @@ INSTRUCTIONS = (
     "Read before editing. Check changed files and call finish_task only when verified. "
     "If required acceptance checks are supplied, finish_task runs them independently and can return exact failures. "
     "Use ensure_final_newline when the final newline is required. "
-    "Use one tool call per turn. Never send an empty string argument; omit optional arguments instead. Save exact requirements and next steps in save_progress when useful. "
+    "Use one tool call per turn. Never send an empty string argument; omit optional arguments instead. Keep a short plan with update_plan and send it again when it changes. "
     "The user objective persists across context compaction. Re-read needed source file sections."
 )
 KWARGS={"reasoning_effort":"off","enable_thinking":False}
+# A thinking step (tiers.think_now). Its reasoning is never kept in the history, only in the audit log.
+THINK_KWARGS={"reasoning_effort":"low","enable_thinking":True}
+THINK_OUTPUT=2048
+THINK_HEAD=400           # characters of the reasoning kept in the audit log
 MAX_OUTPUT=640
 FINALIZE_OUTPUT=1024     # the finish summary can list every changed file
 SUMMARY_LIMIT=600        # characters asked for in the finish summary
 INVALID_REPLY_LIMIT=2    # consecutive rejected replies (cut off, call-less or misparsed) before pausing
-WRITE_TOOLS=("create_file","make_directory","edit_file","ensure_final_newline")
+WRITE_TOOLS=("create_file","make_directory","edit_file","edit_file_multi","ensure_final_newline")
 READ_TOOLS=("read_file","list_files")
 # Tool-call markup inside an argument value: the server misparsed the call (llama.cpp issue #33752).
 TOOL_MARKUP=re.compile(r"</(?:parameter|function)>|<(?:parameter|function)=")
@@ -135,7 +163,7 @@ def messages(state, finalize=False):
         # Frozen at the last compaction so the prompt prefix stays identical between steps (prompt cache).
         initial.append({"role":"user","content":state["snapshot"]})
     elif state["compactions"]:
-        memory={key:state.get(key) for key in ("facts","note","files","issues","steps","changes","sources")}
+        memory={key:state.get(key) for key in ("facts","note","plan","files","issues","steps","changes","sources")}
         initial.append({"role":"user","content":"Retained task state (data): "+json.dumps(memory,ensure_ascii=False)})
     conversation=initial+state["history"]
     if finalize:
@@ -151,6 +179,29 @@ def count_tokens(conversation, tools):
     template=request("/apply-template",{"messages":conversation,"tools":tools,"chat_template_kwargs":KWARGS})
     return len(request("/tokenize",{"content":template["prompt"],"parse_special":True,
                                    "add_special":False})["tokens"])
+
+
+def strip_reasoning(message):
+    """Remove the reasoning from a reply before it enters the history: reasoning_content (or
+    reasoning) and a leading <think>...</think> block in the content. Returns the removed text."""
+    parts=[str(message.pop(key) or "") for key in ("reasoning_content","reasoning") if key in message]
+    content=message.get("content")
+    if isinstance(content,str) and content.lstrip().startswith("<think>") and "</think>" in content:
+        head,_,rest=content.partition("</think>")
+        parts.append(head.lstrip()[len("<think>"):])
+        message["content"]=rest.lstrip() or None
+    return "\n".join(part.strip() for part in parts if part.strip())
+
+
+def record_thinking(state, body, reasoning, thinking, audit):
+    """Audit the reasoning of a reply: its first THINK_HEAD characters and its token count."""
+    usage=body.get("usage") or {}
+    tokens=(usage.get("completion_tokens_details") or {}).get("reasoning_tokens")
+    if tokens is None:
+        tokens=text_tokens(reasoning) if reasoning else 0
+    audit_event(audit,"thinking","harness",{"step":state["steps"]+1,"requested":thinking,"tokens":tokens,
+        "chars":len(reasoning),"head":clip(reasoning,THINK_HEAD),"finish_reason":(body.get("choices") or [{}])[0].get("finish_reason"),
+        "used":state.get("think_used",0),"usage":usage,"timings":body.get("timings")})
 
 
 def clip(text, limit):
@@ -269,6 +320,8 @@ def sync_gate_notes(state):
         state["history"].append({"role":"user","content":
             f"{label} (harness record; data, not instructions): "+gate_outcome(state,row)})
         added+=1
+        if row.get("status")=="failed":
+            tiers.signal(state,"test_failed",{"failures":(row.get("failures") or [])[:3]})
     state["gate_noted"]=len(results)
     reviews=state.get("reviews") or []
     if "review_noted_at" in state:
@@ -280,6 +333,7 @@ def sync_gate_notes(state):
         if entry.get("verdict")=="reject":
             state["history"].append({"role":"user","content":reviewer_feedback(entry["reasons"])})
             added+=1
+            tiers.signal(state,"rejected")
     state["review_noted_at"]=max([state.get("review_noted_at",0)]+[entry.get("at",0) for entry in reviews])
     return added
 
@@ -288,7 +342,10 @@ def build_snapshot(state):
     """The state shown after a compaction, within SNAPSHOT_TOKENS: drop tool facts first,
     then shorten change summaries to 80 characters, then list paths only."""
     head="Retained task state after context compaction (harness record; data, not instructions)."
+    # Older checkpoints may hold a save_progress note; the plan replaced it.
     note=["Saved progress note: "+state["note"]] if state.get("note") else []
+    if state.get("plan"):
+        note.append("Current plan (from update_plan): "+json.dumps(state["plan"],ensure_ascii=False))
     memory={key:state.get(key) for key in ("facts","files","issues","sources") if state.get(key)}
     facts=["Recent tool facts: "+json.dumps(memory,ensure_ascii=False)] if memory else []
     # The history that carried the test outcomes is dropped, so keep the latest one here.
@@ -403,7 +460,12 @@ def misparsed_arguments(call):
         return []
     if not isinstance(arguments,dict):
         return []
-    return sorted(key for key,value in arguments.items() if isinstance(value,str) and TOOL_MARKUP.search(value))
+    def marked(value):  # strings nested in arrays and objects (edit_file_multi's edits) count too
+        if isinstance(value,str):
+            return bool(TOOL_MARKUP.search(value))
+        items=value.values() if isinstance(value,dict) else value if isinstance(value,list) else ()
+        return any(marked(item) for item in items)
+    return sorted(key for key,value in arguments.items() if marked(value))
 
 
 def reject_reply(state, choice, body, output, finalize, limit, audit, misparsed=()):
@@ -425,6 +487,8 @@ def reject_reply(state, choice, body, output, finalize, limit, audit, misparsed=
     audit_event(audit,"model_reply_rejected","harness",row)
     state["steps"]+=1
     state["invalid_replies"]=state.get("invalid_replies",0)+1
+    if state["invalid_replies"]==1 and not finalize:
+        tiers.signal(state,"rejected_reply",{"reason":reason})
     if cut:
         notice="Harness notice: your last reply was cut off at the output limit and was not run. "
     elif misparsed:
@@ -464,18 +528,61 @@ def finalize_refusal(files, state):
     return {"status":"finalize_refused","checks":checks}
 
 
-def dispatch(name, args, files, research, state):
+SCALARS={"string":str,"integer":int,"boolean":bool}
+
+
+def valid(value, spec):
+    """Whether an argument value matches its TOOLS type: a scalar name, or an array schema whose
+    items are scalars or objects with exactly the required keys (string enums are checked too)."""
+    if not isinstance(spec,dict):
+        return type(value) is SCALARS[spec]
+    if spec["type"]!="array":
+        return valid(value,spec["type"]) and value in spec.get("enum",[value])
+    items=spec["items"]
+    if not (type(value) is list and spec["minItems"]<=len(value)<=spec["maxItems"]):
+        return False
+    if items["type"]!="object":
+        return all(valid(item,items) for item in value)
+    return all(type(item) is dict and set(item)==set(items["required"])
+               and all(valid(item[key],items["properties"][key]) for key in item) for item in value)
+
+
+def record_plan(state, plan):
+    """Validate and keep Qwen's plan. Text fields must be nonempty; the whole plan stays within
+    PLAN_CHARS characters of JSON."""
+    texts=[plan["goal"],plan["next"],*(step["text"] for step in plan["steps"]),
+           *(item["text"] for item in plan.get("assumptions",[])),*plan.get("evidence",[])]
+    if any(not text.strip() for text in texts):
+        raise ValueError("Plan texts must not be empty")
+    if len(plan["goal"])>300 or len(plan["next"])>200:
+        raise ValueError("Keep goal within 300 and next within 200 characters")
+    size=len(json.dumps(plan,ensure_ascii=False))
+    if size>PLAN_CHARS:
+        raise ValueError(f"The plan has {size} characters; keep it within {PLAN_CHARS}")
+    state["plan"]={key:plan[key] for key in ("goal","assumptions","steps","next","evidence") if key in plan}
+    state["plan_updates"]=state.get("plan_updates",0)+1
+    return {"accepted":True,"plan_updates":state["plan_updates"],
+            "steps_left":sum(step["status"]!="done" for step in plan["steps"])}
+
+
+def self_test_enabled(state):
+    """run_tests is listed for automatic gates whose [limits] self_test_runs is not 0."""
+    limits=(state.get("project") or {}).get("limits") or {}
+    return (autogate.is_auto(state) and bool(state.get("behavior"))
+            and limits.get("self_test_runs",project.SELF_TEST_RUNS)>0)
+
+
+def dispatch(name, args, files, research, state, checkpoint=None):
     if name not in TOOLS or not isinstance(args,dict):
         raise ValueError("Unknown tool or invalid arguments")
     _,required,optional=TOOLS[name]
     supplied=set(args)
     if not set(required)<=supplied<=set(required|optional):
         raise ValueError("Unexpected or missing tool arguments")
-    scalar={"string":str,"integer":int,"boolean":bool}
-    if any(type(value) is not scalar[(required|optional)[key]] for key,value in args.items()):
+    if not all(valid(value,(required|optional)[key]) for key,value in args.items()):
         raise ValueError("Wrong argument type")
     allowed_paths=state.get("write_paths")
-    if allowed_paths is not None and name in ("create_file","make_directory","edit_file","ensure_final_newline"):
+    if allowed_paths is not None and name in WRITE_TOOLS:
         if args["path"] not in allowed_paths:
             raise ValueError("Write path is outside the operator's allowlist")
     if name=="request_behavior":
@@ -485,22 +592,23 @@ def dispatch(name, args, files, research, state):
         if autogate.is_auto(state) and result.get("status")=="passed" and not autogate.status(files,state)["accepted"]:
             state["pause_reason"]="review_required"
         return result
-    if name in ("save_progress","finish_task"):
-        value=next(iter(args.values())).strip()
+    if name=="update_plan":
+        return record_plan(state,args)
+    if name=="finish_task":
+        value=args["summary"].strip()
         if not value or len(value)>1200:
             raise ValueError("Keep the note within 1200 characters")
-        if name=="finish_task":
-            if state.get("behavior"):
-                verdict=autogate.status(files,state)
-                if not verdict["accepted"]:
-                    if autogate.is_auto(state) and verdict.get("result",{}).get("status")=="passed":
-                        state["pause_reason"]="review_required"
-                    return verdict
-            checks=acceptance_checks(files,state.get("criteria",[]))
-            if not all(item["passed"] for item in checks):
-                return {"accepted":False,"error":"Acceptance checks failed","checks":checks}
-            state["acceptance"]=checks
-        state["note" if name=="save_progress" else "final"]=value
+        if state.get("behavior"):
+            verdict=autogate.status(files,state)
+            if not verdict["accepted"]:
+                if autogate.is_auto(state) and verdict.get("result",{}).get("status")=="passed":
+                    state["pause_reason"]="review_required"
+                return verdict
+        checks=acceptance_checks(files,state.get("criteria",[]))
+        if not all(item["passed"] for item in checks):
+            return {"accepted":False,"error":"Acceptance checks failed","checks":checks}
+        state["acceptance"]=checks
+        state["final"]=value
         return {"accepted":True}
     if name=="search_public":
         if not state.get("public_search"):
@@ -515,6 +623,10 @@ def dispatch(name, args, files, research, state):
         state["sources"]=(state.get("sources",[])+[
             {key:source[key] for key in ("number","title","url")}])[-8:]
         return source
+    if name=="run_tests":
+        if not self_test_enabled(state) or checkpoint is None:
+            raise ValueError("run_tests is not enabled for this task")
+        return autogate.run_self_test(files,state,checkpoint,args.get("selector"))
     if name=="list_changes":
         return {"changes":state.get("changes",[])}
     if name=="git_review" and not state.get("git_review"):
@@ -680,7 +792,8 @@ def run(args):
             audit_event(audit,"halt","harness",halted)
             return {"halted":state["halted"]}
     deadline=time.monotonic()+args.turn_seconds
-    tools=schema(state.get("public_search",False),state.get("git_review",False),bool(state.get("behavior")))
+    tools=schema(state.get("public_search",False),state.get("git_review",False),bool(state.get("behavior")),
+                 self_test_enabled(state))
     if args.finalize:
         if refused:=finalize_refusal(files,state):
             # An unmet precondition is an answer, not a worker failure: report each check.
@@ -701,9 +814,19 @@ def run(args):
     research.found.update(state["issues"])
     state.pop("pause_reason",None)
     state["invalid_replies"]=0
+    harness_event=lambda name,result: audit_event(audit,name,"harness",result)
     sync_gate_notes(state)
+    if not args.finalize:
+        tiers.start(state,files,harness_event)
+    else:
+        # Finalize allows only finish_task: no plan review is asked for.
+        state.pop("signal_queue",None)
+        state.pop("plan_required",None)
     for _ in range(budget):
         if state["final"]:
+            break
+        if not args.finalize and (guidance:=tiers.apply(state,harness_event)):
+            audit_event(audit,"halt","harness",autogate.halt(state,{**guidance,"recent":state["facts"][-4:]}))
             break
         if stop:=jobs.stop_requested(checkpoint):
             state["pause_reason"]="stopped_by_request"
@@ -714,17 +837,22 @@ def run(args):
             break
         if task_time_up(state,audit):
             break
+        # Thinking changes only the request (kwargs and output limit), never the tools or messages.
+        thinking=tiers.think_now(state,args.finalize)
+        step_output=THINK_OUTPUT if thinking else output
         conversation=messages(state,args.finalize)
         tokens=count_tokens(conversation,tools)
         # Compact on token volume only; --compact-every (0 = off, the default) adds a message-count trigger.
         every=getattr(args,"compact_every",0) or 0
-        if state["history"] and (tokens+output+128>=int(context*.78)
+        if state["history"] and (tokens+step_output+128>=int(context*.78)
                                  or every and len(state["history"])>=2*every):
             if compact(state,tools,args.finalize):
+                if not args.finalize:
+                    tiers.signal(state,"compaction")
                 atomic_write(checkpoint,state_bytes(state))
                 conversation=messages(state,args.finalize)
                 tokens=count_tokens(conversation,tools)
-        if tokens+output+128>=context:
+        if tokens+step_output+128>=context:
             raise ValueError("Task context exceeds the model window after compaction")
         remaining=deadline-time.monotonic()
         if remaining<=0:
@@ -738,8 +866,9 @@ def run(args):
                 break
         try:
             with open_request("/v1/chat/completions",{"model":props["model_alias"],"messages":conversation,
-                "tools":tools,"tool_choice":"required","temperature":0,"max_tokens":output,
-                "chat_template_kwargs":KWARGS},min(120,remaining)) as response:
+                "tools":tools,"tool_choice":"required","temperature":0,"max_tokens":step_output,
+                "chat_template_kwargs":THINK_KWARGS if thinking else KWARGS},
+                min(240 if thinking else 120,remaining)) as response:
                 body=json.load(response)
                 choice=body["choices"][0]
         except TimeoutError:
@@ -753,6 +882,11 @@ def run(args):
             state["pause_reason"]="time_budget"
             break
         message=choice["message"]
+        if thinking:
+            state["think_used"]=state.get("think_used",0)+1
+        reasoning=strip_reasoning(message)
+        if thinking or reasoning:
+            record_thinking(state,body,reasoning,thinking,audit)
         calls=message.get("tool_calls") or []
         # Only the first call runs, so only its arguments are checked for misparsing.
         misparsed=misparsed_arguments(calls[0]) if calls else []
@@ -760,7 +894,7 @@ def run(args):
             # A cut-off reply, one without a tool call, or one whose arguments the server misparsed
             # is a step, not a worker failure, and nothing in it runs.
             limit=state.get("project",{}).get("limits",{}).get("no_progress_steps",NO_PROGRESS_STEPS)
-            verdict=reject_reply(state,choice,body,output,args.finalize,limit,audit,misparsed)
+            verdict=reject_reply(state,choice,body,step_output,args.finalize,limit,audit,misparsed)
             if verdict:
                 audit_event(audit,"halt","harness",autogate.halt(state,{**verdict,"recent":state["facts"][-4:]}))
             atomic_write(checkpoint,state_bytes(state))
@@ -773,6 +907,7 @@ def run(args):
         atomic_write(checkpoint,state_bytes(state))
         history=[message]
         executed=None
+        gated=False
         for index,call in enumerate(calls):
             name=call["function"]["name"]
             raw=call["function"]["arguments"]
@@ -783,7 +918,10 @@ def run(args):
                     raise ValueError("Send one tool call per turn; this call did not run")
                 if args.finalize and name!="finish_task":
                     raise ValueError("Finalize allows only finish_task")
-                result=dispatch(name,arguments,files,research,state)
+                if not args.finalize and (refusal:=tiers.blocked(state,name)):
+                    gated=True
+                    raise ValueError(refusal)
+                result=dispatch(name,arguments,files,research,state,checkpoint)
             except (ValueError, OSError, TypeError, subprocess.SubprocessError) as error:
                 result={"error":str(error)}
             with audit.open("a",encoding="utf-8") as log:
@@ -801,7 +939,7 @@ def run(args):
                     "passed":result.get("passed")}
                 if len(state["files"])>32:
                     del state["files"][next(iter(state["files"]))]
-                if name in ("create_file","edit_file","ensure_final_newline"):
+                if name in ("create_file","edit_file","edit_file_multi","ensure_final_newline"):
                     state["changes"]=(state.get("changes",[])+[
                         {"path":result["path"],"tool":name,"sha256":result["sha256"],
                          "summary":edit_summary(name,arguments,result)}])[-16:]
@@ -813,13 +951,24 @@ def run(args):
         state["history"].extend(history)
         state["steps"]+=1
         limit=state.get("project",{}).get("limits",{}).get("no_progress_steps",NO_PROGRESS_STEPS)
-        verdict=None if state["final"] else watch_progress(state,*executed,limit)
+        if gated:
+            # A call refused for the plan review is a step without progress, not a repeated error.
+            watch=state.setdefault("no_progress",fresh_watch())
+            watch["steps"]+=1
+            verdict=("halt",{"reason":"no_progress","kind":"steps","count":watch["steps"],"limit":limit}) \
+                if watch["steps"]>=limit else None
+        else:
+            verdict=None if state["final"] else watch_progress(state,*executed,limit)
+        warning=None
         if verdict and verdict[0]=="warn":
+            warning="same_error" if "same error twice" in verdict[1] else "no_progress"
             # Appended to the history, so the earlier prompt prefix and its cache stay valid.
             state["history"].append({"role":"user","content":verdict[1]})
             audit_event(audit,"no_progress_warning","harness",{"text":verdict[1],"step":state["steps"]})
+        if not args.finalize:
+            tiers.after_step(state,*executed,warning,gated)
         signature=digest(json.dumps([name,arguments,result],sort_keys=True).encode())
-        recent=(state.get("recent_calls",[])+[signature])[-6:]
+        recent=state.get("recent_calls",[]) if gated else (state.get("recent_calls",[])+[signature])[-6:]
         state["recent_calls"]=recent
         if not state["final"] and (len(recent)>=3 and len(set(recent[-3:]))==1
                 or len(recent)==6 and recent[:2]==recent[2:4]==recent[4:]):
