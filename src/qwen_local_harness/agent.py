@@ -13,7 +13,7 @@ from pathlib import Path
 from . import autogate, behavior, jobs, project, scope, tiers
 from .qwen_propose import open_request, request
 from .research import Workspace as PublicResearch
-from .workspace import Files, atomic_write, digest
+from .workspace import Files, atomic_write, digest, separated_int
 
 # Argument types are "string", "integer", "boolean" or a JSON schema for an array of objects.
 EDITS = {"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{
@@ -65,8 +65,8 @@ TOOLS = {
     "read_public": ("Read an issue number returned by search_public.", {"number":"integer"}, {}),
     "update_plan": ("Record your plan: the goal (done condition), numbered steps with status todo, doing or done, "
                     "the next action, assumptions marked verified or not, and evidence you checked. Use exact file "
-                    "names and values; the latest plan is kept across context compaction. The first plan needs goal "
-                    "and steps. Later, send next plus only what changed: step_status for steps whose status changed "
+                    "names and values; the latest plan is kept across context compaction. First send goal and "
+                    "steps (without goal, the task's first line is used). Later, send next plus only what changed: step_status for steps whose status changed "
                     "(by number), and assumptions or evidence if they changed; send goal or steps only to replace them.",
                     {"next":"string"},
                     {"goal":"string","steps":PLAN_STEPS,"step_status":PLAN_STEP_STATUS,
@@ -110,6 +110,8 @@ WRITE_TOOLS=("create_file","make_directory","edit_file","edit_file_multi","ensur
 READ_TOOLS=("read_file","list_files")
 # Tool-call markup inside an argument value: the server misparsed the call (llama.cpp issue #33752).
 TOOL_MARKUP=re.compile(r"</(?:parameter|function)>|<(?:parameter|function)=")
+# A tool call written as text in the reply content, which the server did not parse as a call.
+TOOL_CALL_TEXT=re.compile(r"</?tool_call>")
 NO_PROGRESS_STEPS=12     # default for [limits] no_progress_steps; a warning comes 4 steps earlier
 SAME_ERROR_LIMIT=3
 SNAPSHOT_TOKENS=2000     # upper bound for the state kept across a compaction
@@ -515,10 +517,12 @@ def reject_reply(state, choice, body, output, finalize, limit, audit, misparsed=
     message=choice.get("message") or {}
     cut=choice.get("finish_reason")=="length"
     calls=message.get("tool_calls") or []
-    reason="cut_off" if cut else "tool_arguments_misparsed" if misparsed else "no_tool_call"
+    content=str(message.get("content") or "")
+    reason=("cut_off" if cut else "tool_arguments_misparsed" if misparsed
+            else "tool_call_text" if TOOL_CALL_TEXT.search(content) else "no_tool_call")
     row={"step":state["steps"]+1,"reason":reason,"finish_reason":choice.get("finish_reason"),"max_tokens":output,
          "usage":body.get("usage"),"timings":body.get("timings"),
-         "content":clip(str(message.get("content") or ""),400),
+         "content":clip(content,400),
          "tool_calls":clip(json.dumps(calls,ensure_ascii=False),400) if calls else None}
     if misparsed:
         row["misparsed"]=list(misparsed)
@@ -535,6 +539,9 @@ def reject_reply(state, choice, body, output, finalize, limit, audit, misparsed=
                 +", ".join(misparsed)+" took in another argument; an empty string value causes this), "
                 "so it was not run. Send the call again without empty string values. To delete text with "
                 "edit_file, keep a neighbouring line in both old and new so that new is not empty. ")
+    elif reason=="tool_call_text":
+        notice=("Harness notice: your last reply wrote a tool call as text (<tool_call>) instead of calling "
+                "the tool, so nothing ran. Call the tool directly; do not write <tool_call> tags. ")
     else:
         notice="Harness notice: your last reply contained no tool call and was not run. "
     notice+="Send exactly one complete tool call."
@@ -568,6 +575,21 @@ def finalize_refusal(files, state):
 
 
 SCALARS={"string":str,"integer":int,"boolean":bool}
+
+
+def coerce(value, spec):
+    """value with integer arguments written with thousands separators ("2,057") turned into ints,
+    nested ones (update_plan's step_status) included; everything else unchanged."""
+    if not isinstance(spec,dict):
+        number=separated_int(value) if spec=="integer" else None
+        return value if number is None else number
+    if spec["type"]!="array" or type(value) is not list:
+        return coerce(value,spec["type"])
+    items=spec["items"]
+    if items["type"]!="object":
+        return [coerce(item,items) for item in value]
+    return [{key:coerce(item[key],items["properties"].get(key,"string")) for key in item}
+            if type(item) is dict else item for item in value]
 
 
 def valid(value, spec):
@@ -609,15 +631,24 @@ def status_line(steps):
     return "; ".join(parts)
 
 
-def merge_plan(previous, update):
+def goal_from(objective):
+    """The first nonempty line of the task, within the 300-character goal limit."""
+    line=next((line.strip() for line in objective.splitlines() if line.strip()),"")
+    return line if len(line)<=300 else line[:297]+"..."
+
+
+def merge_plan(previous, update, objective=""):
     """The plan after an update_plan call. goal and steps together replace the whole plan (as a
-    first plan must); otherwise the fields sent replace or, for step_status, change the previous plan."""
+    first plan must; a first plan without goal takes it from the task); otherwise the fields sent
+    replace or, for step_status, change the previous plan."""
     if "steps" in update and "step_status" in update:
         raise ValueError("Send steps (to replace them) or step_status (to change statuses), not both")
+    if not previous and "steps" in update and "goal" not in update and goal_from(objective):
+        update={**update,"goal":goal_from(objective)}
     if "goal" in update and "steps" in update:
         return {key:update[key] for key in PLAN_KEYS if key in update}
     if not previous:
-        raise ValueError("The first plan needs goal and steps")
+        raise ValueError("The first plan needs steps (and goal)")
     plan=json.loads(json.dumps(previous))
     for key in ("goal","steps","assumptions","evidence","next"):
         if key in update:
@@ -635,7 +666,7 @@ def record_plan(state, update):
     After a serious review signal the update must change more than next (a review, not a renaming
     of the next action); needs_guidance stays the limit on repeated signals."""
     previous=state.get("plan")
-    plan=merge_plan(previous,update)
+    plan=merge_plan(previous,update,state.get("objective") or "")
     texts=[plan["goal"],plan["next"],*(step["text"] for step in plan["steps"]),
            *(item["text"] for item in plan.get("assumptions",[])),*plan.get("evidence",[])]
     if any(not text.strip() for text in texts):
@@ -656,6 +687,8 @@ def record_plan(state, update):
             "steps_left":sum(step["status"]!="done" for step in plan["steps"]),"status":status_line(plan["steps"])}
     if "steps" in update:
         result["steps"]=numbered_steps(plan["steps"])  # the numbers step_status uses, shown once
+    if "goal" not in update and not previous:
+        result["goal_from_task"]=plan["goal"]
     result["plan_sha256"]=digest(json.dumps(plan,sort_keys=True,ensure_ascii=False).encode("utf-8"))
     return result
 
@@ -674,6 +707,8 @@ def dispatch(name, args, files, research, state, checkpoint=None):
     supplied=set(args)
     if not set(required)<=supplied<=set(required|optional):
         raise ValueError("Unexpected or missing tool arguments")
+    # Integers written with thousands separators are accepted; the audit keeps what Qwen sent.
+    args={key:coerce(value,(required|optional)[key]) for key,value in args.items()}
     if not all(valid(value,(required|optional)[key]) for key,value in args.items()):
         raise ValueError("Wrong argument type")
     allowed_paths=state.get("write_paths")
@@ -972,6 +1007,9 @@ def run(args):
         try:
             with open_request("/v1/chat/completions",{"model":props["model_alias"],"messages":conversation,
                 "tools":tools,"tool_choice":"required","temperature":0,"max_tokens":step_output,
+                # Only the first call runs; ask for one. The Qwen template does not read this field
+                # (the prompt is byte-identical), so it costs nothing where the server ignores it.
+                "parallel_tool_calls":False,
                 "chat_template_kwargs":THINK_KWARGS if thinking else KWARGS},
                 min(240 if thinking else 120,remaining)) as response:
                 body=json.load(response)
