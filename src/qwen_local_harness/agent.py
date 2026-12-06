@@ -298,6 +298,17 @@ def gate_outcome(state, row):
     return json.dumps(row,ensure_ascii=False)
 
 
+def qwen_result(name, result):
+    """A tool result as it enters Qwen's history. request_behavior's gate manifest (a path and a
+    sha256 per writable file, about 67 tokens each) becomes a file count: Qwen never uses it, and it
+    would stay in every later prompt. The snapshot sha256 and request_id stay. The audit log, the
+    checkpoint's gate record and the operator and MCP results keep the full manifest."""
+    if name=="request_behavior" and isinstance(result,dict) and isinstance(result.get("manifest"),dict):
+        result={("files" if key=="manifest" else key):(len(value) if key=="manifest" else value)
+                for key,value in result.items()}
+    return result
+
+
 def reviewer_feedback(reasons):
     return ("Reviewer feedback on the previous candidate (harness record; revise, then call request_behavior "
             "again): "+reasons)
@@ -944,7 +955,7 @@ def run(args):
                 log.write(json.dumps({"name":name,"actor":"qwen","arguments":arguments,"result":result,
                                       "prompt_tokens":tokens,"usage":body.get("usage"),"timings":body.get("timings"),
                                       "at":time.time()},ensure_ascii=False)+"\n")
-            history.append({"role":"tool","tool_call_id":call["id"],"content":json.dumps(result,ensure_ascii=False)})
+            history.append({"role":"tool","tool_call_id":call["id"],"content":json.dumps(qwen_result(name,result),ensure_ascii=False)})
             if not index:
                 executed=(name,arguments,result)
             if isinstance(result,dict) and "path" in result and "sha256" in result:
