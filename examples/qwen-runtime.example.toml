@@ -45,6 +45,9 @@ pause_timeout_seconds = 180    # how long to wait for running Qwen jobs to reach
 # non-empty line is owner_name; a missing or unreadable file also refuses.
 owner_file = "C:/path/to/QwenLocalRuntime/runtime/gpu-owner.txt"
 owner_name = "harness"
+# Which actors may start, stop or change the server while each owner holds the GPU. Without this
+# line only owner_name is accepted, for claude and operator. console is the operator screen.
+# actors = { harness = ["claude", "operator"], user = ["operator", "console"] }
 
 [benchmark]
 tokens = 3000                  # fixed input length for before/after comparisons

@@ -10,6 +10,8 @@ import argparse
 import ipaddress
 import json
 import os
+import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -23,6 +25,9 @@ from .workspace import atomic_write, digest
 
 HTTP = build_opener(ProxyHandler({}))
 TUNABLE = project.RUNTIME_KEYS
+ACTORS = ("operator", "claude", "console")
+# Actors with the operator's rights. console (the operator screen) is recorded apart in the logs.
+PEOPLE = ("operator", "console")
 LIMITS = {"ctx": (512, 262144), "batch": (32, 8192), "ubatch": (32, 8192), "n_cpu_moe": (0, 256),
           "parallel": (1, 8)}
 
@@ -76,6 +81,9 @@ def load(path):
     state_dir = Path(server.get("state_dir", path.parent / "state"))
     if not state_dir.is_absolute():
         state_dir = path.parent / state_dir
+    if set(guard) - {"owner_file", "owner_name", "actors"}:
+        raise ValueError("[guard] accepts owner_file, owner_name and actors")
+    owner_name = guard.get("owner_name", "harness")
     owner_file = guard.get("owner_file")
     if not isinstance(owner_file, str) or not owner_file:
         raise ValueError("guard.owner_file is required")
@@ -89,11 +97,23 @@ def load(path):
         "min_interval": _int(rec, "min_interval_seconds", 0, 86400, 600),
         "max_per_hour": _int(rec, "max_per_hour", 1, 30, 3),
         "pause_timeout": _int(rec, "pause_timeout_seconds", 5, 1800, 180),
-        "owner_file": owner_file, "owner_name": guard.get("owner_name", "harness"),
+        "owner_file": owner_file, "owner_name": owner_name,
+        "guard_actors": guard_actors(guard, owner_name),
         "bench_tokens": _int(bench, "tokens", 64, 32768, 3000),
         "bench_runs": _int(bench, "runs", 1, 10, 3),
         "bench_predict": _int(bench, "n_predict", 1, 512, 32),
     }
+
+
+def guard_actors(guard, owner_name):
+    """[guard] actors: GPU owner name -> the actors that may start, stop or change the server while
+    that owner holds the GPU. Without the table: the harness owner, for claude and operator only."""
+    table = guard.get("actors", {owner_name: ["claude", "operator"]})
+    if not isinstance(table, dict) or not table or not all(
+            isinstance(name, str) and name and isinstance(actors, list) and actors
+            and all(actor in ACTORS for actor in actors) for name, actors in table.items()):
+        raise ValueError("guard.actors must map owner names to nonempty lists of " + ", ".join(ACTORS))
+    return {name: list(dict.fromkeys(actors)) for name, actors in table.items()}
 
 
 def allowance(project_path):
@@ -370,17 +390,20 @@ def benchmark(cfg):
 
 # --- operations ----------------------------------------------------------------------------
 
-def guarded(cfg):
+def guarded(cfg, actor):
+    """Refuse unless the GPU owner file names an owner whose [guard] actors entry lists the actor."""
     current = owner(cfg)
-    if current != cfg["owner_name"]:
-        return {"status": "gpu_not_assigned", "gpu_owner": current, "owner_file": cfg["owner_file"],
-                "note": "Only the coordinator changes the owner file; the harness acts only when it names "
-                        + cfg["owner_name"]}
+    allowed = cfg["guard_actors"].get(current, []) if current else []
+    if actor not in allowed:
+        return {"status": "gpu_not_assigned", "gpu_owner": current, "actor": actor, "owner_file": cfg["owner_file"],
+                "allowed_actors": allowed,
+                "note": "Only the coordinator changes the owner file; the server is changed only by the actors "
+                        "that [guard] actors lists for the current owner"}
     return None
 
 
 def start(cfg, allowed, profile, overrides, reason, actor):
-    if refusal := guarded(cfg):
+    if refusal := guarded(cfg, actor):
         return refusal
     params = resolve(cfg, profile, overrides)
     if actor == "claude" and (why := permitted(allowed, profile, overrides)):
@@ -408,7 +431,7 @@ def start(cfg, allowed, profile, overrides, reason, actor):
 
 
 def stop(cfg, reason, actor, pause_jobs=False):
-    if refusal := guarded(cfg):
+    if refusal := guarded(cfg, actor):
         return refusal
     state = managed(cfg)
     if not state:
@@ -429,7 +452,7 @@ def stop(cfg, reason, actor, pause_jobs=False):
 
 
 def reconfigure(cfg, allowed, profile, overrides, reason, actor, bench=False, force=False):
-    if refusal := guarded(cfg):
+    if refusal := guarded(cfg, actor):
         return refusal
     state = managed(cfg)
     if not state:
@@ -442,7 +465,7 @@ def reconfigure(cfg, allowed, profile, overrides, reason, actor, bench=False, fo
     if params == state["params"]:
         return {"status": "unchanged", "params": params}
     limit = rate(cfg)
-    if limit["retry_after_seconds"] > 0 and not (force and actor == "operator"):
+    if limit["retry_after_seconds"] > 0 and not (force and actor in PEOPLE):
         return {"status": "rate_limited", **limit}
     me, paused, busy = take_model_lock(cfg, True, reason)
     if busy:
@@ -480,9 +503,11 @@ def reconfigure(cfg, allowed, profile, overrides, reason, actor, bench=False, fo
     return result
 
 
-def adopt(cfg, pid, profile, reason):
+def adopt(cfg, pid, profile, reason, actor="operator"):
     """Operator-only: register a server that was started outside the harness."""
-    if refusal := guarded(cfg):
+    if actor not in PEOPLE:
+        return {"status": "needs_operator_approval", "note": "adopt is an operator command"}
+    if refusal := guarded(cfg, actor):
         return refusal
     if managed(cfg):
         return {"status": "already_managed"}
@@ -493,20 +518,154 @@ def adopt(cfg, pid, profile, reason):
     applied = props(cfg)
     if applied["n_ctx"] != params["ctx"] or applied["model"] != model_name(cfg, params):
         return {"status": "profile_mismatch", "props": applied, "profile": params}
-    state = record_state(cfg, params, {"process": process, "props": applied}, "operator", adopted=True)
+    state = record_state(cfg, params, {"process": process, "props": applied}, actor, adopted=True)
     result = {"status": "adopted", "profile": profile, "process": process, "props": applied}
-    audit(cfg, "adopt", "operator", reason, result)
+    audit(cfg, "adopt", actor, reason, result)
     return {**result, "state": state["profile"]}
+
+
+# --- finding an external server (for adopt) -------------------------------------------
+
+def listening_pids(port):
+    """PIDs listening on the TCP port on this machine (netstat on Windows, lsof or ss elsewhere)."""
+    if os.name == "nt":
+        out = procs.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=10,
+                        check=False).stdout
+        found = set()
+        for line in out.splitlines():
+            parts = line.split()
+            if len(parts) >= 5 and parts[0].upper() == "TCP" and parts[3].upper() == "LISTENING" \
+                    and parts[1].rsplit(":", 1)[-1] == str(port) and parts[4].isdigit():
+                found.add(int(parts[4]))
+        return sorted(found)
+    out = procs.run(["lsof", "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"], capture_output=True, text=True,
+                    timeout=10, check=False).stdout
+    return sorted({int(item) for item in out.split() if item.isdigit()})
+
+
+FLAGS = {"-c": "ctx", "--ctx-size": "ctx", "-b": "batch", "--batch-size": "batch", "-ub": "ubatch",
+         "--ubatch-size": "ubatch", "--n-cpu-moe": "n_cpu_moe", "-ncmoe": "n_cpu_moe", "-np": "parallel",
+         "--parallel": "parallel", "-m": "gguf", "--model": "gguf", "-hf": "hf", "--hf-repo": "hf"}
+
+
+def process_command_line(pid):
+    """(executable path, command line) of a running process, or (None, None) when unreadable."""
+    if os.name == "nt":
+        script = (f"$p = Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}'; "
+                  "if ($p) { @{exe = $p.ExecutablePath; cmd = $p.CommandLine} | ConvertTo-Json -Compress }")
+        out = procs.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script],
+                        capture_output=True, text=True, timeout=20, check=False).stdout.strip()
+        try:
+            data = json.loads(out)
+            return data.get("exe"), data.get("cmd")
+        except ValueError:
+            return None, None
+    try:
+        parts = Path(f"/proc/{int(pid)}/cmdline").read_bytes().split(b"\0")
+        words = [part.decode(errors="replace") for part in parts if part]
+        return (os.readlink(f"/proc/{int(pid)}/exe") if words else None), subprocess.list2cmdline(words)
+    except OSError:
+        out = procs.run(["ps", "-o", "args=", "-p", str(int(pid))], capture_output=True, text=True, check=False)
+        return None, out.stdout.strip() or None
+
+
+def split_command_line(text):
+    words = shlex.split(text, posix=False) if os.name == "nt" else shlex.split(text)
+    return [word[1:-1] if len(word) >= 2 and word[0] == word[-1] == '"' else word for word in words]
+
+
+def parse_server_args(words):
+    """The profile values a llama-server command line sets: ctx, batch, ubatch, n_cpu_moe, parallel,
+    and gguf or hf. Unparseable numbers are left out."""
+    found = {}
+    for flag, value in zip(words, words[1:]):
+        key = FLAGS.get(flag)
+        if not key:
+            continue
+        if key in ("gguf", "hf"):
+            found[key] = value
+        elif value.lstrip("-").isdigit():
+            found[key] = int(value)
+    return found
+
+
+def profile_candidates(cfg, found):
+    """Profiles whose values match what the command line sets, best first, with the differences."""
+    rows = []
+    for name, profile in cfg["profiles"].items():
+        model = cfg["models"][profile["model"]]
+        differences = {key: {"profile": profile[key], "process": found.get(key)} for key in TUNABLE
+                       if found.get(key, profile[key]) != profile[key]}
+        source = "hf" if "hf" in model else "gguf"
+        if source in found:
+            same = found[source] == model[source] if source == "hf" else \
+                Path(found[source]).name.lower() == Path(model[source]).name.lower()
+            if not same:
+                differences["model"] = {"profile": model[source], "process": found[source]}
+        rows.append({"profile": name, "matches": not differences, "differences": differences})
+    return sorted(rows, key=lambda row: len(row["differences"]))
+
+
+def find_server(cfg):
+    """API-4: the process listening on the server port, its command line and the profiles it matches,
+    so adopt needs no PID typed by hand. Reads only; adopt still checks /props."""
+    pids = listening_pids(cfg["port"])
+    servers = []
+    for pid in pids:
+        exe, command = process_command_line(pid)
+        found = parse_server_args(split_command_line(command)) if command else {}
+        servers.append({"pid": pid, "executable": exe, "command_line": command, "values": found,
+                        "candidates": profile_candidates(cfg, found) if command else []})
+    return {"port": cfg["port"], "listening": servers}
+
+
+# --- GPU owner -----------------------------------------------------------------------------
+
+OWNER_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+
+
+def owner_history(cfg):
+    return Path(cfg["owner_file"]).with_name("gpu-owner-history.jsonl")
+
+
+def set_owner(cfg, name, reason, actor):
+    """Operator-only: hand the GPU to another owner. Refused while a model job holds the model lock or
+    a runtime job runs. Writes the owner file atomically and appends the change to the history next
+    to it and to the runtime audit log. COORDINATION.md is the coordinator's and is not touched."""
+    if actor not in PEOPLE:
+        return {"status": "needs_operator_approval", "note": "set-owner is an operator command"}
+    if not isinstance(name, str) or not OWNER_NAME.fullmatch(name):
+        raise ValueError("The owner name must be 1 to 64 letters, digits, '.', '_' or '-'")
+    holder = jobs._read(jobs.model_lock_path(base_url(cfg)))
+    if holder and jobs.alive(holder):
+        return {"status": "model_busy", "holder": holder}
+    _, _, folder = paths(cfg)
+    holder = jobs._read(folder / "runtime.lock")
+    if holder and jobs.alive(holder):
+        return {"status": "runtime_busy", "holder": holder}
+    previous = owner(cfg)
+    if previous == name:
+        return {"status": "unchanged", "gpu_owner": name}
+    atomic_write(Path(cfg["owner_file"]), (name + "\n").encode())
+    change = {"from": previous, "to": name, "actor": actor, "reason": reason, "at": time.time()}
+    with owner_history(cfg).open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(change, ensure_ascii=False) + "\n")
+    result = {"status": "owner_set", "from": previous, "to": name,
+              "allowed_actors": cfg["guard_actors"].get(name, [])}
+    audit(cfg, "set_owner", actor, reason, result)
+    return result
 
 
 # --- command line --------------------------------------------------------------------------
 
 def build_parser():
     p = argparse.ArgumentParser(prog="qwen_local_harness.runtime", description=__doc__)
-    p.add_argument("command", choices=("status", "profiles", "start", "stop", "reconfigure", "adopt"))
+    p.add_argument("command", choices=("status", "profiles", "start", "stop", "reconfigure", "adopt", "find-server",
+                                       "set-owner"))
     p.add_argument("--config", default=os.environ.get("QWEN_RUNTIME_CONFIG"))
     p.add_argument("--project", default=os.environ.get("QWEN_PROJECT_CONFIG"))
-    p.add_argument("--actor", choices=("operator", "claude"), default="operator")
+    p.add_argument("--actor", choices=ACTORS, default="operator")
+    p.add_argument("--owner", help="set-owner: the new GPU owner name")
     p.add_argument("--reason")
     p.add_argument("--profile")
     p.add_argument("--set", action="append", default=[], metavar="KEY=INT", help="Override ctx, batch, ubatch, n_cpu_moe or parallel")
@@ -531,6 +690,8 @@ def cli(argv_):
         return status(cfg)
     if args.command == "profiles":
         return profiles(cfg, allowed)
+    if args.command == "find-server":
+        return find_server(cfg)
     reason = (args.reason or "").strip()
     if not reason or len(reason) > 600:
         raise ValueError("A reason of 1 to 600 characters is required")
@@ -540,9 +701,13 @@ def cli(argv_):
         return stop(cfg, reason, args.actor, args.pause_jobs)
     if args.command == "reconfigure":
         return reconfigure(cfg, allowed, args.profile, overrides, reason, args.actor, args.benchmark, args.force)
-    if args.actor != "operator" or args.pid is None or not args.profile:
+    if args.command == "set-owner":
+        if args.actor not in PEOPLE or not args.owner:
+            raise ValueError("set-owner is an operator command and needs --owner")
+        return set_owner(cfg, args.owner, reason, args.actor)
+    if args.actor not in PEOPLE or args.pid is None or not args.profile:
         raise ValueError("adopt is an operator command and needs --pid and --profile")
-    return adopt(cfg, args.pid, args.profile, reason)
+    return adopt(cfg, args.pid, args.profile, reason, args.actor)
 
 
 if __name__ == "__main__":

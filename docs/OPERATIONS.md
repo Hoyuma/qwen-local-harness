@@ -218,7 +218,11 @@ ranges = { ctx = [4096, 32768], batch = [256, 2048], ubatch = [128, 1024] }
 | `runtime_stop(reason, pause_jobs)` | ハーネスが起動（または adopt）したサーバーだけを止める。Qwen の作業が実行中なら `model_busy`、`pause_jobs` なら区切りで止めてから |
 | `runtime_reconfigure(reason, profile, overrides, benchmark)` | 実行中の Qwen の作業を区切りで止め（`paused_tasks`）、止めて新しい設定で起動し、`/props` で確かめる。失敗（起動失敗、タイムアウト、値の不一致、VRAM 不足）なら元の設定に戻す（`rolled_back`）。`benchmark` で変更の前後に同じ入力長で速度を測る（ウォームアップ後、中央値と最遅値） |
 
-- 起動・停止・変更は、`guard.owner_file`（`QwenLocalRuntime\runtime\gpu-owner.txt`）の最初の行が `harness` のときだけ行います。ファイルがない、読めない、別の名前のときは `gpu_not_assigned` で拒否します。ハーネスはこのファイルを読むだけで、書き換えるのは司令塔だけです。照会（status、profiles）はいつでもできます。
+- 起動・停止・変更は、`guard.owner_file`（`QwenLocalRuntime\runtime\gpu-owner.txt`）の最初の行の名前（GPU の使用者）について、操作した actor が `[guard] actors` で許されているときだけ行います。それ以外は `gpu_not_assigned`（`allowed_actors` つき）で拒否します。ファイルがない、または読めないときも拒否します。照会（status、profiles、find-server）はいつでもできます。
+  - `[guard] actors` がないときは、使用者が `harness` のときに `claude` と `operator` だけが操作できます（前と同じです）。
+  - 例：`actors = { harness = ["claude", "operator"], user = ["operator", "console"] }` と書くと、使用者が `user` のあいだも、人の CLI（operator）と操作画面（console）は操作できます。Claude（MCP）は操作できません。
+  - actor は `operator`、`claude`、`console` の 3 つです。`console` は操作画面のためのもので、権限は operator と同じです（adopt、`--force`、set-owner ができます）。監査ログで区別するために分けています。
+- GPU の使用者の切り替え（`set-owner`）は人だけの操作です。モデルのロックを持つ作業や runtime のジョブが動いているあいだは拒否します（`model_busy`、`runtime_busy`）。`gpu-owner.txt` を書き換え、同じフォルダーの `gpu-owner-history.jsonl` と runtime の監査ログに、変更前と変更後、actor、理由を残します。COORDINATION.md は書き換えません。複数のセッションで開発しているあいだは、司令塔が切り替えます。
 - 起動・停止・変更はジョブとして実行し、`wait_seconds` を過ぎると `job_id` を返します（`job_status` で受け取ります）。モデルロックを取るので、Qwen の作業と重なりません。
 - 再起動は `min_interval_seconds` と `max_per_hour` で制限します（`rate_limited` と `retry_after_seconds`）。人は CLI の `--force` で上限を越えられます。
 - 止めた作業は `resume_workspace_task` で再開します。各実行で `/props` の n_ctx を読み直すので、圧縮のしきい値（n_ctx の 78%）も新しい値に合わせて変わります。チェックポイントの `runtime_history` に、実行ごとの n_ctx、モデル、ビルドが残ります。
@@ -232,11 +236,17 @@ $root = "$env:USERPROFILE\Documents\Codex\QwenLocalRuntime"
 $py = "$root\venv\Scripts\python.exe"
 $cfg = "$root\runtime\qwen-runtime.toml"
 & $py -m qwen_local_harness.runtime status --config $cfg
+# 8081 で待ち受けているプロセスの PID、コマンドライン、合うプロファイルの候補を調べる（読むだけ）
+& $py -m qwen_local_harness.runtime find-server --config $cfg
 # 外部で起動したサーバーを一度だけ登録する（PID は llama-server.exe のもの）
 & $py -m qwen_local_harness.runtime adopt --config $cfg --pid <PID> --profile standard --reason "register the tuned server"
 # 範囲外の変更や上限の無視は人だけが行う
 & $py -m qwen_local_harness.runtime reconfigure --config $cfg --profile long --set ctx=49152 --benchmark --reason "..." --force
+# GPU の使用者を切り替える（人だけ）
+& $py -m qwen_local_harness.runtime set-owner --config $cfg --owner user --reason "..."
 ```
+
+タスクとジョブの読み取り、停止、監査ログの末尾、直近の速度は、MCP に依存しない `qwen_local_harness.tasks`（`list_tasks`、`stop_task`、`tail_audit`、`recent_speed`）にあります。MCP の道具と操作画面は、どちらもここを呼びます。停止の監査ログには、頼んだ actor（MCP からは `claude`）が残ります。
 
 ### 設定ファイルを Claude Code から保護する
 

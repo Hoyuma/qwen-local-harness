@@ -13,7 +13,8 @@ from typing import Any
 
 import anyio
 from mcp.types import ToolAnnotations
-from . import jobs, project, runtime
+from . import jobs, project, runtime, tasks
+from .tasks import checkpoint_summary, last_action, progress, running_job  # noqa: F401 (moved)
 from .qwen_mcp import server
 from .workspace import atomic_write
 
@@ -39,22 +40,6 @@ def task_files(task_id):
     return workspace,sessions,run_dir/"checkpoint.json"
 
 
-def checkpoint_summary(state, task_id):
-    saved=json.loads(state.read_bytes())
-    gate=saved.get("behavior",{})
-    auto=saved.get("project",{}).get("autonomy","manual")!="manual"
-    status="halted" if saved.get("halted") else "interrupted_write" if saved["pending"] else (
-        "operator_accepted" if saved.get("operator_accepted") else
-        "ready_for_pr" if saved["final"] and auto else
-        "completed" if saved["final"] else "paused")
-    return {"status":status,"task_id":task_id,"steps":saved["steps"],
-            "autonomy":saved.get("project",{}).get("autonomy","manual"),
-            "answer":saved["final"],"pause_reason":saved.get("pause_reason"),"halted":saved.get("halted"),
-            "changes":saved.get("changes",[]),"compactions":saved["savings"],
-            "behavior_request":gate.get("pending"),"behavior_results":gate.get("results",[])[-3:],
-            "reviews":saved.get("reviews",[])[-2:]}
-
-
 def job_seconds(workspace):
     config=os.environ.get("QWEN_PROJECT_CONFIG")
     if config:
@@ -62,86 +47,9 @@ def job_seconds(workspace):
     return DEFAULT_JOB_SECONDS
 
 
-def last_action(audit):
-    try:
-        with audit.open("rb") as log:
-            log.seek(0,os.SEEK_END)
-            log.seek(max(log.tell()-8192,0))
-            line=log.read().decode("utf-8",errors="replace").strip().splitlines()[-1]
-        event=json.loads(line)
-    except (OSError,ValueError,IndexError):
-        return None
-    result=event.get("result") if isinstance(event.get("result"),dict) else {}
-    arguments=event.get("arguments") if isinstance(event.get("arguments"),dict) else {}
-    summary={"name":event.get("name"),"actor":event.get("actor")}
-    for key in ("path","status","reason","error","passed"):
-        value=arguments.get(key,result.get(key))
-        if value is not None:
-            summary[key]=str(value)[:160] if isinstance(value,str) else value
-    return summary
-
-
-def progress(job):
-    now=time.time()
-    steps=tier=thinking=None
-    touched=[job.get("started_at") or job["created_at"]]
-    launch=jobs.read_job(Path(job["path"]).with_suffix(".launch")) if job.get("path") else None
-    if not job.get("checkpoint"):
-        return {"elapsed_seconds":round(now-job["created_at"],1),"seconds_since_progress":round(now-max(touched),1),
-                "host_detached":(launch or {}).get("breakaway")}
-    state=Path(job["checkpoint"])
-    audit=state.with_suffix(".audit.jsonl")
-    try:
-        saved=json.loads(state.read_bytes())
-        steps,tier,thinking=saved["steps"],saved.get("tier"),saved.get("think_used")
-    except (OSError,ValueError,KeyError):
-        pass
-    for path in (state,audit):
-        try:
-            touched.append(path.stat().st_mtime)
-        except OSError:
-            pass
-    return {"steps":steps,"step_limit":(job.get("steps_at_start") or 0)+job["steps"] if job.get("uses_model") else None,
-            "last_action":last_action(audit),"elapsed_seconds":round(now-job["created_at"],1),
-            "seconds_since_progress":round(now-max(touched),1),
-            "host_detached":(launch or {}).get("breakaway"),"tier":tier,"think_used":thinking}
-
-
 def view(job):
     """Shape a job record for the MCP client."""
-    base={"job_id":job["job_id"],"task_id":job["task_id"],"kind":job["kind"]}
-    status=job["status"]
-    if status in ("starting","running"):
-        return {**base,"status":"running","job_status":status,"progress":progress(job)}
-    result=job.get("result") or {}
-    if status in ("rejected","failed","orphaned"):
-        return {**base,"status":result.get("status",status),"job_status":status,**{
-            key:value for key,value in result.items() if key!="status"}}
-    if job["kind"] in ("gate","review") or job["kind"].startswith("runtime"):
-        return {**base,"job_status":status,**result,
-                **({"stop":job["stop"]} if job.get("stop") else {})}
-    state=Path(job["checkpoint"])
-    try:
-        response={**base,"job_status":status,**checkpoint_summary(state,job["task_id"])}
-    except (OSError,ValueError,KeyError):
-        return {**base,"status":"unavailable_task","job_status":status}
-    if job.get("stop"):
-        response["stop"]=job["stop"]
-    if result.get("status")=="finalize_refused":
-        # The finalize preconditions were not met; the task itself is unchanged.
-        response.update(status="finalize_refused",task_status=response["status"],checks=result["checks"])
-    if os.environ.get("QWEN_AGENT_INCLUDE_DIFF")=="1" and state.with_suffix(".audit.jsonl").is_file():
-        with state.with_suffix(".audit.jsonl").open(encoding="utf-8") as log:
-            events=list(map(json.loads,log))
-        edits=[event["result"]["diff"] for event in events
-               if event.get("name") in ("edit_file","edit_file_multi") and isinstance(event.get("result"),dict)
-               and event["result"].get("diff")]
-        response["review_diffs"]=[diff[:1500] for diff in edits[-3:]]
-        response["review_checks"]=[
-            {"tool":event["name"],"arguments":event.get("arguments"),"passed":event["result"].get("passed",False)}
-            for event in events if event.get("name") in ("check_file","git_review","run_reviewed_command")
-        ][-8:]
-    return response
+    return tasks.view(job,include_diff=os.environ.get("QWEN_AGENT_INCLUDE_DIFF")=="1")
 
 
 async def wait(path, seconds):
@@ -153,19 +61,6 @@ async def wait(path, seconds):
         if job["status"] not in ("starting","running") or time.monotonic()>=deadline:
             return view(job)
         await anyio.sleep(min(0.25,max(deadline-time.monotonic(),0)))
-
-
-def running_job(run_dir):
-    holder=jobs._read(run_dir/"job.lock")
-    if holder and jobs.alive(holder):
-        return holder
-    folder=run_dir/"jobs"
-    if folder.is_dir():
-        for path in folder.glob("*.json"):
-            job=jobs.refresh(path)
-            if job and job["status"] in ("starting","running"):
-                return {"job_id":job["job_id"]}
-    return None
 
 
 async def execute(task_id, workspace, sessions, steps, wait_seconds, task=None, finalize=False, operation=None):
@@ -334,37 +229,13 @@ async def task_stop(task_id: str, reason: str, mode: str = "checkpoint") -> dict
     """Stop the task's running job. mode checkpoint (default) lets Qwen save at the next step
     boundary (resume later) or stops a running gate without recording a result; mode now kills
     the job immediately (an interrupted write then needs operator inspection). reason is required."""
-    if mode not in ("checkpoint","now") or not reason.strip() or len(reason)>600:
-        return {"status":"invalid_stop_request"}
     try:
-        _,sessions,state=task_files(task_id)
+        _,sessions,_=task_files(task_id)
     except (OSError,ValueError,KeyError):
+        if mode not in tasks.STOP_MODES or not reason.strip() or len(reason)>600:
+            return {"status":"invalid_stop_request"}
         return {"status":"invalid_task_id_or_workspace"}
-    run_dir=sessions/task_id
-    holder=jobs._read(run_dir/"job.lock")
-    if not holder or not jobs.alive(holder):
-        return {"status":"no_running_job","task_id":task_id}
-    request={"mode":mode,"reason":reason.strip(),"actor":"claude","at":time.time()}
-    path=run_dir/"jobs"/f"{holder['job_id']}.json"
-    audit=state.with_suffix(".audit.jsonl")
-    with audit.open("a",encoding="utf-8") as log:
-        log.write(json.dumps({"name":"stop_requested","actor":"claude","result":request},ensure_ascii=False)+"\n")
-    if mode=="checkpoint":
-        atomic_write(jobs.stop_path(state),json.dumps(request).encode())
-        return {"status":"stop_requested","task_id":task_id,"job_id":holder["job_id"],
-                "next":"job_status with wait_seconds to see it pause"}
-    # Kill the runner and any gate command it started; keep the task lock until both are gone,
-    # so no other operation can touch the workspace while a test is still running.
-    left=jobs.stop_now(run_dir,holder)
-    if left:
-        return {"status":"stop_failed","task_id":task_id,"job_id":holder["job_id"],
-                "still_running":[owner["pid"] for owner in left]}
-    job=jobs.read_job(path)
-    if job:
-        job.update(status="stopped",stop=request,finished_at=time.time())
-        jobs.write_job(path,job)
-    jobs.release(run_dir/"job.lock",holder)
-    return {"status":"stopped","task_id":task_id,"job_id":holder["job_id"]}
+    return tasks.stop_task(sessions,task_id,mode,reason,"claude")
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True,destructiveHint=False,openWorldHint=False))
