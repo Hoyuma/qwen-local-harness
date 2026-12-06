@@ -240,7 +240,7 @@ class Files:
         return {"passed":passed,"path":path,"key":key,
                 "actual_json":json.dumps(actual,ensure_ascii=False)[:700],"sha256":digest(data)}
 
-    def run_reviewed_command(self, profile, path):
+    def run_reviewed_command(self, profile, path=""):
         if profile == "python_version" and path == "":
             arguments=[sys.executable,"-I","-S","--version"]
         elif profile == "json_validate":
