@@ -13,7 +13,7 @@ from pathlib import Path
 from . import autogate, behavior, jobs, project, scope, tiers
 from .qwen_propose import open_request, request
 from .research import Workspace as PublicResearch
-from .workspace import Files, atomic_write, digest
+from .workspace import Files, atomic_write, digest, separated_int
 
 # Argument types are "string", "integer", "boolean" or a JSON schema for an array of objects.
 EDITS = {"type":"array","minItems":1,"maxItems":8,"items":{"type":"object","properties":{
@@ -110,6 +110,8 @@ WRITE_TOOLS=("create_file","make_directory","edit_file","edit_file_multi","ensur
 READ_TOOLS=("read_file","list_files")
 # Tool-call markup inside an argument value: the server misparsed the call (llama.cpp issue #33752).
 TOOL_MARKUP=re.compile(r"</(?:parameter|function)>|<(?:parameter|function)=")
+# A tool call written as text in the reply content, which the server did not parse as a call.
+TOOL_CALL_TEXT=re.compile(r"</?tool_call>")
 NO_PROGRESS_STEPS=12     # default for [limits] no_progress_steps; a warning comes 4 steps earlier
 SAME_ERROR_LIMIT=3
 SNAPSHOT_TOKENS=2000     # upper bound for the state kept across a compaction
@@ -515,10 +517,12 @@ def reject_reply(state, choice, body, output, finalize, limit, audit, misparsed=
     message=choice.get("message") or {}
     cut=choice.get("finish_reason")=="length"
     calls=message.get("tool_calls") or []
-    reason="cut_off" if cut else "tool_arguments_misparsed" if misparsed else "no_tool_call"
+    content=str(message.get("content") or "")
+    reason=("cut_off" if cut else "tool_arguments_misparsed" if misparsed
+            else "tool_call_text" if TOOL_CALL_TEXT.search(content) else "no_tool_call")
     row={"step":state["steps"]+1,"reason":reason,"finish_reason":choice.get("finish_reason"),"max_tokens":output,
          "usage":body.get("usage"),"timings":body.get("timings"),
-         "content":clip(str(message.get("content") or ""),400),
+         "content":clip(content,400),
          "tool_calls":clip(json.dumps(calls,ensure_ascii=False),400) if calls else None}
     if misparsed:
         row["misparsed"]=list(misparsed)
@@ -535,6 +539,9 @@ def reject_reply(state, choice, body, output, finalize, limit, audit, misparsed=
                 +", ".join(misparsed)+" took in another argument; an empty string value causes this), "
                 "so it was not run. Send the call again without empty string values. To delete text with "
                 "edit_file, keep a neighbouring line in both old and new so that new is not empty. ")
+    elif reason=="tool_call_text":
+        notice=("Harness notice: your last reply wrote a tool call as text (<tool_call>) instead of calling "
+                "the tool, so nothing ran. Call the tool directly; do not write <tool_call> tags. ")
     else:
         notice="Harness notice: your last reply contained no tool call and was not run. "
     notice+="Send exactly one complete tool call."
@@ -568,6 +575,21 @@ def finalize_refusal(files, state):
 
 
 SCALARS={"string":str,"integer":int,"boolean":bool}
+
+
+def coerce(value, spec):
+    """value with integer arguments written with thousands separators ("2,057") turned into ints,
+    nested ones (update_plan's step_status) included; everything else unchanged."""
+    if not isinstance(spec,dict):
+        number=separated_int(value) if spec=="integer" else None
+        return value if number is None else number
+    if spec["type"]!="array" or type(value) is not list:
+        return coerce(value,spec["type"])
+    items=spec["items"]
+    if items["type"]!="object":
+        return [coerce(item,items) for item in value]
+    return [{key:coerce(item[key],items["properties"].get(key,"string")) for key in item}
+            if type(item) is dict else item for item in value]
 
 
 def valid(value, spec):
@@ -674,6 +696,8 @@ def dispatch(name, args, files, research, state, checkpoint=None):
     supplied=set(args)
     if not set(required)<=supplied<=set(required|optional):
         raise ValueError("Unexpected or missing tool arguments")
+    # Integers written with thousands separators are accepted; the audit keeps what Qwen sent.
+    args={key:coerce(value,(required|optional)[key]) for key,value in args.items()}
     if not all(valid(value,(required|optional)[key]) for key,value in args.items()):
         raise ValueError("Wrong argument type")
     allowed_paths=state.get("write_paths")

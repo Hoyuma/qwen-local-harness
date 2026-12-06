@@ -47,6 +47,9 @@
   - Qwen には「切れた／呼び出しがなかったので、完全な呼び出しを 1 つ送ること」と履歴の末尾に伝えて、やり直させます（finalize では要約を 600 文字以内にするよう添えます）。
   - 2 回続くと `pause_reason: model_reply_invalid` で止まります。再開すると数え直します。進展のないステップとしても数えます。
   - 監査ログの `reason` は、切れた応答が `cut_off`、呼び出しのない応答が `no_tool_call`、引数が壊れた応答が `tool_arguments_misparsed` です。
+  - 本文に `<tool_call>` を文字で書いた応答（サーバーが呼び出しとして読まなかったもの）は `tool_call_text` とし、「タグを書かずに道具を直接呼ぶこと」と伝えます。
+  - 道具を渡さない呼び出し（`qwen_propose` の propose と repair）で応答に `<tool_call>` が入ったときは、注意を添えて 1 回だけやり直します。結果の `tool_call_text` に最初の応答（先頭 400 文字）を残し、やり直しでも残った分は欄から取り除いて `tool_call_text_removed` を付けます。
+- 整数の引数（read_file の start と count、find_text の offset、read_public の number、update_plan の step_status の step）は、`2,057` のような 3 桁区切りの文字列も受け付けます。監査ログには Qwen が送ったままの値を残します。assert_json_value の expected_json も、値全体が 3 桁区切りの整数なら数として比べます。
 - 引数の文字列に、道具の呼び出しの書式（`</parameter>`、`<parameter=`、`</function>`、`<function=`）が入っている応答も、同じように実行せずにやり直させます（`reason: tool_arguments_misparsed`）。
   - これは llama.cpp の不具合（[issue #33752](https://github.com/ggml-org/llama.cpp/issues/33752)）への備えです。Qwen が空の引数を 1 つの改行で書くと、サーバーが次の引数までを値として読み込み、あとの引数が消えます。空の引数が最後にあると、値が `""` ではなく書式の断片になることがあります。
   - 監査ログには、該当した引数の名前（`misparsed`）と、生の arguments（先頭 2,000 文字）を残します。

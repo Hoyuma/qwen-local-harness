@@ -66,6 +66,15 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+SEPARATED_INT=re.compile(r"-?\d{1,3}(?:,\d{3})+")
+
+
+def separated_int(text):
+    """The integer that a string such as "2,057" or "-1,000,000" writes with thousands separators,
+    else None. Only a whole value in groups of three counts, so "1,5" and "12,34" stay text."""
+    return int(text.replace(",","")) if isinstance(text,str) and SEPARATED_INT.fullmatch(text.strip()) else None
+
+
 def parse_json(data):
     def invalid_constant(value):
         raise ValueError("Invalid JSON constant: "+value)
@@ -334,7 +343,9 @@ class Files:
     def assert_json_value(self, path, key, expected_json):
         data=self.read_bytes(self.path(path))
         document=parse_json(data)
-        expected=parse_json(expected_json)
+        # Qwen may write a number with thousands separators ("2,057"), which is not JSON.
+        number=separated_int(expected_json)
+        expected=parse_json(expected_json) if number is None else number
         if not isinstance(document,dict) or key not in document:
             return {"passed":False,"path":path,"error":"Key missing from JSON object"}
         actual=document[key]

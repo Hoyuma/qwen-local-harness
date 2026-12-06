@@ -3,6 +3,7 @@ import argparse
 import json
 import ipaddress
 import os
+import re
 import sys
 import time
 from pathlib import Path
@@ -27,6 +28,11 @@ SCHEMA = {
     "required": list(FIELDS),
     "additionalProperties": False,
 }
+# A tool call written as text. These requests pass no tools, but a model may still write one.
+TOOL_CALL_TEXT = re.compile(r"</?tool_call>")
+TOOL_CALL_BLOCK = re.compile(r"<tool_call>.*?(?:</tool_call>|$)|</tool_call>", re.S)
+TOOL_CALL_NOTICE = ("Your last reply wrote a <tool_call>. No tools are available here. "
+                    "Reply with the JSON object only, without <tool_call> tags.")
 
 
 def open_request(path, payload=None, timeout=15):
@@ -56,7 +62,11 @@ def validate(content):
     return obj
 
 
-def infer(messages, model, context, effort, budget, timeout, *, seed=42, temperature=0.0, cache_prompt=True):
+def infer(messages, model, context, effort, budget, timeout, *, seed=42, temperature=0.0, cache_prompt=True,
+          retry_tool_call=True):
+    """One structured reply. A reply containing <tool_call> text is asked for once more with a notice;
+    the result then records the first reply under "tool_call_text". If the second reply still has
+    such text, it is removed from the fields and "tool_call_text_removed" is set."""
     kwargs = {"reasoning_effort": effort, "enable_thinking": effort != "off"}
     conversation = {"messages": messages, "chat_template_kwargs": kwargs}
     prompt = request("/apply-template", conversation)["prompt"]
@@ -106,10 +116,23 @@ def infer(messages, model, context, effort, budget, timeout, *, seed=42, tempera
     }
     if not completed_stream:
         return {**result, "status": "incomplete_stream"}
+    text = "".join(content)
+    if TOOL_CALL_TEXT.search(text) and retry_tool_call:
+        again = infer(messages + [{"role": "user", "content": TOOL_CALL_NOTICE}], model, context, effort,
+                      budget, timeout, seed=seed, temperature=temperature, cache_prompt=cache_prompt,
+                      retry_tool_call=False)
+        first = {**result, "finish": finish, "content": text[:400]}
+        return {**again, "tool_call_text": first}
     if finish != "stop":
         return {**result, "status": "length" if finish == "length" else "unexpected_stop"}
     try:
-        return {**result, "status": "proposal", "result": validate("".join(content))}
+        obj = validate(text)
+        if TOOL_CALL_TEXT.search(text):
+            obj = {key: TOOL_CALL_BLOCK.sub("", value).strip() for key, value in obj.items()}
+            result["tool_call_text_removed"] = True
+            if not all(obj.values()):
+                raise ValueError("only tool-call text in a field")
+        return {**result, "status": "proposal", "result": obj}
     except ValueError as error:
         return {**result, "status": "invalid_output", "error": str(error)}
 
