@@ -284,6 +284,17 @@ def model_name(cfg, params):
     return model.get("hf") or Path(model["gguf"]).name
 
 
+def same_model(cfg, params, alias):
+    """Whether /props model_alias is the profile's model. With -hf it is the repo:quant string; with -m
+    llama.cpp reports the file path as the server spelled it (a full Windows path in b13016), so a
+    gguf model is compared by file name, ignoring case and the kind of slash."""
+    model = cfg["models"][params["model"]]
+    if "hf" in model:
+        return alias == model["hf"]
+    name = str(alias or "").replace("\\", "/").rsplit("/", 1)[-1]
+    return name.lower() == Path(model["gguf"]).name.lower()
+
+
 # --- process control -----------------------------------------------------------------------
 
 def launch(cfg, params):
@@ -308,7 +319,7 @@ def launch(cfg, params):
             mismatch = []
             if applied["n_ctx"] != params["ctx"]:
                 mismatch.append(f"n_ctx {applied['n_ctx']} != {params['ctx']}")
-            if applied["model"] != model_name(cfg, params):
+            if not same_model(cfg, params, applied["model"]):
                 mismatch.append(f"model {applied['model']} != {model_name(cfg, params)}")
             if mismatch:
                 failure = "applied values differ: " + "; ".join(mismatch)
@@ -516,7 +527,7 @@ def adopt(cfg, pid, profile, reason, actor="operator"):
         return {"status": "not_running", "pid": pid}
     params = resolve(cfg, profile, None)
     applied = props(cfg)
-    if applied["n_ctx"] != params["ctx"] or applied["model"] != model_name(cfg, params):
+    if applied["n_ctx"] != params["ctx"] or not same_model(cfg, params, applied["model"]):
         return {"status": "profile_mismatch", "props": applied, "profile": params}
     state = record_state(cfg, params, {"process": process, "props": applied}, actor, adopted=True)
     result = {"status": "adopted", "profile": profile, "process": process, "props": applied}

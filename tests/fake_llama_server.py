@@ -20,7 +20,8 @@ def option(name, default=None):
 
 CTX = int(option("-c", "4096"))
 BATCH = int(option("-b", "2048"))
-MODEL = option("-hf") or os.path.basename(option("-m", "model.gguf"))
+# Like llama.cpp b13016: -m reports the path as given (a full path), not the file name.
+MODEL = option("-hf") or option("-m", "model.gguf")
 READY_AT = time.monotonic() + float(os.environ.get("FAKE_STARTUP_SECONDS", "0.3"))
 if CTX > int(os.environ.get("FAKE_MAX_CTX", "1000000")):
     time.sleep(0.2)

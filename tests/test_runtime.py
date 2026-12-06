@@ -166,6 +166,17 @@ class RuntimeTests(RuntimeFixture):
         event = self.events()[-1]
         self.assertEqual((event["name"], event["actor"], event["reason"]), ("start", "claude", "begin work"))
 
+    def test_gguf_model_reported_as_a_full_path_is_accepted(self):
+        # llama.cpp reports -m as the full path (b13016); a profile names the same file.
+        gguf = str(self.root / "models" / "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")
+        self.cfg["models"]["ud"] = {"gguf": gguf.replace("\\", "/")}
+        self.cfg["profiles"]["standard"]["model"] = "ud"
+        started = self.start_standard()
+        self.assertEqual(started["props"]["model"], gguf.replace("\\", "/"))
+        self.assertTrue(runtime.same_model(self.cfg, runtime.resolve(self.cfg, "standard", None), gguf))
+        self.assertFalse(runtime.same_model(self.cfg, runtime.resolve(self.cfg, "standard", None),
+                                            gguf.replace("UD-IQ4_XS", "Q4_K_M")))
+
     def test_claude_is_limited_to_the_project_allowance(self):
         self.assertEqual(runtime.start(self.cfg, self.allowed, "huge", None, "x", "claude")["status"],
                          "needs_operator_approval")
@@ -269,10 +280,21 @@ class RuntimeTests(RuntimeFixture):
         example = Path(__file__).parents[1] / "examples" / "qwen-runtime.example.toml"
         cfg = runtime.load(example)
         command = runtime.argv(cfg, runtime.resolve(cfg, "standard", None))
-        for flag, value in (("-c", "16384"), ("-b", "1024"), ("-ub", "1024"), ("--n-cpu-moe", "36"), ("-np", "1"),
-                            ("--port", "8081")):
+        for flag, value in (("-c", "16384"), ("-b", "2048"), ("-ub", "2048"), ("--n-cpu-moe", "35"), ("-np", "1"),
+                            ("--port", "8081"), ("--cache-ram", "2048"),
+                            ("-m", "C:/LLM/Qwen4/models/unsloth/UD-IQ4_XS/Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf")):
             self.assertEqual(command[command.index(flag) + 1], value)
+            self.assertEqual(command.count(flag), 1, flag)
         self.assertIn("--no-mmproj", command)
+        self.assertTrue(command[0].endswith("cuda-b13016/llama-server.exe"))
+        # The alias b13016 reports for -m is the full path, with backslashes on Windows.
+        alias = r"C:\LLM\Qwen4\models\unsloth\UD-IQ4_XS\Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf"
+        params = runtime.resolve(cfg, "standard", None)
+        self.assertTrue(runtime.same_model(cfg, params, alias))
+        self.assertFalse(runtime.same_model(cfg, params, "ggml-org/Qwen4-35B-A3B-GGUF:Q4_K_M"))
+        self.assertEqual(set(cfg["models"]), {"ud_iq4xs"})
+        self.assertEqual({name: profile["model"] for name, profile in cfg["profiles"].items()},
+                         {"standard": "ud_iq4xs", "long": "ud_iq4xs"})
 
     def test_mcp_tools_run_as_jobs(self):
         env = {**os.environ, "QWEN_RUNTIME_CONFIG": str(self.config), "QWEN_PROJECT_CONFIG": str(self.project),

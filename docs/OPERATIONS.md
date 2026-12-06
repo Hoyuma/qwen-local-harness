@@ -260,10 +260,10 @@ Claude が自分で選べる範囲は、プロジェクト設定 `qwen-project.t
 ```toml
 [runtime]
 allowed_profiles = ["standard", "long"]
-ranges = { ctx = [4096, 32768], batch = [256, 2048], ubatch = [128, 1024] }
+ranges = { ctx = [4096, 32768], batch = [256, 2048], ubatch = [128, 2048] }
 ```
 
-範囲外の値、許可されていないプロファイル、新しいモデルは `needs_operator_approval` を返します。人は CLI で同じ操作を実行できます（監査ログの actor は `operator`）。
+範囲外の値、許可されていないプロファイル、新しいモデルは `needs_operator_approval` を返します。モデルが `/props` の値と一致するかは、`hf` なら文字列のまま、`gguf` なら（llama.cpp がパスで報告するので）ファイル名で、大文字小文字と区切り文字を無視して比べます。人は CLI で同じ操作を実行できます（監査ログの actor は `operator`）。
 
 | 道具 | 内容 |
 |---|---|
