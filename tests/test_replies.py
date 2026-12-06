@@ -8,6 +8,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -206,6 +207,114 @@ class FinalizeRequestTests(ReplyHarness):
                     patch.object(agent, "open_request", side_effect=AssertionError("sent")):
                 with self.assertRaisesRegex(ValueError, "exceeds the model window"):
                     agent.cli(self.base() + ["--resume", "--finalize", "--steps", "1"])
+
+
+SWALLOWED = "</parameter>\n<parameter=final_newline>\ntrue"  # an empty value that took in the next argument
+GARBAGE_LAST = "</parameter>\n</function>"  # an empty last argument the server did not parse as ""
+
+
+def call_with(arguments):
+    return {"id": "x", "type": "function", "function": {"name": "edit_file", "arguments": arguments}}
+
+
+class MisparsedDetectionTests(unittest.TestCase):
+    """llama.cpp issue #33752: the Qwen tool-call parser can swallow the argument after an empty one."""
+
+    def test_markup_in_a_string_argument_is_reported_by_name(self):
+        for value in (SWALLOWED, GARBAGE_LAST, "x\n</function>", "<function=edit_file>", "a<parameter=b>"):
+            with self.subTest(value=value):
+                self.assertEqual(agent.misparsed_arguments(call("edit_file", {"new": value, "old": "a"})), ["new"])
+        both = call("edit_file", {"old": SWALLOWED, "new": GARBAGE_LAST, "path": "a"})
+        self.assertEqual(agent.misparsed_arguments(both), ["new", "old"])
+
+    def test_ordinary_values_are_not_reported(self):
+        clean = {"path": "a.txt", "old": "<parameters> a < b </param>", "new": "<p>function</p>",
+                 "count": 3, "final_newline": True, "empty": ""}
+        self.assertEqual(agent.misparsed_arguments(call("edit_file", clean)), [])
+
+    def test_arguments_that_are_not_a_json_object_are_left_to_dispatch(self):
+        for raw in ("{not json", "[\"</parameter>\"]", "\"</parameter>\"", None):
+            with self.subTest(raw=raw):
+                self.assertEqual(agent.misparsed_arguments(call_with(raw)), [])
+        self.assertEqual(agent.misparsed_arguments({"id": "x"}), [])
+
+
+class MisparsedReplyTests(ReplyHarness):
+    def garbled_edit(self, new=GARBAGE_LAST):
+        return ("edit_file", {"path": "data/item01.json",
+                              "expected_sha256": agent.digest((self.workspace / "data" / "item01.json").read_bytes()),
+                              "old": '"qty": 1', "new": new})
+
+    def test_misparsed_edit_is_not_run_and_qwen_is_told_how_to_delete(self):
+        before = (self.workspace / "data" / "item01.json").read_bytes()
+        result = self.start([read(1), self.garbled_edit(), read(2)], steps=3)
+        self.assertNotIn("halted", result)
+        self.assertEqual((self.workspace / "data" / "item01.json").read_bytes(), before)
+        self.assertEqual(self.events("edit_file"), [])
+        state = self.saved()
+        self.assertEqual(state["steps"], 3)
+        self.assertEqual(state["invalid_replies"], 0)
+        self.assertEqual(state.get("changes", []), [])
+        row = self.events("model_reply_rejected")[0]["result"]
+        self.assertEqual(row["reason"], "tool_arguments_misparsed")
+        self.assertEqual(row["misparsed"], ["new"])
+        self.assertEqual(row["step"], 2)
+        self.assertIn("</function>", row["arguments"])
+        notices = [m["content"] for m in state["history"] if m["role"] == "user"]
+        self.assertEqual(len(notices), 1)
+        self.assertIn("parsed the arguments of your last tool call incorrectly (new took in", notices[0])
+        self.assertIn("so that new is not empty", notices[0])
+        self.assertTrue(notices[0].endswith("Send exactly one complete tool call."))
+        # The garbled call is not kept, and each prompt still extends the previous one.
+        self.assertFalse(any("</function>" in json.dumps(m) for m in state["history"] if m["role"] == "assistant"))
+        sent = self.script.sent
+        for previous, current in zip(sent, sent[1:]):
+            self.assertEqual(current[:len(previous)], previous)
+
+    def test_swallowed_optional_argument_does_not_run_with_a_garbage_value(self):
+        # assert_text(expected="", final_newline=true): final_newline is optional, so dispatch alone would run it.
+        garbled = ("assert_text", {"path": "data/item01.json", "expected": SWALLOWED})
+        self.start([read(1), garbled, read(2)], steps=3)
+        self.assertEqual(self.events("assert_text"), [])
+        self.assertEqual(self.events("model_reply_rejected")[0]["result"]["misparsed"], ["expected"])
+
+    def test_two_misparsed_replies_in_a_row_pause_with_model_reply_invalid(self):
+        self.start([read(1), self.garbled_edit(), self.garbled_edit(SWALLOWED), read(2)], steps=4)
+        state = self.saved()
+        self.assertEqual(state["pause_reason"], "model_reply_invalid")
+        self.assertEqual(state["steps"], 3)
+        self.assertEqual([e["result"]["reason"] for e in self.events("model_reply_rejected")],
+                         ["tool_arguments_misparsed"] * 2)
+
+    def test_other_rejections_record_their_reason(self):
+        self.start([read(1), CUT, read(2), TALK, read(2)], steps=5)
+        self.assertEqual([e["result"]["reason"] for e in self.events("model_reply_rejected")],
+                         ["cut_off", "no_tool_call"])
+
+    def test_a_missing_required_argument_without_markup_keeps_the_dispatch_error(self):
+        lost = ("edit_file", {"path": "data/item01.json", "old": '"qty": 1', "new": '"qty": 2'})
+        self.start([read(1), lost], steps=2)
+        self.assertEqual(self.events("model_reply_rejected"), [])
+        self.assertEqual(self.events("edit_file")[0]["result"], {"error": "Unexpected or missing tool arguments"})
+
+
+class ReviewedCommandPathTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.files = agent.Files(Path(scratch.name))
+
+    def test_python_version_needs_no_path(self):
+        for args in ({"profile": "python_version"}, {"profile": "python_version", "path": ""}):
+            with self.subTest(args=args):
+                result = agent.dispatch("run_reviewed_command", args, self.files, None, {})
+                self.assertTrue(result["passed"], result)
+        schema = {tool["function"]["name"]: tool["function"]["parameters"] for tool in agent.schema(False, False)}
+        self.assertEqual(schema["run_reviewed_command"]["required"], ["profile"])
+
+    def test_json_validate_still_requires_a_json_path(self):
+        with self.assertRaises(ValueError):
+            agent.dispatch("run_reviewed_command", {"profile": "json_validate"}, self.files, None, {})
 
 
 class GateNoteTests(ReplyHarness):

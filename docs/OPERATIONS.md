@@ -9,7 +9,7 @@
 | 作業を開始・再開・確認 | MCP `run_workspace_task(task, steps)`、`resume_workspace_task(task_id, steps, finalize)`、`workspace_task_status(task_id)`。操作する呼び出しの既定は3ステップ |
 | ファイルを扱う | Qwenの `list_files`、`read_file`、`find_text`、`create_file`、`make_directory`、`edit_file`、`ensure_final_newline`、`list_changes` |
 | ファイルの検査 | Qwenの `check_file` はJSON・Python構文・SHA-256。`assert_text` と `assert_json_value` は独立条件にも指定可能 |
-| 固定コマンド | Qwenの `run_reviewed_command` は `python_version` と `json_validate`。引数は定義済み項目だけ |
+| 固定コマンド | Qwenの `run_reviewed_command` は `python_version`（path なし）と `json_validate`。引数は定義済み項目だけ |
 | Gitの確認 | `--allow-git-review` で `git_review` を有効化。状態、ステージ済み・未ステージ差分の照会 |
 | 公開Issueを調べる | `--allow-public-search` で `search_public` と `read_public` を有効化。公開Playwright Python Issueの検索とヒット済み番号の取得。固定シナリオを試すMCPは `verify_research_fixture` |
 | Playwright | MCP `verify_browser_fixture`。外部通信を止めた専用HTMLで表示の読み取り、ボタンクリック、動的な値の提出を試す |
@@ -43,6 +43,12 @@
   - 監査ログに `model_reply_rejected` として、`finish_reason`、`usage`、`timings`、出力上限、本文と呼び出しの先頭 400 文字を残します。
   - Qwen には「切れた／呼び出しがなかったので、完全な呼び出しを 1 つ送ること」と履歴の末尾に伝えて、やり直させます（finalize では要約を 600 文字以内にするよう添えます）。
   - 2 回続くと `pause_reason: model_reply_invalid` で止まります。再開すると数え直します。進展のないステップとしても数えます。
+  - 監査ログの `reason` は、切れた応答が `cut_off`、呼び出しのない応答が `no_tool_call`、引数が壊れた応答が `tool_arguments_misparsed` です。
+- 引数の文字列に、道具の呼び出しの書式（`</parameter>`、`<parameter=`、`</function>`、`<function=`）が入っている応答も、同じように実行せずにやり直させます（`reason: tool_arguments_misparsed`）。
+  - これは llama.cpp の不具合（[issue #33752](https://github.com/ggml-org/llama.cpp/issues/33752)）への備えです。Qwen が空の引数を 1 つの改行で書くと、サーバーが次の引数までを値として読み込み、あとの引数が消えます。空の引数が最後にあると、値が `""` ではなく書式の断片になることがあります。
+  - 監査ログには、該当した引数の名前（`misparsed`）と、生の arguments（先頭 2,000 文字）を残します。
+  - Qwen には「空の文字列を送らないこと。edit_file で削除するときは、前後の 1 行を old と new の両方に含め、new を空にしないこと」と伝えます。指示文と edit_file の説明にも同じことを書いてあります。`run_reviewed_command` の python_version は、path を省略して呼べます。
+  - 副作用：これらの書式を中身に含むファイル（llama.cpp のパーサーやそのテストなど）は、Qwen が編集できません。この検出は設定では切れません。
 - finalize でも道具の一覧は変えません（プロンプトのキャッシュを生かすため）。`finish_task` 以外の呼び出しはエラーとして返します。指示文で要約を 600 文字以内に求めます。テストの結果は、先頭のメッセージには埋め込まず、ゲートの実行後に履歴の末尾へ追記します（`Test outcome (harness record ...)`、manual では `Operator outcome`）。そのため、ゲートの前後でプロンプトの先頭がそろい、キャッシュが効きます。圧縮のスナップショットには、最新の結果を載せます。reject したときのレビューの理由も、次の実行の初めに、テストの結果のあとへ 1 回だけ追記します（`Reviewer feedback on the previous candidate (harness record; ...)`）。approve しても消さないので、reject と approve の前後でもプロンプトの先頭は変わりません。スナップショットには、最後のレビューが reject のときだけ、その理由を載せます。
 
 <a id="demo-approval"></a>
