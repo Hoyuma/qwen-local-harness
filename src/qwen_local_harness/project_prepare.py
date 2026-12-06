@@ -382,7 +382,11 @@ def remove(parent, reason, actor):
     def writable(function, path, _):
         os.chmod(path, 0o700)
         function(path)
-    shutil.rmtree(parent, onexc=writable)
+    # onexc is Python 3.12+; requires-python is 3.11, where onerror passes the same first two arguments.
+    if sys.version_info >= (3, 12):
+        shutil.rmtree(parent, onexc=writable)
+    else:
+        shutil.rmtree(parent, onerror=writable)
     return {"status": "removed", "parent": str(parent), "reason": reason.strip()}
 
 
