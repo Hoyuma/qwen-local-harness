@@ -146,6 +146,22 @@ self_test_timeout_seconds = 120   # run_tests の時間の上限（gate の time
 
 停止したタスクは `--verify` 以外を受け付けません。`--verify` も、停止したタスクでは `passed` と `auto_gate_passed` を false にします（承認の後に保護したテストを変えた場合など）。人が原因を確認し、必要なら新しいタスクで始め直します。
 
+### 書き込み先のパターン（write.patterns）
+
+```toml
+[write]
+paths = ["src/app/config.py"]        # 完全一致（パターンがあれば空でも構いません）
+patterns = ["src/app/**/*.py"]       # glob で 0〜32。* と ? は 1 つのフォルダーの中、** はフォルダーをまたぐ
+max_pattern_files = 50               # パターンに一致してよいファイルの数（1〜500、既定 50）
+```
+
+- パターンに一致するファイルにも書けます（新しいファイルを作ることもできます）。ただし、保護するファイル（gate.protected に一致するもの）は、パターンに一致しても書けません。
+- パターンには、ワイルドカードを 1 つ以上含めてください。`..`、絶対パス、`\` は拒否します。ワイルドカードのないファイルは write.paths に書きます。
+- テストとレビューの対象となる版（snapshot）は、write.paths のファイルに、その時点でパターンに一致するすべてのファイルを加えて作ります。パターンでファイルを作ったり消したりすると、版が変わるので、テストとレビューをやり直します。
+- レビューの差分には、パターンに一致するファイルの変更も入ります。作業の開始時にあったファイルが消えた場合も入ります。範囲外の変更の検出は、write.paths とパターンを合わせて判断します。
+- 一致するファイルが max_pattern_files に達すると、Qwen は新しいファイルを作れません（既存のファイルは直せます）。ほかの手段で上限を超えたら、`halted: needs_operator_config`（`detail: pattern_limit`）で止めます。project_prepare の 2 回目も、上限を超えていれば `needs_operator_config` を返します。
+- パターンがあるタスクは、`[agent] mode` を決めていなければ deliberate で始めます。Qwen には、書き込み先とパターンを、最初のメッセージで一度だけ伝えます。
+
 ### 流れ（auto-until-pr / full-auto）
 
 1. `run_workspace_task` → Qwenが編集し `request_behavior` を呼ぶと `pause_reason: gate_requested` で止まる
@@ -166,6 +182,41 @@ self_test_timeout_seconds = 120   # run_tests の時間の上限（gate の time
 Claude Code では設定ファイルを `permissions.deny`（例：`Edit(//C:/path/qwen-project.toml)`、`Write(...)`）で保護してください（生成機能は段階5）。
 
 <a id="jobs"></a>
+<a id="project-prepare"></a>
+## プロジェクトの準備（project_prepare）
+
+1 つのプロジェクトに 1 つの親フォルダーを使います。親フォルダーは、どのリポジトリの中でもない場所に置きます。
+
+```
+<親フォルダー>\
+  qwen-project.toml         人が書く（有効な設定はこれだけ）
+  qwen-project.draft.toml   1 回目が作る下書き（読み込まれない）
+  repo\                     クローン（専用ブランチ）。委譲するワークスペース
+  sessions\                 チェックポイント、監査ログ、ジョブ、ベースラインのログ
+  prepare.json              1 回目の記録（クローン元、base、ブランチ、分岐点、推定したテスト）
+  prepared.json             2 回目の記録（準備ができた状態）
+```
+
+- **1 回目**（親フォルダーが空か、まだないとき）：`project_prepare(parent, source, base, name)`。
+  - source はローカルのリポジトリのパスだけを受け付けます。URL は拒否します。クローン元には何も書きません。
+  - `git clone --no-hardlinks` で `repo\` にクローンし、`qwen/<name>-<yyyymmdd>` のブランチを base から作ります。同じ名前のブランチがクローン元にあれば拒否します。main、master、base そのものでは作業しません。
+  - テストの仕組みは、ファイルだけを見て推定します（何も実行しません）。pytest、unittest、npm、不明の 4 通りです。
+  - 下書きを書いて `needs_operator_config` を返します。下書きには、推定したテストの命令、保護するパスの既定、空の write.paths、autonomy = "manual" が入ります。保護するパスの既定には、テストのフォルダー、pyproject.toml、package.json などが含まれます。
+- **人の作業**：下書きを読んで直し、`qwen-project.toml` として保存して、`draft = true` の行を消します。gate.command は repo\ で一度実行し、通ることを確かめてから採用します。このファイルは Claude と Qwen に変更させません（下の「設定ファイルを Claude Code から保護する」）。
+- **2 回目**（同じ parent で呼ぶ）：次を確かめ、すべて満たせば `prepared.json` を書いて `ready` を返します。満たさないときは、理由を付けて拒否します。
+  - 設定：読めること、schema が 1 であること、draft でないこと、今の検査をすべて通ること。`[project]` を書いた場合は、name、source、base が 1 回目の記録と同じであること。
+  - クローン：専用ブランチにいること（`wrong_branch`）、未コミットの変更がないこと（`uncommitted_changes`。テストが残すキャッシュは除きます）、1 回目の分岐点を含むこと（`fork_point_mismatch`）。
+  - write.paths：repo\ の中の相対パスで、`..` とリンクを含まず、フォルダーがあること。
+  - protected：一致するファイルが 1 つ以上あること。
+  - gate.command：実行できること。manual でも、ベースラインのために必要です。
+  - ベースラインのテスト：変更前の状態で合格すること（`baseline_failed`）。失敗を許す設定はありません。ログは `sessions\baseline-*.log` に残します。
+  - qwen-runtime.toml（`QWEN_RUNTIME_CONFIG` があるとき）：読めること、allowed_profiles が実在するプロファイルであること。
+- 同じ状態でもう一度呼ぶと、テストを回さずに同じ記録を返します（`reused`）。設定やクローンが変わっていれば、確かめ直して記録を作り直します（`replaced: config_changed` など）。
+- **作業を始めるとき**：`QWEN_PROJECT_CONFIG` の隣に `prepared.json` があれば、`run_workspace_task` は始める前に、設定の sha256、ブランチ、保護するファイルが記録と同じかを確かめます。違えば `prepared_mismatch` を返して始めません。そのときは project_prepare をもう一度呼びます。
+- 片付け（人だけ）：`& $py -m qwen_local_harness.project_prepare --parent <親フォルダー> --remove --reason "..."`。prepare.json のあるフォルダーだけを消します。MCP からはできません。
+- MCP の `project_prepare` はジョブとして動きます（`wait_seconds` を過ぎたら `job_status`）。ジョブの記録は一時フォルダーの `qwen-local-harness\prepare` に置きます（`QWEN_PREPARE_JOBS` で変えられます）。人は CLI でも同じ操作ができます：`& $py -m qwen_local_harness.project_prepare --parent <親フォルダー> --source <リポジトリ> --base main --name <名前>`。
+- 設定ファイルの先頭には `schema = 1` を書いてください。書いていないファイルも 1 として読みます。`write.patterns` の扱いは「自動関門」の節に書きました。
+
 ## 長い作業（ジョブ）と停止
 
 `run_workspace_task`、`resume_workspace_task`、`run_gate`、`submit_review` はすべて、MCP から切り離した別プロセス（ジョブ）で実行します。

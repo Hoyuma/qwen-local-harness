@@ -275,7 +275,7 @@ def refresh(path):
 # --- runner (executes inside the detached process) -----------------------------------------
 
 def run(path):
-    from . import agent, runtime
+    from . import agent, project_prepare, runtime
     path = Path(path)
     job = read_job(path)
     me = identity()
@@ -301,7 +301,8 @@ def run(path):
                 job.update(status="rejected", result={"status": "model_busy", "holder": holder})
                 return
             held.append(model_lock_path())
-        result = (runtime.cli if job.get("module") == "runtime" else agent.cli)(job["argv"])
+        modules = {"runtime": runtime.cli, "project_prepare": project_prepare.cli}
+        result = modules.get(job.get("module"), agent.cli)(job["argv"])
         job.update(status="finished", result=result)
     except SystemExit as exit_:
         job.update(status="failed", result={"status": "worker_error", "exit_code": exit_.code})

@@ -90,7 +90,7 @@ def view(job, include_diff=False):
     if status in ("rejected", "failed", "orphaned"):
         return {**base, "status": result.get("status", status), "job_status": status, **{
             key: value for key, value in result.items() if key != "status"}}
-    if job["kind"] in ("gate", "review") or job["kind"].startswith("runtime"):
+    if job["kind"] in ("gate", "review", "prepare") or job["kind"].startswith("runtime"):
         return {**base, "job_status": status, **result,
                 **({"stop": job["stop"]} if job.get("stop") else {})}
     state = Path(job["checkpoint"])

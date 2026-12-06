@@ -6,6 +6,7 @@ long-polls the same job and reports progress, and task_stop stops it.
 """
 import json
 import os
+import tempfile
 import time
 import uuid
 from pathlib import Path
@@ -14,6 +15,7 @@ from typing import Any
 import anyio
 from mcp.types import ToolAnnotations
 from . import jobs, project, runtime, tasks
+from . import project_prepare as preparation
 from .tasks import checkpoint_summary, last_action, progress, running_job  # noqa: F401 (moved)
 from .qwen_mcp import server
 from .workspace import atomic_write
@@ -102,6 +104,12 @@ async def execute(task_id, workspace, sessions, steps, wait_seconds, task=None, 
             argv.append("--allow-git-review")
         config=os.environ.get("QWEN_PROJECT_CONFIG")
         if config:
+            # A prepared parent folder (project_prepare) must still match its record.
+            try:
+                if refusal:=preparation.check_prepared(config,workspace):
+                    return refusal
+            except (OSError,ValueError,RuntimeError) as error:
+                return {"status":"prepared_mismatch","reason":"unreadable","error":str(error)}
             argv+=["--project-config",config]
         else:
             try:
@@ -203,6 +211,7 @@ def find_job(job_id):
         pass
     if os.environ.get("QWEN_RUNTIME_CONFIG"):
         folders.append(runtime.paths(runtime.load(os.environ["QWEN_RUNTIME_CONFIG"]))[2])
+    folders.append(prepare_folder())
     for folder in folders:
         for path in [*folder.glob(f"*/jobs/{job_id}.json"),*folder.glob(f"jobs/{job_id}.json")]:
             if path.resolve().is_relative_to(folder.resolve()):
@@ -249,6 +258,32 @@ async def workspace_task_status(task_id: str) -> dict[str, Any]:
     if busy:=running_job(sessions/task_id):
         summary["running_job_id"]=busy.get("job_id")
     return summary
+
+
+def prepare_folder():
+    """Where project_prepare jobs are recorded (the parent folder may not exist yet)."""
+    folder=Path(os.environ.get("QWEN_PREPARE_JOBS",Path(tempfile.gettempdir())/"qwen-local-harness"/"prepare"))
+    folder.mkdir(parents=True,exist_ok=True)
+    return folder
+
+
+@server.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
+async def project_prepare(parent: str, source: str | None = None, base: str | None = None,
+                          name: str | None = None, wait_seconds: int = 200) -> dict[str, Any]:
+    """Prepare a project folder for delegation. First call (new, empty parent; source is a local
+    repository path, base a branch or tag, name a-z0-9-): clones into parent/repo, creates the branch
+    qwen/<name>-<date>, writes qwen-project.draft.toml and returns needs_operator_config; a person then
+    saves qwen-project.toml. Second call (same parent): checks the settings, the clone and the fixed
+    tests (the baseline must pass) and returns ready with prepared.json. The source is never written.
+    Waits up to wait_seconds (0-230); otherwise returns a job_id for job_status."""
+    if not 0<=wait_seconds<=MAX_WAIT:
+        return {"status":"invalid_wait_seconds","max":MAX_WAIT}
+    argv=["--parent",parent,"--actor","claude"]
+    for flag,value in (("--source",source),("--base",base),("--name",name)):
+        if value is not None:
+            argv+=[flag,value]
+    _,path=jobs.start(prepare_folder(),"prepare",argv,uses_model=False,extra={"module":"project_prepare"})
+    return await wait(path,wait_seconds)
 
 
 def runtime_config():
