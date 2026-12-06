@@ -18,7 +18,7 @@
 | 失敗を見て修正する | MCP `verify_repair_fixture` は固定CPython算術。実プロジェクトではQwenの `request_behavior`、操作者のテスト・結果登録・再開 |
 | 自動関門 | MCP `run_gate(task_id)`、`submit_review(task_id, sha256, verdict, reasons, scope_checked)`。[自動関門](#auto-gate)を参照 |
 | 進行状態を記録 | Qwenの `update_plan` と `finish_task`、操作者の `--verify` と `--accept-behavior` |
-| 計画 | `update_plan(goal, steps, next, assumptions?, evidence?)`。goal は完了の条件（300 文字まで）、steps は `{text, status: todo|doing|done}` を 12 件まで、next は次の一手（200 文字まで）、assumptions は `{text, verified}` を 6 件まで、evidence は確かめた根拠を 6 件まで。全体は JSON で 1,600 文字（約 400 トークン）まで。最新の計画は `checkpoint.json` の `plan` に残り、圧縮のスナップショットに載る。`save_progress` の代わり（古いチェックポイントのメモは今までどおりスナップショットに出す） |
+| 計画 | `update_plan(next, goal?, steps?, step_status?, assumptions?, evidence?)`。goal は完了の条件（300 文字まで）、steps は `{text, status: todo|doing|done}` を 12 件まで、next は次の一手（200 文字まで）、assumptions は `{text, verified}` を 6 件まで、evidence は確かめた根拠を 6 件まで。最初の計画には goal と steps が要る。goal と steps を両方送ると計画全体を置き換え、それ以外は送った欄だけを置き換える（部分更新）。`step_status` は `{step: 番号, status}` で、番号のステップの状態だけを変える（steps と同時には送れない。範囲外の番号はエラーで、番号付きのステップを添える）。まとめた計画は JSON で 1,600 文字（約 400 トークン）まで。Qwen への結果は `status`（例 `done 1-6; doing 7; todo 8`）を含み、steps を送ったときだけ番号付きのステップを 1 回返す。監査ログの結果には、まとめた計画の `plan_sha256` が入る（Qwen の履歴には入れない）。最新の計画は `checkpoint.json` の `plan` に残り、圧縮のスナップショットには番号付きの行（`1 [done] …`）で載る。深刻な合図（reject、テストの失敗など。圧縮と deliberate の開始は除く）で見直しを求められているときは、next だけの更新は拒む（ステップの状態、steps、assumptions、evidence のどれかを変える）。`save_progress` の代わり（古いチェックポイントのメモは今までどおりスナップショットに出す） |
 
 未知のリポジトリは専用の作業コピーへ入れます。編集対象は `--write-path` またはMCPの `QWEN_AGENT_WRITE_PATHS` に相対パスで指定し、MCPの未指定時は読み取り専用です。CLIは `--read-only` か書き込み先を明示して使います。モデルが提案したコマンドは人が確認して、必要なテストだけを別のシェルで実行します。Playwrightの現行対象は固定フィクスチャ、検索の現行対象は指定された公開Issueです。
 

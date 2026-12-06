@@ -105,9 +105,9 @@ def apply(state, audit):
     audit("plan_review_required", {"signals": kinds, "step": state["steps"], "tier": state["tier"]})
     reasons = "; ".join(REASONS[kind] for kind in kinds)
     state["history"].append({"role": "user", "content":
-        f"Harness notice: {reasons}. Review your plan before continuing: call update_plan with the goal, "
-        "the steps and the next action revised for what you have learned. Other tools return an error "
-        "until then."})
+        f"Harness notice: {reasons}. Review your plan before continuing: call update_plan with what you "
+        "revise for what you have learned (steps, step_status, assumptions or evidence, and next). Other tools "
+        "return an error until then."})
     return None
 
 
