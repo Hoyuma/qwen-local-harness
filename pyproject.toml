@@ -19,3 +19,6 @@ qwen-local-propose = "qwen_local_harness.qwen_propose:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+"qwen_local_harness.console" = ["static/*"]

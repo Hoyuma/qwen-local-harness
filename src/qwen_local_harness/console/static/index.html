@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Qwen Local 操作画面</title>
+<link rel="stylesheet" href="/static/style.css">
+<script type="module" src="/static/app.js"></script>
+</head>
+<body>
+<header id="band">
+  <strong class="brand">Qwen Local</strong>
+  <span id="band-server" class="pill">サーバー：…</span>
+  <span id="band-owner" class="pill">GPU：…</span>
+  <span id="band-jobs" class="pill">実行中：…</span>
+  <span id="band-attention" class="pill">注意：…</span>
+  <a id="band-webui" target="_blank" rel="noopener noreferrer">Web UI</a>
+  <span id="band-webui-note" class="warn" hidden></span>
+  <span id="band-time" class="muted"></span>
+</header>
+<nav id="tabs">
+  <button data-view="overview">概要</button>
+  <button data-view="server">サーバー</button>
+  <button data-view="tasks">ジョブとタスク</button>
+  <button data-view="records">記録</button>
+  <button data-view="projects">プロジェクト</button>
+  <span class="muted readonly">見るだけ（C1）：この画面からは何も変えません</span>
+</nav>
+<main id="view"><p class="muted">読み込み中…</p></main>
+</body>
+</html>
