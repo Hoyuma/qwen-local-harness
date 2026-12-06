@@ -24,6 +24,9 @@ PLAN_STEPS = {"type":"array","minItems":1,"maxItems":12,"items":{"type":"object"
 PLAN_ASSUMPTIONS = {"type":"array","minItems":1,"maxItems":6,"items":{"type":"object","properties":{
     "text":{"type":"string"},"verified":{"type":"boolean"}},"required":["text","verified"],"additionalProperties":False}}
 PLAN_EVIDENCE = {"type":"array","minItems":1,"maxItems":6,"items":{"type":"string"}}
+PLAN_STEP_STATUS = {"type":"array","minItems":1,"maxItems":12,"items":{"type":"object","properties":{
+    "step":{"type":"integer"},"status":{"type":"string","enum":["todo","doing","done"]}},
+    "required":["step","status"],"additionalProperties":False}}
 PLAN_CHARS = 1600   # about 400 tokens for the whole plan
 TOOLS = {
     "list_files": ("List one directory.", {}, {"directory": "string"}),
@@ -60,11 +63,14 @@ TOOLS = {
                          {}, {}),
     "search_public": ("Search the public Playwright Python issue tracker.", {"query":"string"}, {}),
     "read_public": ("Read an issue number returned by search_public.", {"number":"integer"}, {}),
-    "update_plan": ("Record your plan: the goal (done condition), steps with status todo, doing or done, the next "
-                    "action, assumptions marked verified or not, and evidence you checked. Use exact file names and "
-                    "values; the latest plan is kept across context compaction. Send the whole plan each time.",
-                    {"goal":"string","steps":PLAN_STEPS,"next":"string"},
-                    {"assumptions":PLAN_ASSUMPTIONS,"evidence":PLAN_EVIDENCE}),
+    "update_plan": ("Record your plan: the goal (done condition), numbered steps with status todo, doing or done, "
+                    "the next action, assumptions marked verified or not, and evidence you checked. Use exact file "
+                    "names and values; the latest plan is kept across context compaction. The first plan needs goal "
+                    "and steps. Later, send next plus only what changed: step_status for steps whose status changed "
+                    "(by number), and assumptions or evidence if they changed; send goal or steps only to replace them.",
+                    {"next":"string"},
+                    {"goal":"string","steps":PLAN_STEPS,"step_status":PLAN_STEP_STATUS,
+                     "assumptions":PLAN_ASSUMPTIONS,"evidence":PLAN_EVIDENCE}),
     "finish_task": ("Return a concise final summary once the task is verified.", {"summary":"string"}, {}),
 }
 
@@ -88,7 +94,7 @@ INSTRUCTIONS = (
     "Read before editing. Check changed files and call finish_task only when verified. "
     "If required acceptance checks are supplied, finish_task runs them independently and can return exact failures. "
     "Use ensure_final_newline when the final newline is required. "
-    "Use one tool call per turn. Never send an empty string argument; omit optional arguments instead. Keep a short plan with update_plan and send it again when it changes. "
+    "Use one tool call per turn. Never send an empty string argument; omit optional arguments instead. Keep a short plan with update_plan; after the first plan, send only what changed."
     "The user objective persists across context compaction. Re-read needed source file sections."
 )
 KWARGS={"reasoning_effort":"off","enable_thinking":False}
@@ -306,6 +312,9 @@ def qwen_result(name, result):
     if name=="request_behavior" and isinstance(result,dict) and isinstance(result.get("manifest"),dict):
         result={("files" if key=="manifest" else key):(len(value) if key=="manifest" else value)
                 for key,value in result.items()}
+    if name=="update_plan" and isinstance(result,dict) and "plan_sha256" in result:
+        # The audit log keeps the merged plan's hash; Qwen has the status line instead.
+        result={key:value for key,value in result.items() if key!="plan_sha256"}
     return result
 
 
@@ -355,6 +364,19 @@ def sync_gate_notes(state):
     return added
 
 
+def plan_text(plan):
+    """The plan in the compaction snapshot: numbered steps, so step_status numbers stay visible."""
+    lines=["Current plan (from update_plan):","Goal: "+plan["goal"],
+           "Steps: "+" / ".join(f"{number} [{step['status']}] {step['text']}" for number,step in enumerate(plan["steps"],1)),
+           "Next: "+plan["next"]]
+    if plan.get("assumptions"):
+        lines.append("Assumptions: "+" ; ".join(("[verified] " if item["verified"] else "[unverified] ")+item["text"]
+                                                for item in plan["assumptions"]))
+    if plan.get("evidence"):
+        lines.append("Evidence: "+" ; ".join(plan["evidence"]))
+    return "\n".join(lines)
+
+
 def build_snapshot(state):
     """The state shown after a compaction, within SNAPSHOT_TOKENS: drop tool facts first,
     then shorten change summaries to 80 characters, then list paths only."""
@@ -362,7 +384,7 @@ def build_snapshot(state):
     # Older checkpoints may hold a save_progress note; the plan replaced it.
     note=["Saved progress note: "+state["note"]] if state.get("note") else []
     if state.get("plan"):
-        note.append("Current plan (from update_plan): "+json.dumps(state["plan"],ensure_ascii=False))
+        note.append(plan_text(state["plan"]))
     memory={key:state.get(key) for key in ("facts","files","issues","sources") if state.get(key)}
     facts=["Recent tool facts: "+json.dumps(memory,ensure_ascii=False)] if memory else []
     # The history that carried the test outcomes is dropped, so keep the latest one here.
@@ -564,9 +586,56 @@ def valid(value, spec):
                and all(valid(item[key],items["properties"][key]) for key in item) for item in value)
 
 
-def record_plan(state, plan):
-    """Validate and keep Qwen's plan. Text fields must be nonempty; the whole plan stays within
-    PLAN_CHARS characters of JSON."""
+PLAN_KEYS=("goal","assumptions","steps","next","evidence")
+
+
+def numbered_steps(steps, width=60):
+    return [f"{number} {step['text'][:width]}" for number,step in enumerate(steps,1)]
+
+
+def status_line(steps):
+    """'done 1-6; doing 7; todo 8': the step statuses by number, in ranges."""
+    parts=[]
+    for status in ("done","doing","todo"):
+        numbers=[number for number,step in enumerate(steps,1) if step["status"]==status]
+        ranges=[]
+        for number in numbers:
+            if ranges and ranges[-1][1]==number-1:
+                ranges[-1][1]=number
+            else:
+                ranges.append([number,number])
+        if ranges:
+            parts.append(status+" "+",".join(f"{a}-{b}" if a!=b else str(a) for a,b in ranges))
+    return "; ".join(parts)
+
+
+def merge_plan(previous, update):
+    """The plan after an update_plan call. goal and steps together replace the whole plan (as a
+    first plan must); otherwise the fields sent replace or, for step_status, change the previous plan."""
+    if "steps" in update and "step_status" in update:
+        raise ValueError("Send steps (to replace them) or step_status (to change statuses), not both")
+    if "goal" in update and "steps" in update:
+        return {key:update[key] for key in PLAN_KEYS if key in update}
+    if not previous:
+        raise ValueError("The first plan needs goal and steps")
+    plan=json.loads(json.dumps(previous))
+    for key in ("goal","steps","assumptions","evidence","next"):
+        if key in update:
+            plan[key]=update[key]
+    for change in update.get("step_status",[]):
+        if not 1<=change["step"]<=len(plan["steps"]):
+            raise ValueError(f"No step {change['step']}; the steps are: "+" / ".join(numbered_steps(plan["steps"],40)))
+        plan["steps"][change["step"]-1]["status"]=change["status"]
+    return plan
+
+
+def record_plan(state, update):
+    """Validate and keep Qwen's plan: a full plan or a partial update merged into the previous one.
+    Text fields must be nonempty and the merged plan stays within PLAN_CHARS characters of JSON.
+    After a serious review signal the update must change more than next (a review, not a renaming
+    of the next action); needs_guidance stays the limit on repeated signals."""
+    previous=state.get("plan")
+    plan=merge_plan(previous,update)
     texts=[plan["goal"],plan["next"],*(step["text"] for step in plan["steps"]),
            *(item["text"] for item in plan.get("assumptions",[])),*plan.get("evidence",[])]
     if any(not text.strip() for text in texts):
@@ -576,10 +645,19 @@ def record_plan(state, plan):
     size=len(json.dumps(plan,ensure_ascii=False))
     if size>PLAN_CHARS:
         raise ValueError(f"The plan has {size} characters; keep it within {PLAN_CHARS}")
-    state["plan"]={key:plan[key] for key in ("goal","assumptions","steps","next","evidence") if key in plan}
+    serious=[kind for kind in (state.get("plan_required") or {}).get("signals",[]) if kind not in tiers.BENIGN]
+    if serious and previous and {k:v for k,v in plan.items() if k!="next"}=={k:v for k,v in previous.items() if k!="next"}:
+        raise ValueError("The harness asked for a plan review ("+"; ".join(tiers.REASONS[kind] for kind in serious)+
+                         "): change more than next, e.g. step_status [{\"step\": 2, \"status\": \"doing\"}], "
+                         "steps, assumptions, or evidence [\"what the failure showed\"]")
+    state["plan"]=plan
     state["plan_updates"]=state.get("plan_updates",0)+1
-    return {"accepted":True,"plan_updates":state["plan_updates"],
-            "steps_left":sum(step["status"]!="done" for step in plan["steps"])}
+    result={"accepted":True,"plan_updates":state["plan_updates"],
+            "steps_left":sum(step["status"]!="done" for step in plan["steps"]),"status":status_line(plan["steps"])}
+    if "steps" in update:
+        result["steps"]=numbered_steps(plan["steps"])  # the numbers step_status uses, shown once
+    result["plan_sha256"]=digest(json.dumps(plan,sort_keys=True,ensure_ascii=False).encode("utf-8"))
+    return result
 
 
 def self_test_enabled(state):
