@@ -3,6 +3,7 @@
 import hashlib
 import json
 import secrets
+import socket
 import sqlite3
 import threading
 import time
@@ -192,7 +193,18 @@ class Service:
         self.server = uvicorn.Server(
             uvicorn.Config(app, host="127.0.0.1", port=self.port, access_log=False, log_level="warning")
         )
-        sock = self.server.config.bind_socket()
+        # On Windows SO_REUSEADDR can silently share a live listener across homes.
+        # Keep API keys and requests on the same service instance.
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock = socket.socket()
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                sock.bind(("127.0.0.1", self.port))
+            except OSError as exc:
+                sock.close()
+                raise SystemExit(f"Cannot bind Qwen Local API port {self.port}: {exc}") from exc
+        else:
+            sock = self.server.config.bind_socket()
         threading.Thread(target=self.server.run, kwargs={"sockets": [sock]}, daemon=True).start()
 
     def sql(self, query, *args):

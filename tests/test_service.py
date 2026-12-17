@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import socket
 import time
 from unittest.mock import patch
 
@@ -70,6 +71,15 @@ class GatewayTests(RuntimeFixture):
                 image["image_url"]["url"] = bad
                 self.assertEqual(post().json()["status"], "invalid_image")
             self.assertEqual(upstream.call_count, 3)
+
+    def test_reject_second_service_on_listening_port(self):
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            self.service.port = listener.getsockname()[1]
+            with self.assertRaises(SystemExit):
+                self.service.start()
 
     def test_desktop_lifecycle(self):
         with patch.object(runtime, "start", return_value={"status": "started"}) as start:
