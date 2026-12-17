@@ -94,11 +94,15 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         page.get_by_role("radio", name="long").click()
         page.get_by_text("詳細を編集（今回だけの上書き）").click()
         page.get_by_label("batch", exact=True).fill("512")
-        page.get_by_label("batch", exact=True).press("Tab")
+        # The preview should track edits without waiting for blur or another fetch.
         page.get_by_role("cell", name="512", exact=True).wait_for()
         page.get_by_role("radio", name="standard").click()
         page.get_by_label("変更理由").fill("browser smoke")
         page.get_by_text("いますぐ", exact=True).click()
+        page.get_by_text("起動内容を確認").click()
+        page.get_by_text("この内容で確定").wait_for()
+        page.get_by_label("変更理由").fill("updated browser smoke")
+        assert page.get_by_text("この内容で確定").count() == 0
         page.get_by_text("起動内容を確認").click()
         page.get_by_text("この内容で確定").click()
         page.get_by_text("受け付けました").wait_for()

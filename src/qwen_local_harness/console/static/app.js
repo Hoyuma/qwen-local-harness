@@ -464,7 +464,7 @@ const select = (name, choices, value) => {
 const clock = (seconds) => new Date(seconds * 1000).toLocaleTimeString("ja-JP", {hour:"2-digit", minute:"2-digit"});
 
 // --- model settings ------------------------------------------------------------------------------------
-const PURPOSE = {standard: "日常・開発", long: "長文 · 試験用", documents: "長い文書"};
+const PURPOSE = {standard: "日常・開発", long: "長い仕様書や原稿", documents: "複数文書の比較・要約"};
 const PARAMS = [["モデル", "model"], ["コンテキスト長", "ctx"], ["バッチ", "batch"], ["マイクロバッチ", "ubatch"],
   ["CPU 側の MoE 層", "n_cpu_moe"], ["並列数", "parallel"]];
 const CHANGE_STATUS = {waiting:"待機中", running:"適用中", reconfigured:"変更済み", started:"起動済み", stopped:"停止済み",
@@ -479,6 +479,22 @@ const kilo = (n) => n >= 1024 && n % 1024 === 0 ? (n / 1024) + "K" : String(n);
 async function settingsPanel() {
   const info = await control("runtime");
   const {changes, clients} = await control("list");
+  return settingsForm(info, changes, clients);
+}
+
+// Draft changes are local. Re-fetching server diagnostics on every click can
+// replace an input after the user has already started editing it.
+function settingsForm(info, changes, clients) {
+  let revision = 0;
+  function invalidate() {
+    revision++;
+    out.replaceChildren();
+  }
+  function redraw(selector) {
+    const next = settingsForm(info, changes, clients);
+    out.closest(".settings").replaceWith(next);
+    next.querySelector(selector)?.focus({preventScroll:true});
+  }
   const st = state.settings ||= {overrides: {}, when: "when_idle", reason: "", ttl: 10};
   const allowed = info.allowed_profiles || [];
   if (!allowed.includes(st.profile)) st.profile = allowed.includes(info.current?.profile) ? info.current.profile : allowed[0];
@@ -493,35 +509,43 @@ async function settingsPanel() {
       const ok = allowed.includes(name);
       return el("button", {type: "button", role: "radio", "aria-checked": String(st.profile === name),
         class: "profile" + (st.profile === name ? " chosen" : ""), disabled: !ok,
-        onclick: () => { st.profile = name; st.overrides = {}; render(); }},
+        onclick: () => { st.profile = name; st.overrides = {}; redraw('.profile.chosen'); }},
         el("strong", {}, name, "　·　", kilo(p.ctx)), info.current?.profile === name ? el("span", {class: "tag ok"}, "適用中") : null,
         el("small", {}, ok ? (PURPOSE[name] || `batch ${p.batch} / ubatch ${p.ubatch}`) : "ポリシーで未許可"));
     }));
 
-  const diff = table([["項目", ([label, key]) => el("span", {}, label, "　", el("code", {}, key))],
+  const makeDiff = () => table([["項目", ([label, key]) => el("span", {}, label, "　", el("code", {}, key))],
     [current ? `現在 / ${info.current.profile}` : "現在（停止中）", ([, key]) => current ? current[key] : "—"],
     [`変更後 / ${st.profile || "—"}`, ([, key]) => el("span", {class: changed(key) ? "changed" : ""}, text(proposal()[key]))]], PARAMS);
 
+  let diff = makeDiff();
   const ranges = info.allowed_ranges || {};
   const editor = el("details", {open: Object.keys(st.overrides).length > 0 || undefined},
     el("summary", {}, "詳細を編集（今回だけの上書き）"),
     Object.keys(ranges).length ? el("div", {class: "overrides"}, Object.entries(ranges).map(([key, [low, high]]) => {
       const input = el("input", {type: "number", min: low, max: high, step: 1, "aria-label": key,
         placeholder: String(info.profiles[st.profile]?.[key] ?? ""), value: st.overrides[key] ?? ""});
-      input.onchange = () => {
+      input.oninput = () => {
+        invalidate();
         const value = input.value === "" ? null : Number(input.value);
+        if (!input.validity.valid) { out.textContent = `${key} は ${low}〜${high} の整数です`; return; }
         if (value === null) delete st.overrides[key];
         else if (Number.isInteger(value) && value >= low && value <= high) st.overrides[key] = value;
         else { out.textContent = `${key} は ${low}〜${high} の整数です`; return; }
-        render();
+        const next = makeDiff();
+        diff.replaceWith(next);
+        diff = next;
+        const notice = makeBanner();
+        banner.replaceWith(notice);
+        banner = notice;
       };
       return el("label", {}, el("span", {}, key), input, el("small", {class: "muted"}, `${low}〜${high}`));
-    }), action("上書きを消す", out, async () => { st.overrides = {}; render(); }))
+    }), action("上書きを消す", out, async () => { st.overrides = {}; redraw("summary"); }))
       : el("p", {class: "muted small"}, "ポリシーで上書きを許可した値がありません（[runtime] の ranges）。"));
 
   const rate = info.rate_limit || {};
   const wait = rate.retry_after_seconds || 0;
-  const banner = !allowed.length ? el("div", {class: "note bad"}, "ポリシーで許可された起動設定がありません。--policy の [runtime] allowed_profiles を確認してください。")
+  const makeBanner = () => !allowed.length ? el("div", {class: "note bad"}, "ポリシーで許可された起動設定がありません。--policy の [runtime] allowed_profiles を確認してください。")
     : !info.running ? el("div", {class: "note info"}, el("strong", {}, "停止中"), "　適用するとモデルを起動します。")
     : same() ? el("div", {class: "note ok"}, el("strong", {}, "現在と同じ設定"), "　再起動しません。")
     : el("div", {class: "note warn"}, el("strong", {}, "再起動が必要"), info.busy ? "　開発やチャットがモデルを使用中です。" : "　いまは使用中の処理はありません。",
@@ -529,21 +553,25 @@ async function settingsPanel() {
           st.when === "checkpoint" ? "実行中の開発ジョブを区切りで一時停止してから変更します。再開は手動です。" :
           "いますぐ変更します。使用中なら拒否されます。");
 
+  let banner = makeBanner();
   const timing = el("div", {class: "choices", role: "radiogroup", "aria-label": "変更の時機"},
     [["now", "いますぐ"], ["when_idle", "空き次第（予約）"], ["checkpoint", "区切りで止めて変更"]].map(([value, label]) =>
       el("label", {}, el("input", {type: "radio", name: "when", value, checked: st.when === value || undefined,
-        onchange: () => { st.when = value; render(); }}), label)),
+        onchange: () => { st.when = value; redraw("input[name=when]:checked"); }}), label)),
     st.when === "when_idle" && el("label", {}, "期限 ", el("input", {type: "number", min: 1, max: 60, value: st.ttl, size: 3,
-      "aria-label": "予約の期限（分）", onchange: (e) => { st.ttl = Math.min(60, Math.max(1, Number(e.target.value) || 10)); }}), " 分"));
+      "aria-label": "予約の期限（分）", oninput: (e) => { invalidate(); st.ttl = Math.min(60, Math.max(1, Number(e.target.value) || 10)); }}), " 分"));
   const reason = el("input", {placeholder: "変更理由（記録に残ります。秘密は書かないでください）", "aria-label": "変更理由",
-    value: st.reason, class: "wide", oninput: (e) => { st.reason = e.target.value; }});
+    value: st.reason, class: "wide", oninput: (e) => { invalidate(); st.reason = e.target.value; }});
 
   const ask = async (operation) => {
+    if (out.closest(".settings").querySelector("input:invalid")) throw new Error("入力範囲を確認してください");
+    const ticket = ++revision;
     if (!st.reason.trim()) throw new Error("理由を入力してください");
     const body = {profile: st.profile, action: operation, when: st.when, reason: st.reason};
-    if (operation === "apply" && Object.keys(st.overrides).length) body.overrides = st.overrides;
+    if (operation === "apply" && Object.keys(st.overrides).length) body.overrides = {...st.overrides};
     if (st.when === "when_idle") body.expires_in_seconds = st.ttl * 60;
     const plan = await control("preview", body);
+    if (ticket !== revision || !out.isConnected) return;
     const key = crypto.randomUUID();
     out.replaceChildren(el("div", {class: "note " + (plan.busy && st.when === "now" ? "bad" : "info")},
       el("strong", {}, operation === "stop" ? "モデルを停止します" : plan.restart ? "再起動して変更します" : info.running ? "設定は同じです" : "モデルを起動します"),
