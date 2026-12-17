@@ -175,8 +175,71 @@ def halt(state, detail):
 
 # --- gate status ---------------------------------------------------------------------------
 
+def plan_hash(state):
+    # Progress, next action and evidence are not part of the proposed test cases.
+    plan = state.get("plan") or {}
+    normalized = {k:v for k,v in plan.items() if k not in ("next","evidence","steps")}
+    normalized["steps"] = [step["text"].strip() for step in plan.get("steps", [])]
+    return digest(json.dumps(normalized, sort_keys=True, ensure_ascii=False).encode())
+
+
+def approved(state, stage, sha):
+    event = state["flow"].get(stage, {})
+    return event.get("verdict") == "approve" and event.get("sha256") == sha
+
+
+def stage_needed(files, state):
+    if "flow" not in state:
+        return None
+    if not state.get("plan") or not approved(state, "plan", plan_hash(state)):
+        return "plan"
+    if not approved(state, "implementation", behavior.snapshot(files, state["behavior"])):
+        return "implementation"
+    return None
+
+
+def stage_review(files, state, review, checkpoint):
+    flow = state.get("flow")
+    stage = review["stage"]
+    if not flow or stage not in ("plan", "implementation") or not is_auto(state):
+        return {"status": "invalid_stage"}
+    if reason := guard(files, state):
+        return halt(state, reason)
+    if not state.get("plan") or stage_needed(files, state) != stage:
+        return {"status": "wrong_stage"}
+    sha = plan_hash(state) if stage == "plan" else behavior.snapshot(files, state["behavior"])
+    if review.get("sha256") != sha:
+        return {"status": "stale_review", "current_sha256": sha}
+    verdict = review.get("verdict")
+    reasons = review.get("reasons")
+    if verdict not in ("approve", "reject", "receive") or not isinstance(reasons, str) or not 0 < len(reasons.strip()) <= 1200:
+        raise ValueError("Invalid stage review")
+    event = dict(stage=stage, sha256=sha, verdict=verdict, reasons=reasons.strip(),
+                 actor=flow["parent"], at=time.time(), id=str(uuid.uuid4()))
+    flow["events"].append(event)
+    flow[stage] = event
+    flow.pop("result", None)
+    if stage == "plan":
+        flow.pop("implementation", None)
+    state["final"] = None
+    if verdict == "reject":
+        state["behavior"]["pending"] = None
+        state["reviewer_note"] = reasons
+        state["pause_reason"] = "review_rejected"
+        state["recent_calls"] = []
+    elif verdict == "approve":
+        state["pause_reason"] = "gate_required" if stage == "implementation" else "plan_approved"
+    return {"status": {"approve":"approved", "reject":"rejected", "receive":"received"}[verdict], "review":event}
+
+
 def current_review(files, state):
     sha = behavior.snapshot(files, state["behavior"])
+    if "flow" in state:
+        row = state["flow"].get("result", {})
+        tested = behavior.latest(files, state["behavior"])
+        if tested and not stage_needed(files, state) and row.get("request_id") == tested["request_id"]:
+            return row
+        return None
     return next((row for row in reversed(state.get("reviews", [])) if row["sha256"] == sha), None)
 
 
@@ -290,6 +353,8 @@ def run_gate(files, state, checkpoint):
         return {"status": "halted", **state["halted"]}
     if reason := guard(files, state):
         return halt(state, reason)
+    if stage := stage_needed(files, state):
+        return {"status": "review_required", "stage": stage}
     settings = project.load(state["project"]["path"], files.root)
     gate = state["behavior"]
     if gate["pending"] and behavior.snapshot(files, gate) != gate["pending"]["sha256"]:
@@ -455,6 +520,8 @@ def submit_review(files, state, review):
         raise ValueError("Invalid review values")
     if reason := guard(files, state):
         return halt(state, reason)
+    if stage := stage_needed(files, state):
+        return {"status": "review_required", "stage": stage}
     current = behavior.snapshot(files, state["behavior"])
     if review["sha256"] != current:
         return {"status": "stale_review", "current_sha256": current}
@@ -464,6 +531,10 @@ def submit_review(files, state, review):
     entry = {"id": str(uuid.uuid4()), "sha256": current, "request_id": tested["request_id"],
              "verdict": verdict, "reasons": reasons.strip(), "scope_checked": scope,
              "claude_tokens": tokens, "at": time.time()}
+    if "flow" in state:
+        entry.update(actor=state["flow"]["parent"], stage="result")
+        state["flow"]["result"] = entry
+        state["flow"]["events"].append(entry)
     state["reviews"] = (state.get("reviews", []) + [entry])[-16:]
     if verdict == "approve":
         state["pause_reason"] = "ready_to_finalize"

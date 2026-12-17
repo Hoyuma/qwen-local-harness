@@ -220,6 +220,15 @@ def task_detail(project, run_dir):
     detail.update({key: saved.get(key) for key in (
         "tier", "tier_fixed", "think_used", "plan", "plan_updates", "invalid_replies", "write_paths", "workspace")})
     detail["objective"] = saved.get("objective")
+    detail["flow"] = saved.get("flow")
+    if saved.get("flow") and project.get("workspace") and Path(saved["workspace"]).resolve()==Path(project["workspace"]).resolve():
+        from .. import autogate
+        from ..workspace import Files
+        try:
+            detail.update(autogate.review_diff(Files(Path(project["workspace"])),state,saved["write_paths"],
+                          patterns=autogate.write_scope(saved)[1],protected=autogate.write_scope(saved)[2]))
+        except (OSError, ValueError, KeyError):
+            detail["diff"] = "差分を取得できません"
     detail["reviews"] = (saved.get("reviews") or [])[-10:]
     detail["behavior"] = {"pending": (saved.get("behavior") or {}).get("pending"),
                           "results": ((saved.get("behavior") or {}).get("results") or [])[-5:]}
@@ -255,7 +264,7 @@ def attention(cfg_error, server, projects, rows, records):
             notes.append({"kind": "project_error", "project": item["name"],
                           "text": item.get("error") or item["config_error"]})
     for row in rows:
-        if row.get("halted") or row["status"] in ("halted", "unavailable_task", "interrupted_write"):
+        if row.get("halted") or row["status"] in ("halted", "unavailable_task", "interrupted_write", "stale_approval"):
             notes.append({"kind": row["status"], "project": row["project"], "task_id": row["task_id"],
                           "text": row.get("pause_reason") or row["status"]})
         last = row.get("last_job") or {}

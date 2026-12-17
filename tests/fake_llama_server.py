@@ -55,6 +55,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
+        if self.path == "/v1/chat/completions":
+            return self.reply(200, {"choices":[{"message":{"content":"sample " + str(len(body["messages"]))},
+                                                "finish_reason":"stop"}]})
         if self.path == "/tokenize":
             return self.reply(200, {"tokens": list(range(len(body.get("content", "").split())))})
         if self.path == "/completion":

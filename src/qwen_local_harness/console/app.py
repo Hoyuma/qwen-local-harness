@@ -204,7 +204,7 @@ def overview(console):
     projects = sources.projects()
     rows = sources.tasks(projects)
     records = sources.records(cfg)
-    running = [{key: row.get(key) for key in ("project", "task_id", "status", "steps", "tier", "running_job")}
+    running = [{key: row.get(key) for key in ("project", "title", "task_id", "status", "steps", "tier", "running_job")}
                for row in rows if row.get("running_job")]
     return data.clip({
         "time": console.clock(), "server": server,
@@ -219,7 +219,8 @@ def overview(console):
 
 async def api_status(request):
     console = request.app.state.console
-    return JSONResponse(console.cached("status", STATUS_SECONDS, lambda: overview(console)))
+    return JSONResponse({**console.cached("status", STATUS_SECONDS, lambda: overview(console)),
+                         "service": hasattr(console, "service")})
 
 
 async def api_server(request):
@@ -304,7 +305,10 @@ ROUTES = [
 
 
 def create_app(console):
-    app = Starlette(routes=ROUTES, exception_handlers={404: not_found, 405: not_found})
+    routes = list(ROUTES)
+    if hasattr(console, "service"):
+        routes.append(Route("/api/control", console.service.control, methods=["POST"]))
+    app = Starlette(routes=routes, exception_handlers={404: not_found, 405: not_found})
     app.state.console = console
     app.add_middleware(Guard, console=console)
     return app

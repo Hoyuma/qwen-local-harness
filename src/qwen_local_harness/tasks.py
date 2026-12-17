@@ -26,7 +26,30 @@ def checkpoint_summary(state, task_id):
         "operator_accepted" if saved.get("operator_accepted") else
         "ready_for_pr" if saved["final"] and auto else
         "completed" if saved["final"] else "paused")
-    return {"status": status, "task_id": task_id, "steps": saved["steps"],
+    review_info = {}
+    if "flow" in saved and status in ("ready_for_pr", "paused"):
+        from . import autogate
+        from .workspace import Files
+        files = Files(Path(saved["workspace"]))
+        flow = saved["flow"]
+        if status == "ready_for_pr" and (autogate.guard(files,saved) or not autogate.status(files,saved)["accepted"]):
+            status = "stale_approval"
+        if status == "paused":
+            stage = autogate.stage_needed(files,saved)
+            if stage == "plan" and not saved.get("plan"):
+                stage = None
+            if stage == "implementation" and not gate.get("pending"):
+                stage = None
+            if not stage and saved.get("pause_reason") == "review_required":
+                stage = "result"
+            if stage and flow.get(stage,{}).get("verdict") != "reject":
+                event = flow.get(stage,{})
+                phase = "レビュー待ち"
+                if event.get("verdict") == "receive":
+                    phase = "レビュー中" if time.time()-event["at"] < 300 else "親の応答未確認"
+                review_info = {"review_stage": stage, "review_state": phase,
+                               "last_received": event.get("at"), "next_actor": flow.get("parent")}
+    return {"status": status, **review_info, "task_id": task_id, "steps": saved["steps"],
             "autonomy": saved.get("project", {}).get("autonomy", "manual"),
             "answer": saved["final"], "pause_reason": saved.get("pause_reason"), "halted": saved.get("halted"),
             "changes": saved.get("changes", []), "compactions": saved["savings"],
@@ -153,12 +176,14 @@ def list_tasks(sessions):
             continue
         try:
             row = checkpoint_summary(state, task_id)
-            row = {key: row[key] for key in ("status", "task_id", "steps", "autonomy", "pause_reason", "halted")}
+            row = {key: row[key] for key in ("status", "task_id", "steps", "autonomy", "pause_reason",
+                    "halted", "review_stage", "review_state", "last_received", "next_actor") if key in row}
         except (OSError, ValueError, KeyError):
             row = {"status": "unavailable_task", "task_id": task_id}
         try:
             saved = json.loads(state.read_bytes())
-            row.update(tier=saved.get("tier"), plan_next=(saved.get("plan") or {}).get("next"))
+            objective = " ".join(str(saved.get("objective") or "").split())
+            row.update(title=objective[:60] + ("…" if len(objective) > 60 else ""), tier=saved.get("tier"), plan_next=(saved.get("plan") or {}).get("next"))
         except (OSError, ValueError):
             pass
         found = [jobs.refresh(path) for path in (state.parent / "jobs").glob("*.json")] \

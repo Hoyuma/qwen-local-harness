@@ -25,7 +25,7 @@ from .workspace import atomic_write, digest
 
 HTTP = build_opener(ProxyHandler({}))
 TUNABLE = project.RUNTIME_KEYS
-ACTORS = ("operator", "claude", "console")
+ACTORS = ("operator", "claude", "console", "api")
 # Actors with the operator's rights. console (the operator screen) is recorded apart in the logs.
 PEOPLE = ("operator", "console")
 LIMITS = {"ctx": (512, 262144), "batch": (32, 8192), "ubatch": (32, 8192), "n_cpu_moe": (0, 256),
@@ -417,7 +417,7 @@ def start(cfg, allowed, profile, overrides, reason, actor):
     if refusal := guarded(cfg, actor):
         return refusal
     params = resolve(cfg, profile, overrides)
-    if actor == "claude" and (why := permitted(allowed, profile, overrides)):
+    if actor in ("claude", "api") and (why := permitted(allowed, profile, overrides)):
         return {"status": "needs_operator_approval", "requested": params, "why": why}
     if managed(cfg) and health(cfg):
         return {"status": "already_running", "current": managed(cfg)["params"]}
@@ -462,7 +462,7 @@ def stop(cfg, reason, actor, pause_jobs=False):
     return result
 
 
-def reconfigure(cfg, allowed, profile, overrides, reason, actor, bench=False, force=False):
+def reconfigure(cfg, allowed, profile, overrides, reason, actor, bench=False, force=False, pause_jobs=True):
     if refusal := guarded(cfg, actor):
         return refusal
     state = managed(cfg)
@@ -471,14 +471,14 @@ def reconfigure(cfg, allowed, profile, overrides, reason, actor, bench=False, fo
                 "note": "Reconfigure needs a server started (or adopted) by the harness."}
     profile = profile or state["profile"]
     params = resolve(cfg, profile, overrides)
-    if actor == "claude" and (why := permitted(allowed, profile, overrides)):
+    if actor in ("claude", "api") and (why := permitted(allowed, profile, overrides)):
         return {"status": "needs_operator_approval", "current": state["params"], "requested": params, "why": why}
     if params == state["params"]:
         return {"status": "unchanged", "params": params}
     limit = rate(cfg)
     if limit["retry_after_seconds"] > 0 and not (force and actor in PEOPLE):
         return {"status": "rate_limited", **limit}
-    me, paused, busy = take_model_lock(cfg, True, reason)
+    me, paused, busy = take_model_lock(cfg, pause_jobs, reason)
     if busy:
         return {**busy, "paused_tasks": paused}
     started = time.monotonic()
@@ -540,7 +540,7 @@ def adopt(cfg, pid, profile, reason, actor="operator"):
 def listening_pids(port):
     """PIDs listening on the TCP port on this machine (netstat on Windows, lsof or ss elsewhere)."""
     if os.name == "nt":
-        out = procs.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, timeout=10,
+        out = procs.run(["netstat", "-ano", "-p", "TCP"], capture_output=True, text=True, errors="replace", timeout=10,
                         check=False).stdout
         found = set()
         for line in out.splitlines():
