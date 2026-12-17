@@ -69,6 +69,8 @@ def build_parser():
     parser.add_argument("--runtime-config", help="qwen-runtime.toml (default: QWEN_RUNTIME_CONFIG or <home>/qwen-runtime.toml)")
     parser.add_argument("--projects", help="The project registry (default: <home>/console/projects.toml)")
     parser.add_argument("--base-url", help="The server to read without runtime settings (default: QWEN_BASE_URL or 8081)")
+    parser.add_argument("--service-port", type=int, help="Enable persistent console and local API on this loopback port")
+    parser.add_argument("--policy", help="Trusted project TOML restricting management API profiles")
     parser.add_argument("--port", type=int, help="A fixed port from 8090 to 8099 instead of the first free one")
     parser.add_argument("--no-window", action="store_true", help="Print the window URL instead of opening a window")
     parser.add_argument("--idle-minutes", type=int, default=IDLE_SECONDS // 60, help="Exit after this long without a heartbeat")
@@ -110,9 +112,16 @@ def serve(args, home, port):
 
     sources = Sources(home, args.runtime_config, args.projects, args.base_url)
     console = Console(port, sources, idle_seconds=args.idle_minutes * 60)
+    if args.service_port:
+        from ..service import Service
+        console.service = Service(sources, args.service_port, args.policy)
+        console.service.start()
     console.open_window = (lambda url: print(url, flush=True)) if args.no_window else open_window
     server = uvicorn.Server(uvicorn.Config(create_app(console), host="127.0.0.1", port=port, log_level="warning",
                                            access_log=False, server_header=False, date_header=False))
+
+    if args.service_port:
+        console.service.shutdown = lambda: setattr(server, "should_exit", True)
 
     def watch():
         while not server.started and not server.should_exit:
@@ -120,7 +129,7 @@ def serve(args, home, port):
         if server.started:
             console.open_window(console.window_url())
         while not server.should_exit:
-            if console.idle():
+            if not args.service_port and console.idle():
                 server.should_exit = True
             time.sleep(5)
 

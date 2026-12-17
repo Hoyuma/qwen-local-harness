@@ -82,6 +82,32 @@ class AutoGateTests(unittest.TestCase):
     def saved(self):
         return json.loads(self.state.read_bytes())
 
+    def test_staged_review(self):
+        state = self.saved()
+        state["flow"] = {"parent":"codex", "events":[]}
+        state["plan"] = {"goal":"test retries"}
+        self.state.write_text(json.dumps(state), encoding="utf-8")
+        self.assertEqual(self.gate()["stage"], "plan")
+        sha = autogate.plan_hash(state)
+        state["plan"]["next"]="A progress update"
+        self.assertEqual(sha, autogate.plan_hash(state))
+        state["plan"]["steps"]=[{"text":"new test"}]
+        self.assertNotEqual(sha, autogate.plan_hash(state))
+        self.assertEqual(self.review("reject", sha, stage="plan")["status"], "rejected")
+        self.assertEqual(self.review("approve", sha, stage="plan")["status"], "approved")
+        self.edit(6)
+        self.assertEqual(self.gate()["stage"], "implementation")
+        self.review("approve", stage="implementation")
+        self.assertEqual(self.gate()["status"], "failed")
+        self.edit(7)
+        self.assertEqual(self.gate()["stage"], "implementation")
+        self.review("approve", stage="implementation")
+        self.assertEqual(self.gate()["status"], "passed")
+        self.assertEqual(self.review("approve")["status"], "approved")
+        self.assertTrue(agent.run(self.args(verify=True))["auto_gate_passed"])
+        self.edit(8)
+        self.assertFalse(agent.run(self.args(verify=True))["auto_gate_passed"])
+
     def test_pass_requires_harness_and_review(self):
         self.edit(7)
         result = self.gate()
@@ -275,6 +301,7 @@ class ManualCompatibilityTests(AutoGateTests):
         self.assertEqual(self.saved()["write_paths"], ["inventory.json"])
 
     # The automatic-mode scenarios do not apply to manual mode.
+    test_staged_review = None
     test_pass_requires_harness_and_review = test_failing_gate_blocks_review = None
     test_reject_feeds_back_then_halts = test_gate_budget = test_finalize_needs_review = None
     test_finalize_refused_lists_failed_acceptance_then_succeeds = None

@@ -29,7 +29,7 @@ def git(*args, cwd):
 
 
 def head(repo):
-    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True).stdout.strip()
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, env=dict(os.environ)).stdout.strip()
 
 
 @unittest.skipUnless(GIT, "git is not installed")
@@ -65,7 +65,9 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(result["status"], "needs_operator_config", result)
         repo = self.parent / "repo"
         self.assertEqual(result["branch"], "qwen/inventory-20261206")
-        branch = subprocess.run(["git", "branch", "--show-current"], cwd=repo, capture_output=True, text=True).stdout
+        result_branch = subprocess.run(["git", "branch", "--show-current"], cwd=repo, capture_output=True, text=True, env=dict(os.environ))
+        self.assertEqual(result_branch.returncode, 0, result_branch.stderr)
+        branch = result_branch.stdout
         self.assertEqual(branch.strip(), "qwen/inventory-20261206")
         self.assertEqual(head(repo), result["fork_point"])
         self.assertEqual((head(self.source), sorted(p.name for p in (self.source / ".git" / "refs" / "heads").iterdir())),

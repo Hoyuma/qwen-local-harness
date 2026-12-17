@@ -65,7 +65,7 @@ async def wait(path, seconds):
         await anyio.sleep(min(0.25,max(deadline-time.monotonic(),0)))
 
 
-async def execute(task_id, workspace, sessions, steps, wait_seconds, task=None, finalize=False, operation=None):
+async def execute(task_id, workspace, sessions, steps, wait_seconds, task=None, finalize=False, operation=None, review_parent=None):
     if operation is None and not 1<=steps<=40:
         return {"status":"invalid_step_budget"}
     if not 0<=wait_seconds<=MAX_WAIT:
@@ -98,6 +98,10 @@ async def execute(task_id, workspace, sessions, steps, wait_seconds, task=None, 
         objective=run_dir/"objective.txt"
         atomic_write(objective,task.encode())
         argv+=["--task",str(objective)]
+        if review_parent:
+            if review_parent not in ("codex","claude") or not os.environ.get("QWEN_PROJECT_CONFIG"):
+                return {"status":"invalid_review_configuration"}
+            argv+=["--review-parent",review_parent]
         if os.environ.get("QWEN_AGENT_PUBLIC_SEARCH")=="1":
             argv.append("--allow-public-search")
         if os.environ.get("QWEN_AGENT_GIT_REVIEW")=="1":
@@ -144,8 +148,8 @@ async def execute(task_id, workspace, sessions, steps, wait_seconds, task=None, 
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=True))
-async def run_workspace_task(task: str, steps: int = 3, wait_seconds: int = 200) -> dict[str, Any]:
-    """Start Qwen on the operator-selected workspace. May create or edit text files.
+async def run_workspace_task(task: str, steps: int = 3, wait_seconds: int = 200, review_parent: str | None = None) -> dict[str, Any]:
+    """Set review_parent to codex or claude for staged approval on automatic projects. Start Qwen on the operator-selected workspace. May create or edit text files.
     Waits up to wait_seconds (0-230); if still running, returns status running with a job_id
     to pass to job_status."""
     if not task.strip() or len(task)>12000:
@@ -154,7 +158,7 @@ async def run_workspace_task(task: str, steps: int = 3, wait_seconds: int = 200)
         workspace,sessions=settings()
     except (OSError,ValueError,KeyError):
         return {"status":"workspace_not_configured"}
-    return await execute(str(uuid.uuid4()),workspace,sessions,steps,wait_seconds,task)
+    return await execute(str(uuid.uuid4()),workspace,sessions,steps,wait_seconds,task,review_parent=review_parent)
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=True))
@@ -198,6 +202,18 @@ async def submit_review(task_id: str, sha256: str, verdict: str, reasons: str,
         review["claude_tokens"]=claude_tokens
     path=sessions/task_id/f"review-{uuid.uuid4()}.json"
     atomic_write(path,json.dumps(review,ensure_ascii=False).encode())
+    return await execute(task_id,workspace,sessions,1,MAX_WAIT,operation=["--review",str(path)])
+
+
+@server.tool()
+async def review_stage(task_id: str, stage: str, sha256: str, verdict: str, reasons: str) -> dict[str, Any]:
+    """Receive, approve or reject a plan or implementation from workspace_task_status."""
+    try:
+        workspace,sessions,_=task_files(task_id)
+    except (OSError,ValueError,KeyError):
+        return {"status":"invalid_task_id_or_workspace"}
+    path=sessions/task_id/f"review-{uuid.uuid4()}.json"
+    atomic_write(path,json.dumps(dict(stage=stage,sha256=sha256,verdict=verdict,reasons=reasons)).encode())
     return await execute(task_id,workspace,sessions,1,MAX_WAIT,operation=["--review",str(path)])
 
 
@@ -253,6 +269,17 @@ async def workspace_task_status(task_id: str) -> dict[str, Any]:
     try:
         _,sessions,state=task_files(task_id)
         summary=checkpoint_summary(state,task_id)
+        saved=json.loads(state.read_bytes())
+        if "flow" in saved:
+            from . import autogate, behavior
+            from .workspace import Files
+            files=Files(Path(saved["workspace"]))
+            summary.update(flow=saved["flow"], plan=saved.get("plan"), plan_sha256=autogate.plan_hash(saved),
+                           implementation_sha256=behavior.snapshot(files,saved["behavior"]),
+                           required=autogate.stage_needed(files,saved))
+            if summary["required"]=="implementation":
+                summary.update(autogate.review_diff(files,state,saved["write_paths"],
+                               patterns=autogate.write_scope(saved)[1],protected=autogate.write_scope(saved)[2]))
     except (OSError,ValueError,KeyError):
         return {"status":"unavailable_task"}
     if busy:=running_job(sessions/task_id):

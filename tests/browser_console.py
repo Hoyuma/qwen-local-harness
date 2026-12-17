@@ -1,0 +1,193 @@
+"""Run with PYTHONPATH=src and the browser extra installed.
+
+QWEN_BROWSER=<path> uses that Chromium instead of Edge (for example on Linux)."""
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from playwright.sync_api import sync_playwright
+from test_console import write_task
+from test_runtime import FAKE, PROJECT, RUNTIME, free_port
+
+from qwen_local_harness import procs, runtime
+
+os.environ["FAKE_CHAT_SECONDS"] = "0.6"
+with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
+    home = Path(tmp)
+    (home / "console").mkdir()
+    registry = home / "console/projects.toml"
+    owner = home / "gpu-owner.txt"
+    owner.write_text("harness")
+    config = home / "qwen-runtime.toml"
+    config.write_text(
+        RUNTIME.format(
+            command=json.dumps([sys.executable, str(FAKE)]), port=free_port(), owner=json.dumps(str(owner))
+        ).replace("[guard]", '[guard]\nactors={harness=["operator","console","api"]}')
+    )
+    policy = home / "policy.toml"
+    policy.write_text(PROJECT)
+    cfg = runtime.load(config)
+    server = procs.popen(
+        [
+            sys.executable,
+            "-m",
+            "qwen_local_harness.console",
+            "--home",
+            tmp,
+            "--no-window",
+            "--service-port",
+            str(free_port()),
+            "--policy",
+            str(policy),
+        ],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        url = server.stdout.readline().strip()
+        browser = pw.chromium.launch(**({"executable_path": os.environ["QWEN_BROWSER"]}
+                                        if os.environ.get("QWEN_BROWSER") else {"channel": "msedge"}))
+        page = browser.new_page(viewport={"width": 1200, "height": 800})
+        page.set_default_timeout(8000)
+        page.on("pageerror", lambda e: print(e))
+        page.on("dialog", lambda d: d.accept())
+        page.goto(url)
+        page.get_by_text("最初のプロジェクトを登録").wait_for()
+        for project, status in [("在庫管理", "halted"), ("帳票出力", "paused")]:
+            sessions = home / project / "sessions"
+            write_task(sessions, status)
+            path = next(sessions.glob("*/checkpoint.json"))
+            data = json.loads(path.read_bytes())
+            data["objective"] = (
+                "通信失敗時の再試行回数を変更" if status == "halted" else "月別の明細を出力する" * 10
+            )
+            path.write_text(json.dumps(data), encoding="utf8")
+            with registry.open("a", encoding="utf8") as f:
+                f.write(f'[[project]]\nname="{project}"\nparent={json.dumps(str(sessions.parent))}\n')
+        page.reload()
+        page.get_by_text("詳細を確認").first.wait_for()
+        if output := os.environ.get("QWEN_SCREENSHOT_DIR"):
+            page.screenshot(path=Path(output) / "home.png", full_page=True)
+        page.get_by_text("詳細を確認").first.click()
+        page.get_by_text("監査ログの末尾", exact=True).click()
+        if output:
+            page.screenshot(path=Path(output) / "development.png", full_page=True)
+        page.locator("input").first.fill("35")
+        page.context.set_offline(True)
+        page.locator("#error").wait_for()
+        page.context.set_offline(False)
+        page.get_by_text("再取得", exact=True).click()
+        page.locator("#error").wait_for(state="hidden")
+        page.set_viewport_size({"width": 390, "height": 800})
+        page.get_by_text("← 開発一覧").click()
+        page.get_by_placeholder("依頼・プロジェクトを検索").fill("月別")
+        page.locator("tbody tr").click()
+        page.get_by_text("← 開発一覧").click()
+        assert page.locator("input").first.input_value() == "月別"
+        page.set_viewport_size({"width": 1200, "height": 850})
+        page.get_by_text("モデル設定", exact=True).click()
+        page.get_by_role("radio", name="long").click()
+        page.get_by_text("詳細を編集（今回だけの上書き）").click()
+        page.get_by_label("batch", exact=True).fill("512")
+        page.get_by_label("batch", exact=True).press("Tab")
+        page.get_by_role("cell", name="512", exact=True).wait_for()
+        page.get_by_role("radio", name="standard").click()
+        page.get_by_label("変更理由").fill("browser smoke")
+        page.get_by_text("いますぐ", exact=True).click()
+        page.get_by_text("起動内容を確認").click()
+        page.get_by_text("この内容で確定").click()
+        page.get_by_text("受け付けました").wait_for()
+        if output:
+            page.screenshot(path=Path(output) / "settings.png", full_page=True)
+        for _ in range(30):
+            if runtime.health(cfg):
+                break
+            page.wait_for_timeout(300)
+        assert runtime.health(cfg)
+        page.get_by_role("button", name="チャット", exact=True).click()
+        # Each answer takes a moment (FAKE_CHAT_SECONDS): the first one can be adopted while the
+        # others are still generated.
+        page.get_by_placeholder("メッセージを入力").fill("候補を提案")
+        page.get_by_label("生成数").select_option("5")
+        page.locator("#chat-send").click()
+        page.get_by_role("button", name="採用", exact=True).first.click()
+        page.get_by_text("✓ 採用").wait_for()
+        assert page.get_by_text("残りの生成を中止").count() == 1
+        page.get_by_text("5 / 5 案を生成済み").wait_for()
+        page.get_by_label("生成数").select_option("1")
+        page.get_by_placeholder("メッセージを入力").fill("続き")
+        page.locator("#chat-send").click()
+        page.get_by_text("sample 3", exact=True).wait_for()
+        page.locator("#chat-send", has_text="送信 ↑").wait_for()
+        # A failed request gives the message back instead of locking the conversation.
+        assert runtime.stop(cfg, "browser smoke", "operator")["status"] == "stopped"
+        page.get_by_placeholder("メッセージを入力").fill("止まっているとき")
+        page.locator("#chat-send").click()
+        page.get_by_role("alert").wait_for()
+        assert page.get_by_placeholder("メッセージを入力").input_value() == "止まっているとき"
+        assert runtime.start(cfg, runtime.allowance(policy), "standard", {}, "browser smoke", "operator")["status"] == "started"
+        # Tools: register a folder, ask before writing, and keep several candidates as drafts.
+        work = Path(tempfile.mkdtemp())   # outside the console's home, which cannot be registered
+        (work / "notes.md").write_text("old\n", encoding="utf8")
+        page.get_by_role("button", name="＋ 新しい会話").click()
+        page.get_by_text("ツールと権限").click()
+        page.get_by_text("フォルダーを登録・解除").click()
+        page.get_by_label("フォルダーの表示名").fill("作業")
+        page.get_by_label("フォルダーのパス").fill(str(work))
+        page.get_by_role("button", name="登録", exact=True).click()
+        page.get_by_label("フォルダー", exact=True).select_option(label="作業")
+        page.get_by_text("確認して実行", exact=True).click()
+        args = json.dumps({"path": "notes.md", "old": "old", "new": "new"})
+        page.get_by_placeholder("メッセージを入力").fill("TOOL edit_file " + args)
+        page.locator("#chat-send").click()
+        page.get_by_text("ファイルを書き換えます", exact=True).wait_for()
+        assert page.get_by_placeholder("メッセージを入力").input_value() == ""
+        assert "+new" in page.get_by_label("変更の差分").inner_text()
+        # On another screen the question is still announced, and one click brings it back.
+        page.get_by_role("button", name="ホーム", exact=True).click()
+        page.locator("#approval-bar").get_by_text("確認待ち", exact=True).wait_for()
+        assert page.title().startswith("（確認待ち）")
+        if output:
+            page.screenshot(path=Path(output) / "approval-bar.png")
+        assert page.get_by_role("button", name="チャット（確認待ち 1 件）").count() == 1
+        page.get_by_role("button", name="チャットで確認する　→").click()
+        page.locator("#approval-bar").wait_for(state="hidden")
+        if output:
+            page.screenshot(path=Path(output) / "chat-approval.png", full_page=True)
+        assert (work / "notes.md").read_text(encoding="utf8") == "old\n"
+        page.get_by_role("button", name="許可", exact=True).click()
+        page.get_by_text("done:", exact=False).first.wait_for()
+        assert not page.title().startswith("（確認待ち）")
+        assert (work / "notes.md").read_text(encoding="utf8") == "new\n"
+        page.get_by_role("button", name="この案の変更を元に戻す").click(no_wait_after=True)
+        page.wait_for_timeout(500)
+        assert (work / "notes.md").read_text(encoding="utf8") == "old\n"
+        page.get_by_role("button", name="＋ 新しい会話").click()
+        page.get_by_role("heading", name="新しい会話").wait_for()
+        page.get_by_label("生成数").select_option("2")
+        page.get_by_placeholder("メッセージを入力").fill("TOOL write_file " + json.dumps({"path": "plan.md", "content": "draft"}))
+        page.locator("#chat-send").click()
+        page.get_by_text("2 / 2 案を生成済み").wait_for()
+        assert not (work / "plan.md").exists()
+        page.get_by_role("button", name="採用して反映").first.click()
+        page.get_by_text("下書き 1 ファイル（反映済み）").wait_for()
+        assert (work / "plan.md").read_text(encoding="utf8") == "draft"
+        if output:
+            page.screenshot(path=Path(output) / "chat-drafts.png", full_page=True)
+        page.get_by_text("アプリ連携", exact=True).click()
+        page.get_by_placeholder("アプリ名").fill("test")
+        page.get_by_text("発行", exact=True).click()
+        page.get_by_text("閉じる", exact=True).click()
+        page.get_by_text("失効", exact=True).wait_for()
+        browser.close()
+        shutil.rmtree(work)
+    finally:
+        server.terminate()
+        server.wait()
+        if runtime.managed(cfg):
+            runtime.stop(cfg, "test cleanup", "operator")

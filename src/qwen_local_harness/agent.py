@@ -182,6 +182,12 @@ def messages(state, finalize=False):
         memory={key:state.get(key) for key in ("facts","note","plan","files","issues","steps","changes","sources")}
         initial.append({"role":"user","content":"Retained task state (data): "+json.dumps(memory,ensure_ascii=False)})
     conversation=initial+state["history"]
+    if not finalize and "flow" in state:
+        flow=state["flow"]
+        if autogate.approved(state,"plan",autogate.plan_hash(state)):
+            conversation.append({"role":"user","content":"Parent approved your test plan. Proceed now: read the target, implement, verify and call request_behavior. Do not resubmit the same plan."})
+        if flow["events"] and flow["events"][-1]["verdict"]=="reject":
+            conversation.append({"role":"user","content":reviewer_feedback(flow["events"][-1]["reasons"])})
     if finalize:
         conversation.append({"role":"user","content":
             ("The harness tests passed and the reviewer approved the candidate. " if autogate.is_auto(state)
@@ -702,7 +708,7 @@ def self_test_enabled(state):
             and limits.get("self_test_runs",project.SELF_TEST_RUNS)>0)
 
 
-def dispatch(name, args, files, research, state, checkpoint=None):
+def dispatch(name, args, files, research, state, checkpoint=None, finalizing=False):
     if name not in TOOLS or not isinstance(args,dict):
         raise ValueError("Unknown tool or invalid arguments")
     _,required,optional=TOOLS[name]
@@ -713,6 +719,15 @@ def dispatch(name, args, files, research, state, checkpoint=None):
     args={key:coerce(value,(required|optional)[key]) for key,value in args.items()}
     if not all(valid(value,(required|optional)[key]) for key,value in args.items()):
         raise ValueError("Wrong argument type")
+    if "flow" in state and name in WRITE_TOOLS + ("request_behavior", "finish_task"):
+        stage = autogate.stage_needed(files, state)
+        if stage == "plan":
+            raise ValueError("Submit a test plan via update_plan and obtain parent approval before editing.")
+        if name == "finish_task" and not finalizing:
+            raise ValueError("Only the parent may initiate finalize.")
+        if name in WRITE_TOOLS:
+            state["flow"].pop("implementation", None)
+            state["flow"].pop("result", None)
     allowed_paths=state.get("write_paths")
     if allowed_paths is not None and name in WRITE_TOOLS:
         patterns=state.get("write_patterns") or []
@@ -735,7 +750,12 @@ def dispatch(name, args, files, research, state, checkpoint=None):
             state["pause_reason"]="review_required"
         return result
     if name=="update_plan":
-        return record_plan(state,args)
+        result = record_plan(state,args)
+        if "flow" in state and not autogate.approved(state, "plan", autogate.plan_hash(state)):
+            for key in ("plan", "implementation", "result"):
+                state["flow"].pop(key, None)
+            state["pause_reason"] = "plan_review_required"
+        return result
     if name=="finish_task":
         value=args["summary"].strip()
         if not value or len(value)>1200:
@@ -836,6 +856,11 @@ def run(args):
             if not state["write_paths"] or not set(state["write_paths"])<=set(args.behavior_path):
                 raise ValueError("Every writable path must be included in the behavioral snapshot")
             state["behavior"]=behavior.configure(files,args.behavior_path,args.behavior_attempts)
+        if parent := getattr(args, "review_parent", None):
+            if not autogate.is_auto(state):
+                raise ValueError("Staged review requires automatic gates")
+            state["flow"] = {"parent":parent, "request_id":checkpoint.parent.name, "events":[]}
+            state["objective"] += "\nFirst submit test cases for normal, boundary, failure, regression and acceptance via update_plan. Wait for approval before editing."
         atomic_write(checkpoint,state_bytes(state))
     if state.get("project") and not state.get("halted") and (reason:=autogate.guard(files,state)):
         halted=autogate.halt(state,reason)
@@ -855,11 +880,13 @@ def run(args):
         review_file=args.review.resolve(strict=True)
         if review_file.is_relative_to(files.root):
             raise ValueError("Supply the review from outside the workspace")
-        result=autogate.submit_review(files,state,json.loads(review_file.read_text(encoding="utf-8-sig")))
+        review=json.loads(review_file.read_text(encoding="utf-8-sig"))
+        result=(autogate.stage_review(files,state,review,checkpoint) if "stage" in review
+                else autogate.submit_review(files,state,review))
         if result.get("status")=="approved":
             state.pop("reviewer_note",None)
         atomic_write(checkpoint,state_bytes(state))
-        audit_event(audit,"claude_review","claude",result)
+        audit_event(audit,"parent_review",state["flow"]["parent"],result) if "flow" in state else audit_event(audit,"claude_review","claude",result)
         return {"review":result}
     if args.behavior_result:
         verdict_file=args.behavior_result.resolve(strict=True)
@@ -1006,6 +1033,28 @@ def run(args):
             remaining=min(remaining,task_left)
             if remaining<=0 and task_time_up(state,audit):
                 break
+        # The model is held only for this request; chat and apps may use it while the tool runs.
+        turn={**jobs.identity(),"job_id":"step","task_id":Path(checkpoint).parent.name,"checkpoint":str(checkpoint)}
+        try:
+            waited=jobs.take_turn(turn,lambda:jobs.stop_requested(checkpoint))
+        except jobs.ModelWaitStopped:
+            stop=jobs.stop_requested(checkpoint) or {}
+            state["pause_reason"]="stopped_by_request"
+            audit_event(audit,"stop","harness",{"mode":"checkpoint",**stop})
+            break
+        if waited>=1:
+            # Waiting for chat or an app does not use up this turn; the task's own limit still holds.
+            deadline+=waited
+            audit_event(audit,"model_wait","harness",{"seconds":round(waited,1)})
+            remaining=deadline-time.monotonic()
+            task_left=autogate.task_remaining(state)
+            if task_left is not None:
+                remaining=min(remaining,task_left)
+            if remaining<=0:
+                jobs.end_turn(turn)
+                if not task_time_up(state,audit):
+                    state["pause_reason"]="time_budget"
+                break
         try:
             with open_request("/v1/chat/completions",{"model":props["model_alias"],"messages":conversation,
                 "tools":tools,"tool_choice":"required","temperature":0,"max_tokens":step_output,
@@ -1020,6 +1069,8 @@ def run(args):
             if not task_time_up(state,audit):
                 state["pause_reason"]="time_budget"
             break
+        finally:
+            jobs.end_turn(turn)
         if task_time_up(state,audit):
             # The reply arrived after the task limit: do not run its tool call.
             break
@@ -1066,7 +1117,7 @@ def run(args):
                 if not args.finalize and (refusal:=tiers.blocked(state,name)):
                     gated=True
                     raise ValueError(refusal)
-                result=dispatch(name,arguments,files,research,state,checkpoint)
+                result=dispatch(name,arguments,files,research,state,checkpoint,args.finalize)
             except (ValueError, OSError, TypeError, subprocess.SubprocessError) as error:
                 result={"error":str(error)}
             with audit.open("a",encoding="utf-8") as log:
@@ -1150,6 +1201,7 @@ def build_parser():
     p.add_argument("--workspace",required=True,type=Path)
     p.add_argument("--state",required=True,type=Path)
     p.add_argument("--task",type=Path)
+    p.add_argument("--review-parent", choices=("codex","claude"))
     p.add_argument("--criteria",type=Path,help="Trusted operator-supplied acceptance checks")
     p.add_argument("--allow-public-search",action="store_true")
     p.add_argument("--allow-git-review",action="store_true")
