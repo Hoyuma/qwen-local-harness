@@ -1,14 +1,17 @@
+import io
 import json
 import os
+import socket
 import time
 from unittest.mock import patch
 
+from PIL import Image
 from starlette.applications import Starlette
 from starlette.routing import Route
 from starlette.testclient import TestClient
 from test_runtime import RuntimeFixture
 
-from qwen_local_harness import jobs, runtime
+from qwen_local_harness import jobs, runtime, vision
 from qwen_local_harness.console.data import Sources
 from qwen_local_harness.service import Service
 
@@ -38,6 +41,58 @@ class GatewayTests(RuntimeFixture):
         ).json()
         return result["id"], {"Authorization": "Bearer " + result["token"]}
 
+    def test_inline_ocr(self):
+        _, headers = self.issue("inference")
+        buf = io.BytesIO()
+        Image.new("RGB", (32, 32)).save(buf, format="PNG")
+        url = vision.inline_url(buf.getvalue(), "image/png")
+        image = {"type": "image_url", "image_url": {"url": url}}
+        parts = [{"type": "text", "text": "転記"}, image]
+        body = {"model": "qwen-local", "messages": [{"role": "user", "content": parts}]}
+
+        def post():
+            return self.web.post("/v1/chat/completions", json=body, headers=headers)
+
+        with patch.object(runtime, "http") as upstream, patch(
+            "qwen_local_harness.service.context_usage", return_value=(24, 8192)
+        ) as usage:
+            upstream.side_effect = [
+                {"modalities": {"vision": True}},
+                {"choices": [{"message": {"content": "回答"}, "finish_reason": "stop"}]},
+                {"modalities": {"vision": False}},
+            ]
+            self.assertEqual(post().status_code, 200)
+            self.assertEqual(usage.call_args.args[1], [{"role": "user", "content": "転記"}])
+            self.assertEqual(upstream.call_args.args[2]["messages"], body["messages"])
+            self.assertEqual(upstream.call_args.args[2]["max_tokens"], 4096)
+            self.assertEqual(post().json()["status"], "vision_unavailable")
+            for bad in ("https://example.org/image", "file:///tmp/image", "data:image/png;base64,ZmFrZQ==",
+                        url.replace("png", "jpeg"), "data:image/png;base64,!"):
+                image["image_url"]["url"] = bad
+                self.assertEqual(post().json()["status"], "invalid_image")
+            self.assertEqual(upstream.call_count, 3)
+
+    def test_reject_second_service_on_listening_port(self):
+        with socket.socket() as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            listener.bind(("127.0.0.1", 0))
+            listener.listen()
+            self.service.port = listener.getsockname()[1]
+            with self.assertRaises(SystemExit):
+                self.service.start()
+
+    def test_desktop_lifecycle(self):
+        with patch.object(runtime, "start", return_value={"status": "started"}) as start:
+            self.service.start_profile("missing")
+            start.assert_not_called()
+        self.service.active = "client"
+        self.assertEqual(self.service.exit_app().status_code, 409)
+        self.service.active = None
+        with patch.object(runtime, "managed", return_value={"pid": 42}), patch.object(
+            runtime, "stop", return_value={"status": "model_busy"}
+        ):
+            self.assertEqual(self.service.exit_app().status_code, 409)
+
     def test_text_boundary(self):
         uid, headers = self.issue("inference")
         self.assertEqual(self.web.get("/v1/models").status_code, 401)
@@ -60,6 +115,7 @@ class GatewayTests(RuntimeFixture):
             result = self.web.post(url, json=body, headers=headers).json()
             self.assertEqual(result["choices"][0]["message"]["content"], "回答")
             self.assertEqual(upstream.call_args.args[2]["messages"], body["messages"])
+            self.assertEqual(upstream.call_args.args[2]["max_tokens"], 512)
         self.assertNotIn("private text", json.dumps(self.service.sql("SELECT * FROM usage")))
         self.web.post("/control", json={"op": "revoke", "id": uid})
         self.assertEqual(self.web.get("/v1/models", headers=headers).status_code, 401)

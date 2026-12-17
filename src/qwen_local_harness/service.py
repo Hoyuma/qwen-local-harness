@@ -3,6 +3,7 @@
 import hashlib
 import json
 import secrets
+import socket
 import sqlite3
 import threading
 import time
@@ -16,7 +17,7 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from . import chat_tools, jobs, runtime, tasks
+from . import chat_tools, jobs, runtime, tasks, vision
 from .workspace import atomic_write
 from .agent import TOOL_CALL_TEXT, TOOL_MARKUP
 
@@ -33,8 +34,8 @@ async def read(request):
     body = bytearray()
     async for part in request.stream():
         body.extend(part)
-        # Up to 200k characters, including JSON-escaped surrogate pairs.
-        if len(body) > 3 * 1024 * 1024:
+        # Four inline images (4 MiB each before base64), plus the text envelope.
+        if len(body) > 26 * 1024 * 1024:
             raise ValueError
     data = json.loads(body or b"{}")
     if not isinstance(data, dict):
@@ -89,7 +90,7 @@ def console_messages(messages):
                     or not isinstance(function.get("arguments"), str)
                 ):
                     raise ValueError
-        elif set(m) != {"role", "content"} or not isinstance(m["content"], str):
+        elif set(m) != {"role", "content"} or not isinstance(m["content"], (str, list)):
             raise ValueError
     if messages[-1]["role"] not in ("user", "tool"):
         raise ValueError
@@ -132,6 +133,7 @@ class Service:
         self.queue = deque()
         self.active = None
         self.abandoned = set()  # console tickets whose wait the person stopped
+        self.lifecycle = None
         self.url = f"http://127.0.0.1:{port}"
         protected = [sources.home, getattr(sources, "runtime_config", None) and sources.runtime_config.parent]
         if policy:
@@ -145,6 +147,45 @@ class Service:
             CREATE TABLE IF NOT EXISTS usage(at REAL, client TEXT, kind TEXT, status TEXT);
             """)
 
+    def start_profile(self, profile):
+        with self.lock:
+            if self.lifecycle in ("starting", "stopping"):
+                return
+            self.lifecycle = "starting"
+        try:
+            cfg, _ = self.sources.config()
+            allowed = runtime.allowance(self.policy)
+            if not cfg or runtime.permitted(allowed, profile, {}):
+                self.lifecycle = "forbidden"
+                return
+            result = runtime.start(cfg, allowed, profile, {}, "Desktop launch", "console")
+            self.lifecycle = result["status"]
+        except (OSError, ValueError, KeyError):
+            self.lifecycle = "start_failed"
+
+    def exit_app(self):
+        with self.lock:
+            if self.lifecycle in ("starting", "stopping") or self.active or self.queue or any(
+                change["status"] in ("waiting", "running") for change in self.changes.values()
+            ):
+                return response("busy", 409)
+            cfg, _ = self.sources.config()
+            if cfg and jobs.model_busy(runtime.base_url(cfg)):
+                return response("busy", 409)
+            self.lifecycle = "stopping"
+            try:
+                if cfg and runtime.managed(cfg):
+                    result = runtime.stop(cfg, "Desktop exit", "console")
+                    if result["status"] != "stopped":
+                        self.lifecycle = result["status"]
+                        return response(result["status"], 409)
+                self.server.should_exit = True
+                self.shutdown()
+                return response("stopping")
+            except Exception:
+                self.lifecycle = "stop_failed"
+                raise
+
     def start(self):
         import uvicorn
 
@@ -152,7 +193,18 @@ class Service:
         self.server = uvicorn.Server(
             uvicorn.Config(app, host="127.0.0.1", port=self.port, access_log=False, log_level="warning")
         )
-        sock = self.server.config.bind_socket()
+        # On Windows SO_REUSEADDR can silently share a live listener across homes.
+        # Keep API keys and requests on the same service instance.
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            sock = socket.socket()
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                sock.bind(("127.0.0.1", self.port))
+            except OSError as exc:
+                sock.close()
+                raise SystemExit(f"Cannot bind Qwen Local API port {self.port}: {exc}") from exc
+        else:
+            sock = self.server.config.bind_socket()
         threading.Thread(target=self.server.run, kwargs={"sockets": [sock]}, daemon=True).start()
 
     def sql(self, query, *args):
@@ -296,6 +348,8 @@ class Service:
                     raise ValueError
                 self.tools.discard(answers)
                 return response("deleted")
+            if op == "exit_app":
+                return await anyio.to_thread.run_sync(self.exit_app)
             if op == "shutdown":
                 with self.lock:
                     if (
@@ -369,9 +423,14 @@ class Service:
 
     def handle(self, uid, method, path, data, key):
         if (method, path) == ("GET", "/v1/models"):
-            return response(
-                "ok", object="list", data=[{"id": "qwen-local", "object": "model", "modalities": ["text"]}]
-            )
+            cfg, _ = self.sources.config()
+            modes = ["text"]
+            try:
+                if cfg and runtime.props(cfg).get("vision"):
+                    modes.append("image")
+            except (OSError, ValueError, KeyError):
+                pass
+            return response("ok", object="list", data=[{"id": "qwen-local", "object": "model", "modalities": modes}])
         if path.startswith("/management/changes/") and method in ("GET", "DELETE"):
             with self.lock:
                 change = self.changes.get(path.split("/")[-1])
@@ -620,7 +679,8 @@ class Service:
         settings = self.settings(data)
         messages = data["messages"]
         console_messages(messages)
-        names = [] if data.get("final") else chat_tools.offered(settings)
+        has_attachment = any(isinstance(m.get("content"), list) for m in messages)
+        names = [] if data.get("final") or has_attachment else chat_tools.offered(settings)
         tools = [chat_tools.tool_schema(n) for n in names]
         return self.generate(
             cfg, "console", messages, data.get("max_tokens", 1024), data.get("temperature", 0.7), tools, names,
@@ -644,7 +704,7 @@ class Service:
                 not isinstance(m, dict)
                 or set(m) != {"role", "content"}
                 or m["role"] not in ("system", "user", "assistant")
-                or not isinstance(m["content"], str)
+                or not isinstance(m["content"], (str, list))
                 for m in messages
             )
             or messages[-1]["role"] != "user"
@@ -654,6 +714,13 @@ class Service:
             or not 0 <= temperature <= 2
         ):
             raise ValueError
+        # OCR clients may omit max_tokens even when transcribing several full pages.
+        if "max_tokens" not in data and any(
+            isinstance(part, dict) and part.get("type") == "image_url"
+            for m in messages if isinstance(m["content"], list)
+            for part in m["content"]
+        ):
+            tokens = 4096
         return self.generate(cfg, uid, messages, tokens, temperature)
 
     def generate(self, cfg, uid, messages, tokens, temperature, tools=None, names=(), ticket_id=None):
@@ -672,6 +739,8 @@ class Service:
         me = {**jobs.identity(), "job_id": "inference"}
         marker = jobs.inference_wait_path(url)
         with self.lock:
+            if self.lifecycle == "stopping":
+                return response("stopping", 503)
             if len(self.queue) >= 20:
                 return response("queue_full", 429)
             self.queue.append(ticket)
@@ -707,7 +776,17 @@ class Service:
             if runtime.guarded(cfg, "console" if uid == "console" else "api"):
                 status = "gpu_not_assigned"
                 return response(status, 403)
-            used, limit = context_usage(cfg, messages, tools)
+            try:
+                text_messages, images = vision.for_count(messages)
+            except ValueError:
+                status = "invalid_image"
+                return response(status, 422)
+            if images and not runtime.http(cfg, "/props").get("modalities", {}).get("vision"):
+                status = "vision_unavailable"
+                return response(status, 409)
+            used, limit = context_usage(cfg, text_messages, tools)
+            # Configured projector limit plus delimiters. Never send base64 to the tokenizer.
+            used += images * (2048 + 32)
             if used + tokens > limit:
                 status = "context_length_exceeded"
                 return response(

@@ -142,3 +142,13 @@ label.block {display:block}
 #approval-bar {position:sticky;top:0;z-index:3;padding:12px 4%;background:#fff1d6;color:#7a4300;border-bottom:1px solid #f0c36d}
 #approval-bar button {margin:0 0 0 12px;background:#3454cf;color:white;border:none;border-radius:7px;padding:7px 14px;font:inherit;font-weight:600;cursor:pointer}
 nav#tabs button.waiting::after {content:"確認待ち";margin-left:8px;padding:1px 7px;border-radius:9px;background:#f5a524;color:#1d2430;font-size:11px;font-weight:700}
+nav#tabs #exit-app {order:8;margin-top:auto;border:1px solid #415576;color:#e8eeff}
+nav#tabs #exit-app:hover {background:#88334a}
+.attach-bar {display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.attachment {font-size:13px;color:#30456c}
+main button.help {position:relative;padding:0;border:1px solid #91a3bc;color:#465a7c;background:white;width:22px;height:22px;border-radius:50%;margin:0;font-size:13px;cursor:help}
+.help [role=tooltip] {position:absolute;left:50%;transform:translateX(-35%);bottom:30px;display:none;z-index:5;min-width:min(240px,56vw);padding:12px 14px;border-radius:9px;background:#152440;color:white;text-align:left;font-weight:400;line-height:1.6;box-shadow:0 8px 20px #10223a22}
+.help:hover span,.help:focus span {display:block}
+.settings .profiles {grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr))}
+.settings button.profile {margin:0;min-height:85px;justify-content:center}
+@media(max-width:800px){nav#tabs #exit-app {margin:0} .grid {grid-template-columns:minmax(0,1fr)} .pill{white-space:normal}}
