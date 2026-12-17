@@ -253,6 +253,25 @@ class BackgroundJobTests(unittest.TestCase):
                                                                "wait_seconds": 30})).structuredContent
                     state = (await call("job_status", {"job_id": first["job_id"]})).structuredContent
                     self.assertEqual(other["status"], "model_busy", (other, state))
+                    # Between two steps the model is free for one chat or app request, and the job
+                    # says it waits for its next step while that request is answered.
+                    url = f"http://127.0.0.1:{server.server_port}"
+                    with patch.dict(os.environ, {"QWEN_MODEL_LOCK_DIR": env["QWEN_MODEL_LOCK_DIR"]}):
+                        app = {**jobs.identity(), "job_id": "inference"}
+                        jobs.inference_wait_path(url).write_text(json.dumps(app))
+                        deadline = time.monotonic() + 15
+                        while jobs.acquire(jobs.model_lock_path(url), app) is not True:
+                            self.assertLess(time.monotonic(), deadline, "the job never let the model go")
+                            await anyio.sleep(0.05)
+                        jobs.release(jobs.inference_wait_path(url), app)
+                        try:
+                            deadline = time.monotonic() + 15
+                            while not jobs.live_holder(jobs.dev_wait_path(url)):
+                                self.assertLess(time.monotonic(), deadline, "the job did not wait for its turn")
+                                await anyio.sleep(0.05)
+                            self.assertEqual(jobs.live_holder(jobs.dev_lock_path(url))["job_id"], first["job_id"])
+                        finally:
+                            jobs.release(jobs.model_lock_path(url), app)
                     stop = (await call("task_stop", {"task_id": first["task_id"],
                                                      "reason": "operator wants a pause"})).structuredContent
                     self.assertEqual(stop["status"], "stop_requested", stop)

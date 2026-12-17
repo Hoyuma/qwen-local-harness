@@ -92,3 +92,53 @@ textarea {width:98%;resize:vertical}
 .answers section {padding:14px;border:1px solid var(--line);border-radius:10px}
 .answers .chosen {border:2px solid var(--accent);background:#f2f5ff}
 .answers pre {white-space:pre-wrap;font:inherit}
+/* model settings */
+.note.ok {background:var(--okbg);color:var(--ok)} .note.warn {background:var(--warnbg);color:var(--warn)}
+main button.primary {background:#3454cf;color:white} main button.primary:hover {background:#23419f}
+main button:disabled {opacity:.5;cursor:default}
+.settings h2 {margin-top:22px;display:flex;gap:10px;align-items:center}
+.profiles {display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin:14px 0}
+main button.profile {display:flex;flex-direction:column;align-items:flex-start;gap:6px;text-align:left;background:white;
+  color:var(--text);border:1px solid var(--line);border-radius:11px;padding:14px 16px;margin:0}
+main button.profile:hover {background:#f3f6ff;color:var(--text)}
+main button.profile.chosen {border:2px solid var(--accent);background:#f2f5ff;color:#24427d}
+.profile small {letter-spacing:0;font-weight:400}
+.changed {color:var(--accent);font-weight:700}
+.overrides {display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;margin:10px 0}
+.overrides label {display:flex;flex-direction:column;gap:3px} .overrides input {margin:0}
+.choices {display:flex;flex-wrap:wrap;gap:6px 18px;margin:10px 0;align-items:center}
+.choices input {margin:0 5px 0 0;padding:0}
+input.wide {width:100%}
+details > summary {cursor:pointer;font-weight:600;color:#284ac6;margin:8px 0}
+details.inline {display:inline-block}
+/* chat */
+.chat-head {display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+.chat-head h1 {margin:12px 0 4px}
+.chat {display:grid;grid-template-columns:220px 1fr;gap:16px;align-items:start}
+.chat > * {min-width:0}
+.conversations {position:sticky;top:60px;max-height:80vh;overflow:auto}
+main button.conversation {display:block;width:100%;text-align:left;background:none;color:var(--text);font-weight:400;
+  padding:8px 10px;margin:2px 0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+main button.conversation.active {background:#e2ebfb;font-weight:600}
+.turn .prompt {background:#eaf0ff;border-radius:10px;padding:12px 14px;white-space:pre-wrap}
+.turn-head {display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:12px 0}
+.answers section.answer {display:flex;flex-direction:column;gap:6px;min-width:0}
+.answer header {display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.answer .text {white-space:pre-wrap;line-height:1.6}
+.answer footer {display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:auto}
+.answer footer small {margin-right:auto;letter-spacing:0;font-weight:400}
+.steps details.step summary {font-weight:400;color:var(--text);margin:3px 0}
+.steps pre {max-height:220px}
+.approval {border:1px solid #f0c36d} .approval ul {margin:4px 0 4px 18px;padding:0}
+pre.diff {max-height:300px}
+.composer textarea {width:100%;margin:6px 0}
+.composer .tools, .composer .gen {width:100%}
+.gen label, .tools label {letter-spacing:0;font-weight:400}
+label.block {display:block}
+@media(max-width:900px){ .chat {grid-template-columns:1fr} .conversations {position:static;max-height:none} }
+.composer-bar .spacer {flex:1}
+.composer-bar select {margin:0}
+/* a tool question waiting in the chat */
+#approval-bar {position:sticky;top:0;z-index:3;padding:12px 4%;background:#fff1d6;color:#7a4300;border-bottom:1px solid #f0c36d}
+#approval-bar button {margin:0 0 0 12px;background:#3454cf;color:white;border:none;border-radius:7px;padding:7px 14px;font:inherit;font-weight:600;cursor:pointer}
+nav#tabs button.waiting::after {content:"確認待ち";margin-left:8px;padding:1px 7px;border-radius:9px;background:#f5a524;color:#1d2430;font-size:11px;font-weight:700}

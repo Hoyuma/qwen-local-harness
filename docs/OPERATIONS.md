@@ -236,7 +236,9 @@ Claude Code では設定ファイルを `permissions.deny`（例：`Edit(//C:/pa
     - テストの実行中なら、記録しておいたテストのプロセス（`sessions/<task>/gate.proc`）も止めます。両方が止まったことを確かめてから、タスクのロックを外します。止まらなかったときは `stop_failed` と、残っている PID を返します。
     - Windows では `taskkill /T` で子孫ごと止めます。Linux と macOS では、子孫をたどって止めます。自分のグループを率いるプロセスはグループごと、そうでないプロセス（adopt したサーバーなど）は PID で止めます。
   - `reason` は必須で、監査ログに `stop_requested`（actor 付き）として残ります。
-- 1タスクにつき実行中のジョブは1つ（`task_busy`）。モデルを使うジョブは、同じエンドポイント（例：127.0.0.1:8081）に対してマシン全体で1つ（`model_busy`）。ロックは `%TEMP%/qwen-local-harness/model-<host>-<port>.lock` で、MCP プロセスをまたいで排他します（古い MCP プロセスが残っていても重なりません）。テストだけの `run_gate` とレビューはモデルのロックを取りません。
+- 1タスクにつき実行中のジョブは1つ（`task_busy`）。モデルを使うジョブは、同じエンドポイント（例：127.0.0.1:8081）に対してマシン全体で1つ（`model_busy`）。この排他は開発ロック `%TEMP%/qwen-local-harness/model-<host>-<port>.jobs` で、ジョブの間ずっと持ちます。MCP プロセスをまたいで排他します（古い MCP プロセスが残っていても重なりません）。
+- モデルそのものはモデルロック `model-<host>-<port>.lock` で、1回の要求の間だけ持ちます。開発ジョブはステップごとに取り、ツール、テスト、レビューの間は手放すので、その合間に操作画面のチャットとアプリの要求が1件ずつ入ります。開発が優先です：ジョブが次のステップを待つ間（`.devwait`）はチャットとアプリの新しい要求を始めず、ジョブは各ステップの前に待っている要求（`.inference`）を最大1件だけ先に通します。待った時間はそのターンの時間予算に数えません（タスク全体の制限には数えます）。待っている間の停止依頼は、その場で区切りの停止になります。テストだけの `run_gate` とレビューはモデルのロックを取りません。
+- 1スロット（並列数1）では、間にチャットが入ると開発ジョブのプロンプトキャッシュが入れ替わり、次のステップで履歴を読み直す時間がかかります（`--cache-ram` で戻る分は短くなります）。チャットやアプリを使わない間は従来と同じです。
 - ジョブの記録は `sessions/<task>/jobs/<job_id>.json`（出力は `.log`、起動時の情報は `.launch`）。生死は **PID と起動時刻の組** で判定し、PID が使い回されても誤判定しません。記録が実行中のままプロセスが消えていれば `orphaned` と報告し、そのロックは次の取得時に回収されます。
 - Windows では `CREATE_NO_WINDOW`（見えないコンソール）、`CREATE_NEW_PROCESS_GROUP`、可能なら `CREATE_BREAKAWAY_FROM_JOB` で起動し、breakaway が拒否された環境ではフラグを外して起動し直します。そのときホストの Job Object が kill-on-close だと、ホストの終了とともにジョブも終わります（`host_detached: false`、`orphaned` で検出）。Claude デスクトップアプリ上では breakaway が許可されていることを確認済みです。
 - 以前の `DETACHED_PROCESS` はコンソールを持たないため、その子（テスト、git、taskkill）がそれぞれ新しいウィンドウを開いていました。ハーネスが起動するプロセスはすべて `procs.run` / `procs.popen` / `procs.check_output` を通り、Windows では `CREATE_NO_WINDOW` が付きます。
@@ -281,7 +283,7 @@ ranges = { ctx = [4096, 32768], batch = [256, 2048], ubatch = [128, 2048] }
   - 例：`actors = { harness = ["claude", "operator"], user = ["operator", "console"] }` と書くと、使用者が `user` のあいだも、人の CLI（operator）と操作画面（console）は操作できます。Claude（MCP）は操作できません。
   - actor は `operator`、`claude`、`console` の 3 つです。`console` は操作画面のためのもので、権限は operator と同じです（adopt、`--force`、set-owner ができます）。監査ログで区別するために分けています。
 - GPU の使用者の切り替え（`set-owner`）は人だけの操作です。モデルのロックを持つ作業や runtime のジョブが動いているあいだは拒否します（`model_busy`、`runtime_busy`）。`gpu-owner.txt` を書き換え、同じフォルダーの `gpu-owner-history.jsonl` と runtime の監査ログに、変更前と変更後、actor、理由を残します。COORDINATION.md は書き換えません。複数のセッションで開発しているあいだは、司令塔が切り替えます。
-- 起動・停止・変更はジョブとして実行し、`wait_seconds` を過ぎると `job_id` を返します（`job_status` で受け取ります）。モデルロックを取るので、Qwen の作業と重なりません。
+- 起動・停止・変更はジョブとして実行し、`wait_seconds` を過ぎると `job_id` を返します（`job_status` で受け取ります）。開発ロックとモデルロックの両方を取るので、Qwen の作業のステップの合間に再起動することはありません。
 - 再起動は `min_interval_seconds` と `max_per_hour` で制限します（`rate_limited` と `retry_after_seconds`）。人は CLI の `--force` で上限を越えられます。
 - 止めた作業は `resume_workspace_task` で再開します。各実行で `/props` の n_ctx を読み直すので、圧縮のしきい値（n_ctx の 78%）も新しい値に合わせて変わります。チェックポイントの `runtime_history` に、実行ごとの n_ctx、モデル、ビルドが残ります。
 - 記録は `state_dir` の `state.json`（今のサーバーの PID と起動時刻、プロファイル、引数）、`audit.jsonl`（操作ごとの actor、reason、変更前後の値、結果、速度、所要時間）、`logs/server-*.log`（サーバーの出力）です。

@@ -16,7 +16,9 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from . import jobs, runtime, tasks
+from . import chat_tools, jobs, runtime, tasks
+from .workspace import atomic_write
+from .agent import TOOL_CALL_TEXT, TOOL_MARKUP
 
 
 def sha(s):
@@ -40,15 +42,13 @@ async def read(request):
     return data
 
 
-def context_usage(cfg, messages):
+def context_usage(cfg, messages, tools=None):
     """Count the rendered prompt on the active model, including template overhead."""
     limit = runtime.props(cfg)["n_ctx"]
-    template = runtime.http(
-        cfg,
-        "/apply-template",
-        {"messages": messages, "chat_template_kwargs": {"enable_thinking": False}},
-        timeout=30,
-    )
+    body = {"messages": messages, "chat_template_kwargs": {"enable_thinking": False}}
+    if tools:
+        body["tools"] = tools
+    template = runtime.http(cfg, "/apply-template", body, timeout=30)
     encoded = runtime.http(
         cfg,
         "/tokenize",
@@ -56,6 +56,71 @@ def context_usage(cfg, messages):
         timeout=30,
     )
     return len(encoded["tokens"]), limit
+
+
+CONSOLE_WAIT = 600  # seconds the console's own chat waits for its turn
+API_WAIT = 120      # seconds an app waits; a development step can take this long
+TOOL_OPS = ("folders", "folder_add", "folder_remove", "tool", "changes", "apply", "discard", "revert")
+
+
+def console_messages(messages):
+    """Messages of a console tool conversation: text turns plus assistant tool calls and tool results."""
+    if not isinstance(messages, list) or not 1 <= len(messages) <= 400:
+        raise ValueError
+    for m in messages:
+        if not isinstance(m, dict) or m.get("role") not in ("system", "user", "assistant", "tool"):
+            raise ValueError
+        if m["role"] == "tool":
+            if set(m) != {"role", "tool_call_id", "content"} or not all(
+                isinstance(m[k], str) for k in ("tool_call_id", "content")
+            ):
+                raise ValueError
+        elif m["role"] == "assistant" and "tool_calls" in m:
+            if set(m) - {"role", "content", "tool_calls"} or not isinstance(m["tool_calls"], list):
+                raise ValueError
+            if m.get("content") is not None and not isinstance(m["content"], str):
+                raise ValueError
+            for call in m["tool_calls"]:
+                function = call.get("function") if isinstance(call, dict) else None
+                if (
+                    not isinstance(function, dict)
+                    or not isinstance(call.get("id"), str)
+                    or not isinstance(function.get("name"), str)
+                    or not isinstance(function.get("arguments"), str)
+                ):
+                    raise ValueError
+        elif set(m) != {"role", "content"} or not isinstance(m["content"], str):
+            raise ValueError
+    if messages[-1]["role"] not in ("user", "tool"):
+        raise ValueError
+
+
+def reply_message(choice, allowed):
+    """The assistant message to keep: reasoning removed, tool calls checked against the offered tools."""
+    message = dict(choice.get("message") or {})
+    content = message.get("content")
+    if isinstance(content, str) and content.lstrip().startswith("<think>") and "</think>" in content:
+        content = content.partition("</think>")[2].lstrip()
+    calls = []
+    for call in message.get("tool_calls") or []:
+        function = call.get("function") or {}
+        arguments = function.get("arguments")
+        if not isinstance(arguments, str):
+            arguments = json.dumps(arguments if arguments is not None else {}, ensure_ascii=False)
+        calls.append({"id": str(call.get("id") or "call_" + uuid.uuid4().hex[:12]), "type": "function",
+                      "function": {"name": str(function.get("name", "")), "arguments": arguments}})
+    problems = []
+    for call in calls:
+        if call["function"]["name"] not in allowed:
+            problems.append("unknown tool " + call["function"]["name"])
+        elif TOOL_MARKUP.search(call["function"]["arguments"]):
+            problems.append("misparsed arguments")
+    if not calls and isinstance(content, str) and TOOL_CALL_TEXT.search(content):
+        problems.append("a tool call written as text")
+    out = {"role": "assistant", "content": content if isinstance(content, str) else None}
+    if calls:
+        out["tool_calls"] = calls
+    return out, problems
 
 
 class Service:
@@ -66,7 +131,12 @@ class Service:
         self.changes = {}
         self.queue = deque()
         self.active = None
+        self.abandoned = set()  # console tickets whose wait the person stopped
         self.url = f"http://127.0.0.1:{port}"
+        protected = [sources.home, getattr(sources, "runtime_config", None) and sources.runtime_config.parent]
+        if policy:
+            protected.append(Path(policy).parent)
+        self.tools = chat_tools.Tools(self.db, protected)
         with closing(sqlite3.connect(self.db)) as db:
             db.executescript("""
             CREATE TABLE IF NOT EXISTS clients(id TEXT PRIMARY KEY, name TEXT, token TEXT UNIQUE,
@@ -145,6 +215,22 @@ class Service:
         try:
             data = await read(request)
             op = data.pop("op")
+            if op in TOOL_OPS:
+                try:
+                    return JSONResponse(await anyio.to_thread.run_sync(self.tool_op, op, data))
+                except (ValueError, OSError) as error:
+                    return response("refused", 400, message=str(error)[:300])
+            if op == "abandon":
+                with self.lock:
+                    if isinstance(data.get("ticket"), str) and any(t[0] == data["ticket"] for t in self.queue):
+                        self.abandoned.add(data["ticket"])
+                        return response("abandoned")
+                return response("not_waiting")
+            if op == "agent":
+                cfg, _ = self.sources.config()
+                if not cfg:
+                    return response("runtime_unconfigured", 503)
+                return await anyio.to_thread.run_sync(self.agent_step, cfg, data)
             if op in ("stop_task", "resume_task"):
                 project, folder = self.sources.find_task(self.sources.projects(), data["task_id"])
                 if not folder:
@@ -205,6 +291,10 @@ class Service:
                 return response("saved")
             if op == "delete":
                 self.sql("DELETE FROM chats WHERE id=?", data["id"])
+                answers = data.get("answers", [])
+                if not isinstance(answers, list) or not all(isinstance(a, str) for a in answers):
+                    raise ValueError
+                self.tools.discard(answers)
                 return response("deleted")
             if op == "shutdown":
                 with self.lock:
@@ -220,11 +310,17 @@ class Service:
             if op == "queue":
                 labels = {c["id"]: c["name"] for c in self.sql("SELECT id,name FROM clients")}
                 labels["console"] = "チャット"
+                cfg, _ = self.sources.config()
+                url = runtime.base_url(cfg) if cfg else None
+                job = jobs.live_holder(jobs.dev_lock_path(url)) if url else None
+                step = jobs.live_holder(jobs.model_lock_path(url)) if url else None
                 with self.lock:
                     return response(
                         "ok",
-                        active=labels.get(self.active),
-                        waiting=[labels.get(c, "失効") for _, c in self.queue],
+                        active=labels.get(self.active) or ("開発の 1 ステップ" if step and step.get("job_id") == "step" else None),
+                        waiting=([ "開発の次のステップ"] if url and jobs.live_holder(jobs.dev_wait_path(url)) else [])
+                        + [labels.get(c, "失効") for _, c in self.queue],
+                        development=job and {"task_id": job.get("task_id"), "job_id": job.get("job_id")},
                     )
             if op == "list":
                 with self.lock:
@@ -309,7 +405,7 @@ class Service:
                 "ok",
                 revision=revision,
                 running=runtime.health(cfg),
-                busy=jobs.model_lock_path(runtime.base_url(cfg)).exists(),
+                busy=bool(jobs.model_busy(runtime.base_url(cfg))),
                 owner=runtime.owner(cfg),
                 **profiles,
             )
@@ -342,7 +438,7 @@ class Service:
                 revision=revision,
                 params={k: v for k, v in params.items() if k != "extra_args"},
                 restart=bool(state and not same),
-                busy=jobs.model_lock_path(runtime.base_url(cfg)).exists(),
+                busy=bool(jobs.model_busy(runtime.base_url(cfg))),
                 rate=runtime.rate(cfg),
             )
         reason = data["reason"]
@@ -382,7 +478,7 @@ class Service:
                 return response("unchanged", id=cid)
             if state and action == "apply" and runtime.rate(cfg)["retry_after_seconds"]:
                 return response("rate_limited", 429, **runtime.rate(cfg))
-            if when == "now" and jobs.model_lock_path(runtime.base_url(cfg)).exists():
+            if when == "now" and bool(jobs.model_busy(runtime.base_url(cfg))):
                 return response("model_busy", 409)
             change = {
                 "id": cid,
@@ -440,6 +536,97 @@ class Service:
             change["status"] = "failed"
         self.log(uid, "runtime", change["status"])
 
+    def settings(self, data):
+        settings = data.get("settings") or {}
+        if (
+            not isinstance(settings, dict)
+            or set(settings) - {"mode", "folder", "web", "allow"}
+            or settings.get("mode", "off") not in chat_tools.MODES
+            or not isinstance(settings.get("web", False), bool)
+            or not isinstance(settings.get("allow", []), list)
+            or set(settings.get("allow", [])) - {"web", "write", "command"}
+        ):
+            raise ValueError("Invalid tool settings")
+        if settings.get("folder"):
+            self.tools.folder(settings["folder"])
+        return settings
+
+    def tool_op(self, op, data):
+        tools = self.tools
+        if op == "folders":
+            projects = self.sources.projects()["projects"]
+            known = {f["path"] for f in tools.folders()}
+            suggestions = [
+                {"name": p["name"], "path": str(p["workspace"])}
+                for p in projects
+                if p.get("workspace") and str(Path(p["workspace"]).resolve()) not in known
+            ]
+            return {"status": "ok", "folders": tools.folders(), "suggestions": suggestions}
+        if op == "folder_add":
+            return {"status": "added", "id": tools.add_folder(data["name"], data["path"])}
+        if op == "folder_remove":
+            tools.remove_folder(data["id"])
+            return {"status": "removed"}
+        if op == "discard":
+            answers = data["answers"]
+            if not isinstance(answers, list) or not all(isinstance(a, str) for a in answers):
+                raise ValueError("answers")
+            tools.discard(answers)
+            return {"status": "discarded"}
+        answer = data["answer"]
+        if not isinstance(answer, str) or not 0 < len(answer) <= 64:
+            raise ValueError("answer")
+        if op == "changes":
+            return {"status": "ok", "changes": tools.changes(answer)}
+        if op == "apply":
+            result = tools.apply(answer)
+            self.log("console", "chat.apply", result["status"])
+            return result
+        if op == "revert":
+            result = tools.revert(answer)
+            self.log("console", "chat.revert", result["status"])
+            return result
+        # op == "tool": one call the model asked for
+        settings = self.settings(data)
+        drafting = data.get("draft", False) is True
+        call = data["call"]
+        name = call["function"]["name"]
+        try:
+            arguments = json.loads(call["function"]["arguments"] or "{}")
+        except ValueError:
+            return {"status": "error", "result": {"error": "The arguments are not valid JSON"}}
+        if not isinstance(arguments, dict):
+            return {"status": "error", "result": {"error": "Arguments must be a JSON object"}}
+        verdict, reasons = chat_tools.decision(settings, name, arguments, drafting)
+        summary = {"category": chat_tools.SPECS.get(name, ("?",))[0], "summary": chat_tools.summarize(name, arguments)}
+        if verdict == "deny":
+            return {"status": "denied", "reasons": reasons, **summary,
+                    "result": {"error": "Not allowed in this conversation: " + "; ".join(reasons)}}
+        if verdict == "ask" and data.get("approved") is not True:
+            preview = tools.preview(settings, answer, drafting, name, arguments)
+            return {"status": "needs_approval", "reasons": reasons, "preview": preview, **summary}
+        try:
+            result = tools.run(settings, answer, drafting, name, arguments)
+            status = "ok"
+        except (ValueError, OSError, KeyError) as error:
+            result, status = {"error": str(error)[:500]}, "error"
+        self.log("console", "chat.tool." + name, status)
+        return {"status": status, "decision": verdict, "reasons": reasons, **summary, "result": result}
+
+    def agent_step(self, cfg, data):
+        """One model request of a console tool conversation. Tools come from the settings, not the caller."""
+        if set(data) - {"messages", "settings", "max_tokens", "temperature", "final", "ticket"}:
+            raise ValueError
+        settings = self.settings(data)
+        messages = data["messages"]
+        console_messages(messages)
+        names = [] if data.get("final") else chat_tools.offered(settings)
+        tools = [chat_tools.tool_schema(n) for n in names]
+        return self.generate(
+            cfg, "console", messages, data.get("max_tokens", 1024), data.get("temperature", 0.7), tools, names,
+            data.get("ticket"),
+        )
+
     def chat(self, cfg, uid, data):
         if (
             set(data) - {"model", "messages", "stream", "max_tokens", "temperature"}
@@ -467,8 +654,23 @@ class Service:
             or not 0 <= temperature <= 2
         ):
             raise ValueError
-        ticket = (uuid.uuid4().hex, uid)
-        deadline = time.monotonic() + 30
+        return self.generate(cfg, uid, messages, tokens, temperature)
+
+    def generate(self, cfg, uid, messages, tokens, temperature, tools=None, names=(), ticket_id=None):
+        if (
+            type(tokens) is not int
+            or not 1 <= tokens <= 4096
+            or type(temperature) not in (int, float)
+            or not 0 <= temperature <= 2
+        ):
+            raise ValueError
+        if ticket_id is not None and (not isinstance(ticket_id, str) or not 0 < len(ticket_id) <= 64):
+            raise ValueError
+        ticket = (ticket_id or uuid.uuid4().hex, uid)
+        deadline = time.monotonic() + (CONSOLE_WAIT if uid == "console" else API_WAIT)
+        url = runtime.base_url(cfg)
+        me = {**jobs.identity(), "job_id": "inference"}
+        marker = jobs.inference_wait_path(url)
         with self.lock:
             if len(self.queue) >= 20:
                 return response("queue_full", 429)
@@ -478,12 +680,22 @@ class Service:
         try:
             while time.monotonic() < deadline:
                 with self.lock:
+                    if ticket[0] in self.abandoned:
+                        self.abandoned.discard(ticket[0])
+                        status = "cancelled"
+                        return response(status, 409)
                     if self.queue[0] == ticket:
-                        owner, _, busy = runtime.take_model_lock(cfg, False, "inference")
-                        if owner:
+                        # A development step waiting for the model goes first (jobs.take_turn).
+                        if not jobs.live_holder(jobs.dev_wait_path(url)) and \
+                                jobs.acquire(jobs.model_lock_path(url), me) is True:
+                            owner = me
                             self.queue.popleft()
                             self.active = uid
+                            jobs.release(marker, me)
                             break
+                        if not marker.exists():
+                            marker.parent.mkdir(parents=True, exist_ok=True)
+                            atomic_write(marker, json.dumps({**me, "at": time.time()}).encode())
                 time.sleep(0.2)
             if not owner:
                 return response("model_busy", 409)
@@ -495,7 +707,7 @@ class Service:
             if runtime.guarded(cfg, "console" if uid == "console" else "api"):
                 status = "gpu_not_assigned"
                 return response(status, 403)
-            used, limit = context_usage(cfg, messages)
+            used, limit = context_usage(cfg, messages, tools)
             if used + tokens > limit:
                 status = "context_length_exceeded"
                 return response(
@@ -511,19 +723,30 @@ class Service:
                     },
                 )
             started = time.monotonic()
-            result = runtime.http(
-                cfg,
-                "/v1/chat/completions",
-                {
-                    "messages": messages,
-                    "max_tokens": tokens,
-                    "temperature": temperature,
-                    "stream": False,
-                    "chat_template_kwargs": {"enable_thinking": False},
-                },
-                timeout=500,
-            )
+            body = {
+                "messages": messages,
+                "max_tokens": tokens,
+                "temperature": temperature,
+                "stream": False,
+                "chat_template_kwargs": {"enable_thinking": False},
+            }
+            if tools:
+                body.update(tools=tools, tool_choice="auto", parallel_tool_calls=False)
+            result = runtime.http(cfg, "/v1/chat/completions", body, timeout=500)
             choice = result["choices"][0]
+            if tools is not None:
+                message, problems = reply_message(choice, names)
+                status = "completed"
+                return response(
+                    status,
+                    elapsed=round(time.monotonic() - started, 2),
+                    usage=result.get("usage", {}),
+                    prompt_tokens=used,
+                    context_limit=limit,
+                    finish_reason=choice.get("finish_reason"),
+                    message=message,
+                    problems=problems,
+                )
             content = choice["message"]["content"]
             if not isinstance(content, str):
                 raise ValueError
@@ -551,7 +774,9 @@ class Service:
             with self.lock:
                 if ticket in self.queue:
                     self.queue.remove(ticket)
+                if not self.queue:
+                    jobs.release(marker, me)
                 if owner:
-                    jobs.release(jobs.model_lock_path(runtime.base_url(cfg)), owner)
+                    jobs.release(jobs.model_lock_path(url), owner)
                     self.active = None
             self.log(uid, "chat", status)

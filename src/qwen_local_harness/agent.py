@@ -1033,6 +1033,28 @@ def run(args):
             remaining=min(remaining,task_left)
             if remaining<=0 and task_time_up(state,audit):
                 break
+        # The model is held only for this request; chat and apps may use it while the tool runs.
+        turn={**jobs.identity(),"job_id":"step","task_id":Path(checkpoint).parent.name,"checkpoint":str(checkpoint)}
+        try:
+            waited=jobs.take_turn(turn,lambda:jobs.stop_requested(checkpoint))
+        except jobs.ModelWaitStopped:
+            stop=jobs.stop_requested(checkpoint) or {}
+            state["pause_reason"]="stopped_by_request"
+            audit_event(audit,"stop","harness",{"mode":"checkpoint",**stop})
+            break
+        if waited>=1:
+            # Waiting for chat or an app does not use up this turn; the task's own limit still holds.
+            deadline+=waited
+            audit_event(audit,"model_wait","harness",{"seconds":round(waited,1)})
+            remaining=deadline-time.monotonic()
+            task_left=autogate.task_remaining(state)
+            if task_left is not None:
+                remaining=min(remaining,task_left)
+            if remaining<=0:
+                jobs.end_turn(turn)
+                if not task_time_up(state,audit):
+                    state["pause_reason"]="time_budget"
+                break
         try:
             with open_request("/v1/chat/completions",{"model":props["model_alias"],"messages":conversation,
                 "tools":tools,"tool_choice":"required","temperature":0,"max_tokens":step_output,
@@ -1047,6 +1069,8 @@ def run(args):
             if not task_time_up(state,audit):
                 state["pause_reason"]="time_budget"
             break
+        finally:
+            jobs.end_turn(turn)
         if task_time_up(state,audit):
             # The reply arrived after the task limit: do not run its tool call.
             break

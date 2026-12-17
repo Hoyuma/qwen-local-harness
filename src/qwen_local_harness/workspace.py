@@ -104,6 +104,8 @@ def atomic_write(path, data):
 
 
 class Files:
+    suffixes = VISIBLE  # the file types the tools may read or write
+
     def __init__(self, root):
         self.root = root.resolve(strict=True)
         if not self.root.is_dir():
@@ -132,7 +134,7 @@ class Files:
         if directory:
             if not path.is_dir():
                 raise ValueError("Directory does not exist")
-        elif not new_directory and path.suffix.lower() not in VISIBLE:
+        elif not new_directory and path.suffix.lower() not in self.suffixes:
             raise ValueError("Unsupported file type")
         return path
 
