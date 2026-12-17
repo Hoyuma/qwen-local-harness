@@ -121,3 +121,44 @@ class GatewayTests(RuntimeFixture):
             self.assertEqual(
                 self.web.delete("/management/changes/" + cid, headers=headers).json()["status"], "cancelled"
             )
+
+    def test_console_tools_ask_before_writing_and_apps_get_no_tools(self):
+        work = self.root.parent / (self.root.name + "-work")
+        work.mkdir()
+        self.addCleanup(lambda: __import__("shutil").rmtree(work, ignore_errors=True))
+        (work / "a.md").write_text("old\n", encoding="utf8")
+        folder = self.web.post("/control", json={"op": "folder_add", "name": "w", "path": str(work)}).json()["id"]
+        refused = self.web.post("/control", json={"op": "folder_add", "name": "h", "path": str(self.root)})
+        self.assertEqual(refused.status_code, 400)
+        settings = {"mode": "ask", "folder": folder, "web": False}
+        call = {"id": "c1", "type": "function",
+                "function": {"name": "edit_file", "arguments": json.dumps({"path": "a.md", "old": "old", "new": "new"})}}
+        body = {"op": "tool", "settings": settings, "answer": "a1", "call": call}
+        asked = self.web.post("/control", json=body).json()
+        self.assertEqual(asked["status"], "needs_approval")
+        self.assertIn("+new", asked["preview"])
+        self.assertEqual((work / "a.md").read_text(encoding="utf8"), "old\n")
+        done = self.web.post("/control", json=dict(body, approved=True)).json()
+        self.assertEqual(done["status"], "ok")
+        self.assertEqual((work / "a.md").read_text(encoding="utf8"), "new\n")
+        denied = self.web.post("/control", json=dict(body, settings=dict(settings, mode="read"), approved=True)).json()
+        self.assertEqual(denied["status"], "denied")
+        self.assertEqual(self.web.post("/control", json={"op": "revert", "answer": "a1"}).json()["status"], "reverted")
+        # The model is asked with the tools the settings offer, never with tools named by the caller.
+        reply = {"choices": [{"message": {"content": None, "tool_calls": [{"id": "x", "type": "function", "function": {
+            "name": "run_command", "arguments": "{\"command\": \"ls\"}"}}]}, "finish_reason": "tool_calls"}]}
+        with (
+            patch("qwen_local_harness.service.context_usage", return_value=(10, 4096)),
+            patch.object(runtime, "http", return_value=reply) as upstream,
+        ):
+            step = self.web.post("/control", json={"op": "agent", "settings": dict(settings, mode="read"),
+                                                   "messages": [{"role": "user", "content": "hi"}]}).json()
+            self.assertTrue(upstream.called, step)
+            offered = [t["function"]["name"] for t in upstream.call_args.args[2]["tools"]]
+        self.assertEqual(offered, ["list_files", "read_file", "find_text"])
+        self.assertEqual(step["problems"], ["unknown tool run_command"])
+        self.assertEqual(self.web.post("/control", json={"op": "agent", "tools": [], "settings": settings,
+                                                         "messages": [{"role": "user", "content": "hi"}]}).status_code, 422)
+        _, headers = self.issue("inference")
+        app = {"model": "qwen-local", "messages": [{"role": "user", "content": "hi"}], "settings": settings}
+        self.assertEqual(self.web.post("/v1/chat/completions", json=app, headers=headers).status_code, 422)

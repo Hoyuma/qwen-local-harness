@@ -4,6 +4,11 @@ Arguments mirror llama-server (-c, -b, -ub, -hf/-m, --host, --port). Environment
 FAKE_STARTUP_SECONDS  delay before /health reports ok (default 0.3)
 FAKE_MAX_CTX          exit with an out-of-memory message when -c exceeds it
 FAKE_CLAMP_CTX        report this n_ctx in /props when -c exceeds it (an applied-value mismatch)
+FAKE_CHAT_SECONDS     delay before each /v1/chat/completions answer (default 0)
+
+/v1/chat/completions answers "sample <number of messages>". With tools, a user message containing
+"TOOL <name> <json arguments>" makes the first reply a call of that tool; after a tool result the
+reply is "done: <first 60 characters of the result>".
 """
 import json
 import os
@@ -56,10 +61,21 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", 0))) or b"{}")
         if self.path == "/v1/chat/completions":
+            time.sleep(float(os.environ.get("FAKE_CHAT_SECONDS", "0")))
+            messages = body["messages"]
+            if body.get("tools") and messages[-1]["role"] == "tool":
+                return self.reply(200, {"choices": [{"message": {"content": "done: " + messages[-1]["content"][:60]},
+                                                     "finish_reason": "stop"}]})
+            last = messages[-1]["content"] if messages[-1]["role"] == "user" else ""
+            if body.get("tools") and "TOOL " in last:
+                name, _, arguments = last.split("TOOL ", 1)[1].partition(" ")
+                return self.reply(200, {"choices": [{"message": {"content": None, "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": name, "arguments": arguments}}]},
+                    "finish_reason": "tool_calls"}]})
             return self.reply(200, {"choices":[{"message":{"content":"sample " + str(len(body["messages"]))},
                                                 "finish_reason":"stop"}]})
         if self.path == "/apply-template":
-            return self.reply(200, {"prompt": " ".join(m["content"] for m in body["messages"])})
+            return self.reply(200, {"prompt": " ".join(m.get("content") or "" for m in body["messages"])})
         if self.path == "/tokenize":
             return self.reply(200, {"tokens": list(range(len(body.get("content", "").split())))})
         if self.path == "/completion":
