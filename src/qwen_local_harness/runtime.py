@@ -362,16 +362,26 @@ def record_state(cfg, params, launched, actor, adopted=False):
 
 
 def take_model_lock(cfg, pause, reason):
-    """Hold the machine-wide model lock. Optionally ask running model jobs to pause at a checkpoint."""
+    """Hold the development lock and the model lock, so no model job runs and nothing is answered
+    while the server changes. Optionally ask running model jobs to pause at a checkpoint.
+    Release with release_model_lock."""
     me = {**jobs.identity(), "job_id": "runtime"}
-    path = jobs.model_lock_path(base_url(cfg))
+    url = base_url(cfg)
+    slot, path = jobs.dev_lock_path(url), jobs.model_lock_path(url)
     deadline = time.monotonic() + cfg["pause_timeout"]
     paused = []
+    have_slot = False
     while True:
-        holder = jobs.acquire(path, me)
-        if holder is True:
-            return me, paused, None
+        if not have_slot:
+            holder = jobs.acquire(slot, me)
+            have_slot = holder is True
+        if have_slot:
+            holder = jobs.acquire(path, me)
+            if holder is True:
+                return me, paused, None
         if holder and not pause:
+            if have_slot:
+                jobs.release(slot, me)
             return None, paused, {"status": "model_busy", "holder": holder}
         if holder and holder.get("checkpoint") and holder.get("task_id") not in paused:
             request = {"mode": "checkpoint", "reason": "runtime change: " + reason, "actor": "harness",
@@ -379,8 +389,16 @@ def take_model_lock(cfg, pause, reason):
             atomic_write(jobs.stop_path(holder["checkpoint"]), json.dumps(request).encode())
             paused.append(holder.get("task_id"))
         if time.monotonic() > deadline:
+            if have_slot:
+                jobs.release(slot, me)
             return None, paused, {"status": "pause_timeout", "holder": holder}
         time.sleep(0.5)
+
+
+def release_model_lock(cfg, me):
+    url = base_url(cfg)
+    jobs.release(jobs.model_lock_path(url), me)
+    jobs.release(jobs.dev_lock_path(url), me)
 
 
 def benchmark(cfg):
@@ -436,7 +454,7 @@ def start(cfg, allowed, profile, overrides, reason, actor):
         else:
             result = {"status": "start_failed", "params": params, **launched}
     finally:
-        jobs.release(jobs.model_lock_path(base_url(cfg)), me)
+        release_model_lock(cfg, me)
     audit(cfg, "start", actor, reason, result)
     return result
 
@@ -457,7 +475,7 @@ def stop(cfg, reason, actor, pause_jobs=False):
         result = {"status": "stopped" if stopped else "stop_failed", "profile": state["profile"],
                   "paused_tasks": paused}
     finally:
-        jobs.release(jobs.model_lock_path(base_url(cfg)), me)
+        release_model_lock(cfg, me)
     audit(cfg, "stop", actor, reason, result)
     return result
 
@@ -506,7 +524,7 @@ def reconfigure(cfg, allowed, profile, overrides, reason, actor, bench=False, fo
         if bench and result["status"] in ("reconfigured", "rolled_back"):
             result["benchmark_after"] = benchmark(cfg)
     finally:
-        jobs.release(jobs.model_lock_path(base_url(cfg)), me)
+        release_model_lock(cfg, me)
         result["seconds"] = round(time.monotonic() - started, 1)
         audit(cfg, "reconfigure", actor, reason, result)
     if paused:
@@ -647,8 +665,8 @@ def set_owner(cfg, name, reason, actor):
         return {"status": "needs_operator_approval", "note": "set-owner is an operator command"}
     if not isinstance(name, str) or not OWNER_NAME.fullmatch(name):
         raise ValueError("The owner name must be 1 to 64 letters, digits, '.', '_' or '-'")
-    holder = jobs._read(jobs.model_lock_path(base_url(cfg)))
-    if holder and jobs.alive(holder):
+    holder = jobs.model_busy(base_url(cfg))
+    if holder:
         return {"status": "model_busy", "holder": holder}
     _, _, folder = paths(cfg)
     holder = jobs._read(folder / "runtime.lock")

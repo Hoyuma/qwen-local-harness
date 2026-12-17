@@ -127,6 +127,76 @@ def model_lock_path(base_url=None):
     return Path(os.environ.get("QWEN_MODEL_LOCK_DIR", Path(tempfile.gettempdir()) / "qwen-local-harness")) / name
 
 
+# Sharing the model between development jobs, chat and apps.
+#
+# - The development lock (model-<host>-<port>.jobs) is held by a model job for its whole run, as
+#   the model lock was before: a second model job is refused, and runtime start, stop and
+#   reconfigure take it too, so the server never restarts between the steps of a job.
+# - The model lock is held only while one request is answered. A job holds it for each step and
+#   lets it go while its tools, tests and reviews run, so a chat or app request can be answered.
+# - Development comes first: while a job waits for its next step (the .devwait marker), the
+#   console service starts no new request. A job lets at most one waiting request (the .inference
+#   marker) go before each of its steps, so chat and apps are answered one request at a time
+#   between the steps and never hold up a job for longer than that.
+
+def dev_lock_path(base_url=None):
+    return model_lock_path(base_url).with_suffix(".jobs")
+
+
+def dev_wait_path(base_url=None):
+    return model_lock_path(base_url).with_suffix(".devwait")
+
+
+def inference_wait_path(base_url=None):
+    return model_lock_path(base_url).with_suffix(".inference")
+
+
+def live_holder(path):
+    holder = _read(path, attempts=3)
+    return holder if holder and alive(holder) else None
+
+
+def model_busy(base_url=None):
+    """Who holds the model or a model job runs: the holder record, or None."""
+    return live_holder(model_lock_path(base_url)) or live_holder(dev_lock_path(base_url))
+
+
+class ModelWaitStopped(Exception):
+    """A stop request arrived while a job waited for its turn on the model."""
+
+
+YIELD_SECONDS = 2.0   # how long a job's step waits for one waiting chat or app request to start
+
+
+def take_turn(owner, stop=None, base_url=None, yield_seconds=YIELD_SECONDS):
+    """Hold the model lock for one step of a job. Returns the seconds spent waiting.
+
+    stop() is checked while waiting; when it returns true, ModelWaitStopped is raised."""
+    path, marker, others = model_lock_path(base_url), dev_wait_path(base_url), inference_wait_path(base_url)
+    started = time.monotonic()
+    # Let one waiting request go first: give it a moment to take the free lock.
+    if live_holder(others):
+        give_way = time.monotonic() + yield_seconds
+        while time.monotonic() < give_way and live_holder(others) and not live_holder(path):
+            time.sleep(0.1)
+    atomic_write(marker, json.dumps({**owner, "at": time.time()}).encode())
+    try:
+        while (holder := acquire(path, owner)) is not True:
+            if stop and stop():
+                raise ModelWaitStopped()
+            # Re-assert the marker in case a reader removed a copy left by a dead process.
+            if not marker.exists():
+                atomic_write(marker, json.dumps({**owner, "at": time.time()}).encode())
+            time.sleep(0.2)
+    finally:
+        release(marker, owner)
+    return time.monotonic() - started
+
+
+def end_turn(owner, base_url=None):
+    release(model_lock_path(base_url), owner)
+
+
 # --- stop requests ------------------------------------------------------------------------
 
 def stop_path(checkpoint):
@@ -296,12 +366,13 @@ def run(path):
         if checkpoint:
             stop_path(checkpoint).unlink(missing_ok=True)
         if job["uses_model"]:
-            holder = acquire(model_lock_path(), {**me, "job_id": job["job_id"], "task_id": job["task_id"],
-                                                 "checkpoint": str(checkpoint)})
+            # The whole job holds the development lock; each step takes the model lock (take_turn).
+            holder = acquire(dev_lock_path(), {**me, "job_id": job["job_id"], "task_id": job["task_id"],
+                                               "checkpoint": str(checkpoint)})
             if holder is not True:
                 job.update(status="rejected", result={"status": "model_busy", "holder": holder})
                 return
-            held.append(model_lock_path())
+            held.append(dev_lock_path())
         modules = {"runtime": runtime.cli, "project_prepare": project_prepare.cli}
         result = modules.get(job.get("module"), agent.cli)(job["argv"])
         job.update(status="finished", result=result)

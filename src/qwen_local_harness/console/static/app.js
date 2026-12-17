@@ -200,6 +200,7 @@ views.overview = async () => {
     card("モデルの利用状況", tag(server.status), "　", server.props?.model,
       el("p", {}, "実行中のジョブ　", running.map(t => t.project + " / " + titleOf(t)).join("、") || "なし"),
       queue && el("p", {}, "生成中　",queue.active || "なし","　次の順番　", queue.waiting.join(" → ") || "なし"),
+      queue?.development && el("p", {class:"muted small"}, "開発ジョブの実行中です。チャットとアプリは、開発のステップの合間に 1 件ずつ答えます（開発が優先）。"),
       link("モデル設定を見る", () => show("server")))];
 };
 

@@ -17,6 +17,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from . import chat_tools, jobs, runtime, tasks
+from .workspace import atomic_write
 from .agent import TOOL_CALL_TEXT, TOOL_MARKUP
 
 
@@ -57,7 +58,8 @@ def context_usage(cfg, messages, tools=None):
     return len(encoded["tokens"]), limit
 
 
-CONSOLE_WAIT = 600  # seconds the console's own chat waits for its turn (apps wait 30)
+CONSOLE_WAIT = 600  # seconds the console's own chat waits for its turn
+API_WAIT = 120      # seconds an app waits; a development step can take this long
 TOOL_OPS = ("folders", "folder_add", "folder_remove", "tool", "changes", "apply", "discard", "revert")
 
 
@@ -308,11 +310,17 @@ class Service:
             if op == "queue":
                 labels = {c["id"]: c["name"] for c in self.sql("SELECT id,name FROM clients")}
                 labels["console"] = "チャット"
+                cfg, _ = self.sources.config()
+                url = runtime.base_url(cfg) if cfg else None
+                job = jobs.live_holder(jobs.dev_lock_path(url)) if url else None
+                step = jobs.live_holder(jobs.model_lock_path(url)) if url else None
                 with self.lock:
                     return response(
                         "ok",
-                        active=labels.get(self.active),
-                        waiting=[labels.get(c, "失効") for _, c in self.queue],
+                        active=labels.get(self.active) or ("開発の 1 ステップ" if step and step.get("job_id") == "step" else None),
+                        waiting=([ "開発の次のステップ"] if url and jobs.live_holder(jobs.dev_wait_path(url)) else [])
+                        + [labels.get(c, "失効") for _, c in self.queue],
+                        development=job and {"task_id": job.get("task_id"), "job_id": job.get("job_id")},
                     )
             if op == "list":
                 with self.lock:
@@ -397,7 +405,7 @@ class Service:
                 "ok",
                 revision=revision,
                 running=runtime.health(cfg),
-                busy=jobs.model_lock_path(runtime.base_url(cfg)).exists(),
+                busy=bool(jobs.model_busy(runtime.base_url(cfg))),
                 owner=runtime.owner(cfg),
                 **profiles,
             )
@@ -430,7 +438,7 @@ class Service:
                 revision=revision,
                 params={k: v for k, v in params.items() if k != "extra_args"},
                 restart=bool(state and not same),
-                busy=jobs.model_lock_path(runtime.base_url(cfg)).exists(),
+                busy=bool(jobs.model_busy(runtime.base_url(cfg))),
                 rate=runtime.rate(cfg),
             )
         reason = data["reason"]
@@ -470,7 +478,7 @@ class Service:
                 return response("unchanged", id=cid)
             if state and action == "apply" and runtime.rate(cfg)["retry_after_seconds"]:
                 return response("rate_limited", 429, **runtime.rate(cfg))
-            if when == "now" and jobs.model_lock_path(runtime.base_url(cfg)).exists():
+            if when == "now" and bool(jobs.model_busy(runtime.base_url(cfg))):
                 return response("model_busy", 409)
             change = {
                 "id": cid,
@@ -659,7 +667,10 @@ class Service:
         if ticket_id is not None and (not isinstance(ticket_id, str) or not 0 < len(ticket_id) <= 64):
             raise ValueError
         ticket = (ticket_id or uuid.uuid4().hex, uid)
-        deadline = time.monotonic() + (CONSOLE_WAIT if uid == "console" else 30)
+        deadline = time.monotonic() + (CONSOLE_WAIT if uid == "console" else API_WAIT)
+        url = runtime.base_url(cfg)
+        me = {**jobs.identity(), "job_id": "inference"}
+        marker = jobs.inference_wait_path(url)
         with self.lock:
             if len(self.queue) >= 20:
                 return response("queue_full", 429)
@@ -674,11 +685,16 @@ class Service:
                         status = "cancelled"
                         return response(status, 409)
                     if self.queue[0] == ticket:
-                        owner, _, busy = runtime.take_model_lock(cfg, False, "inference")
-                        if owner:
+                        # A development step waiting for the model goes first (jobs.take_turn).
+                        if not jobs.live_holder(jobs.dev_wait_path(url)) and \
+                                jobs.acquire(jobs.model_lock_path(url), me) is True:
+                            owner = me
                             self.queue.popleft()
                             self.active = uid
+                            jobs.release(marker, me)
                             break
+                        if not marker.exists():
+                            atomic_write(marker, json.dumps({**me, "at": time.time()}).encode())
                 time.sleep(0.2)
             if not owner:
                 return response("model_busy", 409)
@@ -757,7 +773,9 @@ class Service:
             with self.lock:
                 if ticket in self.queue:
                     self.queue.remove(ticket)
+                if not self.queue:
+                    jobs.release(marker, me)
                 if owner:
-                    jobs.release(jobs.model_lock_path(runtime.base_url(cfg)), owner)
+                    jobs.release(jobs.model_lock_path(url), owner)
                     self.active = None
             self.log(uid, "chat", status)
