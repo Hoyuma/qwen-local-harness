@@ -375,7 +375,11 @@ function show(view) {
   state.view = view; scrollTo(0,0);
   for (const button of document.querySelectorAll("nav#tabs button")) button.classList.toggle("active", button.dataset.view === view);
   history.replaceState(null, "", "/#/" + view + (view === "tasks" && state.task ? "/" + state.task : ""));
-  render();
+  if (typeof waitingNotice === "function") waitingNotice();
+  render().then(() => {
+    const question = view === "chat" && document.querySelector(".approval");
+    if (question) { question.scrollIntoView({block: "center"}); question.querySelector("button")?.focus(); }
+  });
 }
 async function refreshBand() {
   state.online = false;
@@ -694,8 +698,9 @@ async function answerOnce(turn, answer, base, settings) {
       answer.steps.push(record);
       if (result.status === "needs_approval") {
         record.status = "waiting"; answer.status = "waiting";
-        const verdict = await new Promise(resolve => { approvals.set(answer.id, resolve); refreshChat(); });
+        const verdict = await new Promise(resolve => { approvals.set(answer.id, resolve); refreshChat(); waitingNotice(); });
         approvals.delete(answer.id);
+        waitingNotice();
         answer.status = "running";
         if (verdict === "always" && !settings.allow.includes(record.category)) {
           settings.allow.push(record.category);
@@ -759,12 +764,33 @@ async function generate(count, retry=false) {
   }
 }
 
+// A question about a tool must not go unseen on another screen: a bar above every screen, a mark on
+// the chat tab and the window title say that the chat is waiting, until it is answered.
+function waitingNotice() {
+  const n = approvals.size;
+  const tab = document.querySelector('nav#tabs button[data-view="chat"]');
+  if (tab) {
+    tab.classList.toggle("waiting", n > 0);
+    tab.setAttribute("aria-label", n ? `チャット（確認待ち ${n} 件）` : "チャット");
+  }
+  document.title = (n ? "（確認待ち）" : "") + "Qwen Local 操作画面";
+  let bar = $("approval-bar");
+  if (!bar) {
+    bar = el("div", {id: "approval-bar", role: "status"});
+    $("error").before(bar);
+  }
+  bar.hidden = !n || state.view === "chat";
+  bar.replaceChildren(...(n ? [el("strong", {}, "確認待ち"), `　チャットでツールの使用が許可を待っています（${n} 件）。`,
+    link("チャットで確認する　→", () => show("chat"))] : []));
+}
+
 function stopRun() {
   if (!run) return;
   run.cancel = true;
   if (run.ticket) control("abandon", {ticket: run.ticket}).catch(() => {});
   for (const resolve of approvals.values()) resolve(false);
   refreshChat();
+  waitingNotice();
 }
 
 async function adopt(turn, index) {

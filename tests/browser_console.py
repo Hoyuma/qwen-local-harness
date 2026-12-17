@@ -148,11 +148,21 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         page.get_by_text("ファイルを書き換えます", exact=True).wait_for()
         assert page.get_by_placeholder("メッセージを入力").input_value() == ""
         assert "+new" in page.get_by_label("変更の差分").inner_text()
+        # On another screen the question is still announced, and one click brings it back.
+        page.get_by_role("button", name="ホーム", exact=True).click()
+        page.locator("#approval-bar").get_by_text("確認待ち", exact=True).wait_for()
+        assert page.title().startswith("（確認待ち）")
+        if output:
+            page.screenshot(path=Path(output) / "approval-bar.png")
+        assert page.get_by_role("button", name="チャット（確認待ち 1 件）").count() == 1
+        page.get_by_role("button", name="チャットで確認する　→").click()
+        page.locator("#approval-bar").wait_for(state="hidden")
         if output:
             page.screenshot(path=Path(output) / "chat-approval.png", full_page=True)
         assert (work / "notes.md").read_text(encoding="utf8") == "old\n"
         page.get_by_role("button", name="許可", exact=True).click()
         page.get_by_text("done:", exact=False).first.wait_for()
+        assert not page.title().startswith("（確認待ち）")
         assert (work / "notes.md").read_text(encoding="utf8") == "new\n"
         page.get_by_role("button", name="この案の変更を元に戻す").click(no_wait_after=True)
         page.wait_for_timeout(500)

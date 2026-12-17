@@ -138,3 +138,7 @@ label.block {display:block}
 @media(max-width:900px){ .chat {grid-template-columns:1fr} .conversations {position:static;max-height:none} }
 .composer-bar .spacer {flex:1}
 .composer-bar select {margin:0}
+/* a tool question waiting in the chat */
+#approval-bar {position:sticky;top:0;z-index:3;padding:12px 4%;background:#fff1d6;color:#7a4300;border-bottom:1px solid #f0c36d}
+#approval-bar button {margin:0 0 0 12px;background:#3454cf;color:white;border:none;border-radius:7px;padding:7px 14px;font:inherit;font-weight:600;cursor:pointer}
+nav#tabs button.waiting::after {content:"確認待ち";margin-left:8px;padding:1px 7px;border-radius:9px;background:#f5a524;color:#1d2430;font-size:11px;font-weight:700}
