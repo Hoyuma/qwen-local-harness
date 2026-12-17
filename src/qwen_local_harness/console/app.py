@@ -217,13 +217,14 @@ def overview(console):
     })
 
 
-async def api_status(request):
+def api_status(request):
     console = request.app.state.console
     return JSONResponse({**console.cached("status", STATUS_SECONDS, lambda: overview(console)),
+                         "lifecycle": getattr(getattr(console, "service", None), "lifecycle", None),
                          "service": hasattr(console, "service")})
 
 
-async def api_server(request):
+def api_server(request):
     console = request.app.state.console
     sources = console.sources
     cfg, error = sources.config()
@@ -233,7 +234,7 @@ async def api_server(request):
                                    "speed": sources.speed(sources.projects())}))
 
 
-async def api_tasks(request):
+def api_tasks(request):
     sources = request.app.state.console.sources
     return JSONResponse(data.clip({"tasks": sources.tasks(sources.projects())}))
 
@@ -246,14 +247,14 @@ def located(request):
         return None, None
 
 
-async def api_task(request):
+def api_task(request):
     project, run_dir = located(request)
     if not run_dir:
         return JSONResponse({"error": "unknown_task"}, status_code=404)
     return JSONResponse(data.task_detail(project, run_dir))
 
 
-async def api_task_audit(request):
+def api_task_audit(request):
     project, run_dir = located(request)
     if not run_dir:
         return JSONResponse({"error": "unknown_task"}, status_code=404)
@@ -268,17 +269,17 @@ async def api_task_audit(request):
     return JSONResponse(data.clip({"task_id": run_dir.name, "events": events}, 1500))
 
 
-async def api_records(request):
+def api_records(request):
     sources = request.app.state.console.sources
     cfg, error = sources.config()
     return JSONResponse({**sources.records(cfg), "config_error": error})
 
 
-async def api_projects(request):
+def api_projects(request):
     return JSONResponse(request.app.state.console.sources.projects())
 
 
-async def api_speed(request):
+def api_speed(request):
     sources = request.app.state.console.sources
     return JSONResponse(sources.speed(sources.projects()))
 

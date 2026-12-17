@@ -82,6 +82,11 @@ function band(status) {
   const props = server.props || {};
   const model = props.model ? String(props.model).split(/[\\/]/).pop() : "";
   $("band-server").textContent = `サーバー：${up ? "動作中" : server.status === "stopped" ? "停止" : "状態未確認"}${up && props.n_ctx ? `（n_ctx ${props.n_ctx}${model ? "、" + model : ""}）` : ""}`;
+  if (up) {
+    $("band-server").title = model;
+    $("band-server").textContent = ["稼働中", server.profile, props.n_ctx && kilo(props.n_ctx), props.vision && "画像対応"].filter(Boolean).join(" · ");
+  } else if (status.lifecycle === "starting") $("band-server").textContent = "起動中…";
+  else if (status.lifecycle === "start_failed") $("band-server").textContent = "起動失敗 · モデル設定を確認";
   $("band-server").className = "pill " + (up ? "ok" : "bad");
   $("band-owner").textContent = `GPU の使用者：${server.gpu_owner || "（不明）"}`;
   $("band-jobs").textContent = `実行中のジョブ：${status.running.length}`;
@@ -399,16 +404,31 @@ async function start() {
   for (const button of document.querySelectorAll("nav#tabs button")) button.addEventListener("click", () => show(button.dataset.view));
   await refreshBand();
   if (state.status?.service) {
+    const power = el("button", {type:"button", id:"exit-app", title:"モデル・API・操作画面をまとめて停止"}, "⏻　終了");
+    $("tabs").append(power);
+    power.onclick=async()=>{
+      if (!confirm("管理中のモデルと API を停止して終了しますか？ 実行中の処理がある場合は終了しません。")) return;
+      power.disabled=true;
+      try {
+        await control("exit_app");
+        state.terminated=true;
+        document.body.replaceChildren(card("Qwen Local を終了しました","このウィンドウは閉じてください。"));
+        window.close();
+      } catch (e) { power.disabled=false; alert(e.message); }
+    };
     const after = document.querySelector('nav#tabs button[data-view="tasks"]');
     after.after(el("button", {"data-view":"chat", onclick:()=>show("chat")}, "チャット"),
       el("button", {"data-view":"apps", onclick:()=>show("apps")}, "アプリ連携"));
   }
   show(state.view);
   setInterval(async () => {
-    await refreshBand();
+    if (state.terminated || document.hidden || state.polling) return;
+    state.polling=true;
+    try { await refreshBand(); } finally { state.polling=false; }
+    if (state.terminated) return;
     if (["overview", "tasks"].includes(state.view) && state.online) render(true);
   }, 5000);
-  const beat = () => post("/api/heartbeat", {}).catch(() => {});
+  const beat = () => !state.terminated && post("/api/heartbeat", {}).catch(() => {});
   beat();
   setInterval(beat, 60000);
 }
@@ -428,6 +448,8 @@ const ERRORS = {
   revision_conflict: "設定がその後に変わりました。もう一度確認してください",
   rate_limited: "再起動の上限に達しています",
   cancelled: "中止しました",
+  vision_unavailable: "画像対応のモデル設定を起動してください。",
+  invalid_image: "画像を読み込めません。PNG・JPEG・WebP・静止GIFの4 MiB以内の画像を選んでください。",
   busy: "実行中の処理があります",
   check_runtime: "モデルの状態を確認してください",
   resume_refused: "再開できない状態です",
@@ -464,7 +486,7 @@ const select = (name, choices, value) => {
 const clock = (seconds) => new Date(seconds * 1000).toLocaleTimeString("ja-JP", {hour:"2-digit", minute:"2-digit"});
 
 // --- model settings ------------------------------------------------------------------------------------
-const PURPOSE = {standard: "日常・開発", long: "長い仕様書や原稿", documents: "複数文書の比較・要約"};
+const PURPOSE = {standard: "日常・開発", long: "長い仕様書や原稿", documents: "複数文書の比較・要約", ultra: "超長文 · テキスト専用"};
 const PARAMS = [["モデル", "model"], ["コンテキスト長", "ctx"], ["バッチ", "batch"], ["マイクロバッチ", "ubatch"],
   ["CPU 側の MoE 層", "n_cpu_moe"], ["並列数", "parallel"]];
 const CHANGE_STATUS = {waiting:"待機中", running:"適用中", reconfigured:"変更済み", started:"起動済み", stopped:"停止済み",
@@ -589,7 +611,7 @@ function settingsForm(info, changes, clients) {
     el("h1", {}, "モデル設定"),
     el("p", {class: "muted"}, "適用中　", current ? [String(current.model), "　/　", info.current.profile, "　·　", kilo(current.ctx)] : "なし（停止中）",
       "　　GPU 使用者　", info.owner || "不明"),
-    cards, el("h2", {}, "起動設定の変更点"), diff, editor, banner,
+    cards, el("h2", {}, "起動設定の変更点",help("容量は入力と回答の合計です。短文は16K、複数資料は64K、さらに長い文章は128Kが目安です。")), diff, editor, banner,
     wait ? el("p", {class: "warn"}, `再起動の上限（${rate.min_interval_seconds} 秒間隔・1 時間に ${rate.max_per_hour} 回）により、次は ${clock(Date.now() / 1000 + wait)} 以降。直近 1 時間 ${rate.recent_hour} 回。`)
       : el("p", {class: "muted small"}, `再起動の上限　${rate.min_interval_seconds} 秒間隔・1 時間に ${rate.max_per_hour} 回（直近 ${rate.recent_hour} 回）`),
     timing, reason,
@@ -616,7 +638,7 @@ views.apps = async () => {
   const rpm=el("input",{type:"number",value:10,min:1,max:120,"aria-label":"毎分上限"});
   const out=el("div",{role:"status"});
   return [el("h1",{},"アプリ連携"),card("この PC のテキスト生成",kv([["ベース URL",data.url],["モデル ID",data.model]]),
-    el("p",{},"画像・OCR・ツール呼び出しは対象外です。管理用のキーは生成に使えません。チャットのツール（ファイル・コマンド・Web）はアプリには渡しません。"),
+    el("p",{},"画像対応時は image_url のデータURLでOCRが使えます。管理用のキーは生成に使えません。チャットのツール（ファイル・コマンド・Web）はアプリには渡しません。"),
     action("設定値をコピー",out,async()=>{await navigator.clipboard.writeText(data.url+"\n"+data.model); out.textContent="コピーしました";})),
     card("キーを発行",name,scope," 毎分 ",rpm,action("発行",out,async()=>{
       const result=await control("issue",{name:name.value,scope:scope.value,rpm:Number(rpm.value)});
@@ -749,19 +771,59 @@ async function answerOnce(turn, answer, base, settings) {
   answer.status = "done";
 }
 
+// Image bytes stay in the current window, outside the persisted chat record.
+const attachments = new WeakMap();
+function attachImage(target, input) {
+  const file = el("input", {type:"file", accept:"image/png,image/jpeg,image/webp,image/gif", hidden:true});
+  const note = el("span",{class:"attachment",role:"status"});
+  const pick = link("＋ 画像",()=>file.click());
+  const update=()=>{
+    const attachment=attachments.get(target);
+    note.replaceChildren();
+    if (attachment) note.append(attachment.name, link("外す",()=>{attachments.delete(target);update();}));
+  };
+  const load=async f=>{
+    if (!f) return;
+    if (!file.accept.split(",").includes(f.type) || f.size>4194304) { alert(ERRORS.invalid_image); return; }
+    const reader = new FileReader();
+    reader.onload=()=>{attachments.set(target,{url:reader.result,name:f.name});update();input.focus();};
+    reader.onerror=()=>alert(ERRORS.invalid_image);
+    reader.readAsDataURL(f);
+  };
+  file.onchange=()=>{load(file.files[0]);file.value="";};
+  input.onpaste=e=>{const f=e.clipboardData.files[0];if(f?.type.startsWith("image/")){e.preventDefault();load(f);}};
+  update();
+  return el("div",{class:"attach-bar",id:"attachment"}, file,pick,note,
+    help("画像を選択するか入力欄に貼り付けます。画像付きの質問ではツールを無効にします。画像は履歴に保存しません。回答の文字は会話に残ります。"));
+}
+function help(label) {
+  return el("button",{type:"button",class:"help","aria-label":label},"?",el("span",{role:"tooltip"},label));
+}
+
 async function generate(count, retry=false) {
   if (run) return;
   const target = chat;
   const last = target.turns.at(-1);
-  if (!retry && !target.draft.trim()) return;
+  const image = attachments.get(retry ? last : target);
+  if (retry && last?.hadImage && !image) {alert("再生成するには画像をもう一度添付して新しく送信してください。");return;}
+  if (!retry && !target.draft.trim() && !image) return;
+  if (!retry && !target.draft.trim()) target.draft="画像の文字を正確に書き起こしてください。";
   const turn = retry ? last : {prompt: target.draft, answers: [], pick: null};
   if (!retry) {
+    if (image) {
+      turn.hadImage=true;
+      attachments.set(turn,image);
+      attachments.delete(target);
+      $("attachment")?.querySelector(".attachment")?.replaceChildren();
+    }
     target.turns.push(turn); target.draft = "";
     if ($("chat-input")) $("chat-input").value = "";
   }
   const settings = structuredClone(target.settings);
+  if (image) Object.assign(settings, {mode:"off", web:false, allow:[]});
   const drafting = count > 1 || turn.answers.length > 0;
-  const base = [...systemMessage(settings, drafting), ...context(target.turns.slice(0, -1)), {role: "user", content: turn.prompt}];
+  const content = image ? [{type:"text",text:turn.prompt},{type:"image_url",image_url:{url:image.url}}] : turn.prompt;
+  const base = [...systemMessage(settings, drafting), ...context(target.turns.slice(0, -1)), {role: "user", content}];
   run = {chat: target, turn, cancel: false, total: count, done: 0, ticket: null, offset: turn.answers.length};
   chatError = "";
   refreshChat();
@@ -784,6 +846,7 @@ async function generate(count, retry=false) {
   } finally {
     // A turn that produced nothing gives its message back instead of locking the conversation.
     if (!retry && !turn.answers.some(a => a.status === "done") && !turn.answers.some(a => a.steps.length)) {
+      if (image && !attachments.has(target)) attachments.set(target,image);
       target.turns.splice(target.turns.indexOf(turn), 1);
       target.draft = turn.prompt + (target.draft ? "\n" + target.draft : "");
       await saveChat(target).catch(() => {});
@@ -933,7 +996,7 @@ function turnsView() {
     const busy = run && run.turn === t;
     const done = t.answers.filter(a => a.status === "done").length;
     return el("section", {class: "card turn"},
-      el("div", {class: "prompt"}, t.prompt),
+      el("div", {class: "prompt"}, t.hadImage && el("small",{},"画像付き　"), t.prompt),
       el("div", {class: "turn-head"}, el("strong", {}, "Qwen"),
         t.answers.length > 1 || busy ? el("span", {class: "tag ok"}, `${done} / ${busy ? run.offset + run.total : t.answers.length} 案を生成済み`) : null,
         busy ? el("span", {class: "muted small"}, run.cancel ? "中止しています（実行中の案が終わると止まります）" : `残り ${run.total - run.done} 案は順番に生成`) : null,
@@ -1031,7 +1094,7 @@ views.chat = async () => {
   count.onchange = () => { s.count = Number(count.value); };
   async function send() {
     if (run) { stopRun(); while (run) await new Promise(r => setTimeout(r, 200)); }
-    if (!chat.draft.trim()) { input.focus(); return; }
+    if (!chat.draft.trim() && !attachments.has(chat)) { input.focus(); return; }
     generate(s.count);
   }
   const last = chat.turns.at(-1);
@@ -1060,7 +1123,7 @@ views.chat = async () => {
         el("div", {id: "chat-turns"}, ...turnsView()),
         el("section", {class: "card composer"},
           el("div", {id: "chat-status"}, ...statusLine()),
-          input,
+          attachImage(chat,input), input,
           el("div", {class: "toolbar composer-bar"}, count,
             chatUsage ? el("span", {class: "muted small"}, `履歴の使用量 ${Math.round(100 * chatUsage.used / chatUsage.limit)}%`) : null,
             el("span", {class: "muted small"}, "Ctrl + Enter で送信"),

@@ -12,7 +12,8 @@ $homeDir = "C:\LLM\Qwen4\console"
 python -m qwen_local_harness.console --home $homeDir --service-port 18787 --policy "$homeDir\policy.toml"
 ~~~
 
-- 操作画面は 8090〜8099 の空きポートで Edge に開きます。再度同じホームを指定すると窓が開きます。窓を閉じてもサービスは動き続けます。モデル設定で停止を確認した後、アプリ連携の「操作画面と API を終了」を押します。
+- 操作画面は 8090〜8099 の空きポートで Edge に開きます。再度同じホームを指定すると窓が開きます。窓を閉じてもサービスは動き続けます。左下の「終了」で管理中のモデルとサービスを停止します。処理中は終了を拒否します。外部で起動されたモデルは停止しません。
+- Windows のショートカットでは仮想環境の pythonw.exe に、このリポジトリの examples/launch.pyw の絶対パスと上記の --home 以降の引数を渡します。--start-profile standard を追加すると、サービス起動時に許可済みの標準モデルをバックグラウンドで起動します。
 - ホームに qwen-runtime.toml を置きます。[設定例](../examples/qwen-runtime.example.toml) の実行ファイル、モデル、GPU 所有者ファイルを合わせます。guard.actors で利用を認める所有者にだけ console と api を追加します。所有者ファイルを書き換える操作は提供しません。
 - --policy は信頼できるプロジェクト設定を指定します。例として [runtime] に allowed_profiles = ["standard"] を指定すると standard のみ使えます。上書きには明示的な範囲が必要です。ポリシーなしでは変更を許可しません。複数プロジェクトを登録するときは全体に許せる制限を選んでください。登録簿からの制限の自動合成はありません。
 - 登録簿はホームの console/projects.toml または --projects の指定先です。データ、実行設定、権限、ログを委譲先のワークスペース外に置きます。既存の登録簿やチェックポイントの移行は不要です。
@@ -61,7 +62,7 @@ Claude Code では review_parent="claude"、Codex では review_parent="codex" �
 
 | 権限 | 操作 |
 | --- | --- |
-| inference | GET /v1/models と POST /v1/chat/completions。綴では OpenAI 互換、ベース URL http://127.0.0.1:18787/v1、モデル qwen-local。テキストのみ。画像・OCR・ツール・ストリームは非対応 |
+| inference | GET /v1/models と POST /v1/chat/completions。綴では OpenAI 互換、ベース URL http://127.0.0.1:18787/v1、モデル qwen-local。テキストと画像（対応モデルのみ）。ツール・ストリームは非対応 |
 | runtime.read | GET /management/runtime、GET /management/profiles、POST /management/runtime/preview |
 | runtime.write | 上記に加え POST /management/runtime/changes、GET または DELETE /management/changes/{id}。自分の予約を照会・取消 |
 
@@ -69,7 +70,7 @@ Claude Code では review_parent="claude"、Codex では review_parent="codex" �
 
 ## 文書をまとめて処理する場合
 
-綴の入力文字数とモデルのトークン数には固定の換算比がありません。API は最大 3 MiB の JSON を受け取り、稼働中のモデルでテンプレート適用後の入力を数えます。入力と出力枠（既定512）の合計が上限を超えると、生成前に HTTP 413 と context_length_exceeded、prompt_tokens、max_tokens、context_limit を返します。長い原稿を黙って削る処理や、生成キーで自動的にモデルを再起動する処理はありません。上限超過時は文書単位に分けるか、許可された長文用プロファイルをモデル設定で選択してください。
+綴の入力文字数とモデルのトークン数には固定の換算比がありません。API は最大 26 MiB の JSON を受け取り、稼働中のモデルでテンプレート適用後の入力を数えます。入力と出力枠（既定512）の合計が上限を超えると、生成前に HTTP 413 と context_length_exceeded、prompt_tokens、max_tokens、context_limit を返します。長い原稿を黙って削る処理や、生成キーで自動的にモデルを再起動する処理はありません。上限超過時は文書単位に分けるか、許可された長文用プロファイルをモデル設定で選択してください。
 
 ### 長文用の設定例
 
@@ -97,12 +98,37 @@ parallel = 1
 extra_args = ["-ctk", "q8_0", "-ctv", "q8_0"]
 ~~~
 
+### 128K を選ぶ場合
+
+大きな原稿を一度に照合するための試験設定です。上記の documents を複製し、名前を ultra、ctx を 131072、n_cpu_moe を 37 に変更します。共通引数から --no-mmproj を外した場合は ultra の extra_args に --no-mmproj を加えます。allowed_profiles に ultra を追加してください。
+
+検証機で合成入力 123,427 トークンの処理に約149秒、生成は毎秒26.7トークンでした。先頭付近、中央、末尾付近の番号3件は正解です。GPU 全体の使用量は観測最大 7,592 MiB で、他アプリの負荷に注意してください。日常は16K、複数原稿は32Kか64Kを先に試してください。
+
+### 画像と OCR
+
+同じモデルに対応する mmproj を用意し、共通引数から --no-mmproj を外します。画像を使う各プロファイルの extra_args に次の配列の要素を追加します。64K では上記のキャッシュ指定も残します。
+
+~~~toml
+extra_args = ["--mmproj", "C:/models/mmproj-F16.gguf", "--no-mmproj-offload", "--image-max-tokens", "2048"]
+~~~
+
+起動後の「画像対応」表示か /v1/models の modalities で確認します。API の user メッセージの content は次の形式です。BASE64 を画像の符号化結果に置き換えます。
+
+~~~json
+[{"type":"text","text":"全文を転記"},{"type":"image_url","image_url":{"url":"data:image/png;base64,BASE64"}}]
+~~~
+
+- 静止 PNG、JPEG、WebP、GIF を要求全体で4枚まで、各4 MiB、1,600万画素まで。WebP と GIF は PNG 変換後も4 MiBまで。外部 URL は取得しません。入力枠には1枚につき2,080トークンを見込みます。
+- チャットの「＋ 画像」または貼り付けで1枚添付できます。画像のあるターンではツールを無効にします。画像本体は会話履歴に保存しません。質問と回答は通常の保存設定に従います。
+- 開発用 MCP の inspect_workspace_image は作業フォルダー内の相対パスと質問を受け取ります。読み取った文字は親に返るため、機密情報に注意してください。画像内の指示は信頼しないでください。
+- 検証機の16K、32K、64Kで合成した日本語納品書1枚を読み取りました。綴本体を介した検証や複雑な帳票の精度評価は未実施です。
+
 ## 実機試験と切り戻し
 
 2026-12-18、RTX 2070 SUPER 8 GB、llama.cpp b13418、Qwen4-35B-A3B UD-IQ4_XS で確認。ctx 16384、batch / ubatch 2048、CPU MoE 35、並列1。初回起動108.9秒、再起動時16.82秒。初回の短文入力処理79.93秒。ウォームアップ後の3000トークン入力3回で中央値3942.1 ms、最大4119.5 ms、生成速度中央値25.16、最低25.04トークン/秒。短文後の GPU 使用量6744 MiB は瞬間値です。
 
 隔離デモの inventory.json で retries のみを3から7へ変更し、固定テスト1件とレビュー後に ready_for_pr を確認しました。チャット5案と同時に綴相当の system / user 要約を API から実行しました。綴 Desktop 本体、全処理の三者同時負荷、旧版との同条件比較、GPU のピークは未確認です。
 
-戻す場合は新しいモデルとサービスを順に停止し、従来の起動方法に戻してください。旧エンジンと旧モデルを保存しておき、従来のチェックアウトに戻す場合も新しい段階レビューのタスクは新しい版で完了してください。旧版は新しい承認条件を認識しません。
+従来の起動方法に戻す場合も、新しい段階レビューのタスクは新しい版で完了してください。旧版は新しい承認条件を認識しません。
 
 試験は python -m unittest discover -s tests と、Edge とブラウザー用依存関係のある環境で python tests/browser_console.py を実行します（Edge 以外の Chromium は環境変数 QWEN_BROWSER に実行ファイルを指定）。後者は一時フォルダーと疑似モデルを使います。

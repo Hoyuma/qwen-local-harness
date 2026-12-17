@@ -69,6 +69,7 @@ def build_parser():
     parser.add_argument("--runtime-config", help="qwen-runtime.toml (default: QWEN_RUNTIME_CONFIG or <home>/qwen-runtime.toml)")
     parser.add_argument("--projects", help="The project registry (default: <home>/console/projects.toml)")
     parser.add_argument("--base-url", help="The server to read without runtime settings (default: QWEN_BASE_URL or 8081)")
+    parser.add_argument("--start-profile", help="Start this allowed profile when launching a new service")
     parser.add_argument("--service-port", type=int, help="Enable persistent console and local API on this loopback port")
     parser.add_argument("--policy", help="Trusted project TOML restricting management API profiles")
     parser.add_argument("--port", type=int, help="A fixed port from 8090 to 8099 instead of the first free one")
@@ -128,6 +129,8 @@ def serve(args, home, port):
             time.sleep(0.1)
         if server.started:
             console.open_window(console.window_url())
+            if args.service_port and args.start_profile:
+                threading.Thread(target=console.service.start_profile, args=(args.start_profile,), daemon=True).start()
         while not server.should_exit:
             if not args.service_port and console.idle():
                 server.should_exit = True

@@ -153,6 +153,7 @@ def health(cfg):
 def props(cfg):
     data = http(cfg, "/props")
     return {"model": data.get("model_alias"), "build": data.get("build_info"),
+            "vision": bool((data.get("modalities") or {}).get("vision")),
             "n_ctx": data["default_generation_settings"]["n_ctx"], "slots": data.get("total_slots")}
 
 
