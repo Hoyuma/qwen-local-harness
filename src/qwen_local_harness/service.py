@@ -31,12 +31,31 @@ async def read(request):
     body = bytearray()
     async for part in request.stream():
         body.extend(part)
-        if len(body) > 256000:
+        # Up to 200k characters, including JSON-escaped surrogate pairs.
+        if len(body) > 3 * 1024 * 1024:
             raise ValueError
     data = json.loads(body or b"{}")
     if not isinstance(data, dict):
         raise ValueError
     return data
+
+
+def context_usage(cfg, messages):
+    """Count the rendered prompt on the active model, including template overhead."""
+    limit = runtime.props(cfg)["n_ctx"]
+    template = runtime.http(
+        cfg,
+        "/apply-template",
+        {"messages": messages, "chat_template_kwargs": {"enable_thinking": False}},
+        timeout=30,
+    )
+    encoded = runtime.http(
+        cfg,
+        "/tokenize",
+        {"content": template["prompt"], "parse_special": True, "add_special": False},
+        timeout=30,
+    )
+    return len(encoded["tokens"]), limit
 
 
 class Service:
@@ -470,6 +489,21 @@ class Service:
             if runtime.guarded(cfg, "console" if uid == "console" else "api"):
                 status = "gpu_not_assigned"
                 return response(status, 403)
+            used, limit = context_usage(cfg, messages)
+            if used + tokens > limit:
+                status = "context_length_exceeded"
+                return response(
+                    status,
+                    413,
+                    prompt_tokens=used,
+                    max_tokens=tokens,
+                    context_limit=limit,
+                    error={
+                        "message": "Split the documents or select a larger context.",
+                        "type": "invalid_request_error",
+                        "code": status,
+                    },
+                )
             started = time.monotonic()
             result = runtime.http(
                 cfg,
@@ -481,7 +515,7 @@ class Service:
                     "stream": False,
                     "chat_template_kwargs": {"enable_thinking": False},
                 },
-                timeout=300,
+                timeout=500,
             )
             choice = result["choices"][0]
             content = choice["message"]["content"]

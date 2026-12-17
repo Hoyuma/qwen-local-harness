@@ -58,6 +58,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/v1/chat/completions":
             return self.reply(200, {"choices":[{"message":{"content":"sample " + str(len(body["messages"]))},
                                                 "finish_reason":"stop"}]})
+        if self.path == "/apply-template":
+            return self.reply(200, {"prompt": " ".join(m["content"] for m in body["messages"])})
         if self.path == "/tokenize":
             return self.reply(200, {"tokens": list(range(len(body.get("content", "").split())))})
         if self.path == "/completion":

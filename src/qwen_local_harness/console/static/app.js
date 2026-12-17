@@ -404,6 +404,9 @@ async function start() {
 async function control(op, fields={}) {
   const reply = await post("/api/control", {op,...fields});
   const data = await reply.json();
+  if (data.status==="context_length_exceeded") {
+    throw new Error(`入力 ${data.prompt_tokens} ＋ 出力枠 ${data.max_tokens} が上限 ${data.context_limit} トークンを超えます。文書を分割するかモデル設定を変更してください。`);
+  }
   if (!reply.ok) throw new Error(data.status || "取得失敗");
   return data;
 }
@@ -423,6 +426,18 @@ async function settingsPanel() {
   const info = await control("runtime");
   const {changes} = await control("list");
   const profile = select("起動設定",info.allowed_profiles);
+  for (const option of profile.options) {
+    const params=info.profiles[option.value];
+    if (params) option.textContent=option.value+"　"+params.ctx.toLocaleString("ja-JP")+" トークン";
+  }
+  if (info.allowed_profiles.includes(info.current?.profile)) profile.value=info.current.profile;
+  const summary=el("p",{class:"muted"});
+  function describe() {
+    const p=info.profiles[profile.value];
+    summary.textContent=p ? `入力と出力の合計上限 ${p.ctx}　batch / ubatch ${p.batch} / ${p.ubatch}　CPU MoE ${p.n_cpu_moe}` : "許可された設定がありません";
+  }
+  describe();
+  profile.onchange=()=>{describe();out.replaceChildren();};
   const reason = el("input",{placeholder:"変更理由", "aria-label":"変更理由"});
   const out = el("div",{role:"status"});
   const preview = async (mode,operation) => {
@@ -440,7 +455,7 @@ async function settingsPanel() {
     }));
   };
   return card("起動設定の変更",el("p",{},info.running?"稼働中":"停止中","　GPU 使用者　",info.owner),
-    profile,reason,el("br"),action("起動・変更を確認",out,()=>preview("now","apply")),
+    summary,profile,reason,el("br"),action("起動・変更を確認",out,()=>preview("now","apply")),
     action("空き次第の変更を確認",out,()=>preview("when_idle","apply")),
     action("区切りで停止して変更",out,()=>preview("checkpoint","apply")),
     action("停止を確認",out,()=>preview("now","stop")),out,
@@ -530,7 +545,7 @@ views.chat = async () => {
         !pending && t===last && link("採用",async()=>{t.pick=i; await saveChat();render();}),
         !pending && link("この案から分岐",()=>{const next=conversation(chat.turns.slice(0,n+1),chat.temporary);
           next.turns[n].pick=i;open(next);})))))),
-    card("Qwen Local　·　temperature 0.7　·　最大 512 トークン",
+    card("Qwen Local　·　"+(state.status?.server?.props?.n_ctx || "上限未確認")+"　·　temperature 0.7　·　最大 512 トークン",
       chatError && el("p",{role:"alert"},chatError),input,el("br"),"生成数 ",count,
       pending ? el("span",{},pending,link("残りを中止",()=>{cancel=true;})) :
         [last && last.pick==null ? " 採用する案を選んでください" : link("送信",()=>generate(+count.value)),

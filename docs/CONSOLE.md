@@ -41,6 +41,10 @@ Claude Code では review_parent="claude"、Codex では review_parent="codex" �
 
 変更は preview に profile と任意の overrides を送って確認します。changes には同じ値、取得した revision を expected_revision として、理由 reason と when を渡します。Idempotency-Key ヘッダーは要求ごとに一意にします。when は now または when_idle。expires_in_seconds は1〜3600秒で、既定600秒です。予約と重複防止の記録はプロセス内のみです。再起動後は適用状態を再確認します。管理外のサーバーの停止や強制中断はできません。
 
+## 文書をまとめて処理する場合
+
+綴の入力文字数とモデルのトークン数には固定の換算比がありません。API は最大 3 MiB の JSON を受け取り、稼働中のモデルでテンプレート適用後の入力を数えます。入力と出力枠（既定512）の合計が上限を超えると、生成前に HTTP 413 と context_length_exceeded、prompt_tokens、max_tokens、context_limit を返します。長い原稿を黙って削る処理や、生成キーで自動的にモデルを再起動する処理はありません。上限超過時は文書単位に分けるか、許可された長文用プロファイルをモデル設定で選択してください。
+
 ## 実機試験と切り戻し
 
 2026-12-18、RTX 2070 SUPER 8 GB、llama.cpp b13418、Qwen4-35B-A3B UD-IQ4_XS で確認。ctx 16384、batch / ubatch 2048、CPU MoE 35、並列1。初回起動108.9秒、再起動時16.82秒。初回の短文入力処理79.93秒。ウォームアップ後の3000トークン入力3回で中央値3942.1 ms、最大4119.5 ms、生成速度中央値25.16、最低25.04トークン/秒。短文後の GPU 使用量6744 MiB は瞬間値です。

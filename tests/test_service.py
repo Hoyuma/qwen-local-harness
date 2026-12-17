@@ -48,17 +48,38 @@ class GatewayTests(RuntimeFixture):
         }
         url = "/v1/chat/completions"
         self.assertEqual(self.web.post(url, json=dict(body, tools=[]), headers=headers).status_code, 422)
-        with patch.object(
-            runtime,
-            "http",
-            return_value={"choices": [{"message": {"content": "回答"}, "finish_reason": "stop"}]},
-        ) as upstream:
+        with (
+            patch("qwen_local_harness.service.context_usage", return_value=(512, 1024)),
+            patch.object(
+                runtime,
+                "http",
+                return_value={"choices": [{"message": {"content": "回答"}, "finish_reason": "stop"}]},
+            ) as upstream,
+        ):
             result = self.web.post(url, json=body, headers=headers).json()
             self.assertEqual(result["choices"][0]["message"]["content"], "回答")
             self.assertEqual(upstream.call_args.args[2]["messages"], body["messages"])
         self.assertNotIn("private text", json.dumps(self.service.sql("SELECT * FROM usage")))
         self.web.post("/control", json={"op": "revoke", "id": uid})
         self.assertEqual(self.web.get("/v1/models", headers=headers).status_code, 401)
+
+    def test_large_japanese_body_is_checked_before_generation(self):
+        _, headers = self.issue("inference")
+        body = {"model": "qwen-local", "messages": [{"role": "user", "content": "文書" * 60000}]}
+        with patch.object(
+            runtime,
+            "http",
+            side_effect=[
+                {"default_generation_settings": {"n_ctx": 32768}},
+                {"prompt": "rendered"},
+                {"tokens": [1] * 32257},
+            ],
+        ) as upstream:
+            result = self.web.post("/v1/chat/completions", json=body, headers=headers)
+        self.assertEqual(result.status_code, 413)
+        self.assertEqual(result.json()["prompt_tokens"], 32257)
+        self.assertEqual(upstream.call_count, 3)
+        self.assertNotIn("文書", result.text)
 
     def test_changes(self):
         uid, headers = self.issue("runtime.write")
