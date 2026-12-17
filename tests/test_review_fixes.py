@@ -127,8 +127,12 @@ class StopNowTests(unittest.TestCase):
             marker = jobs.gate_path(checkpoint)
             # The gate command itself reads its record while it runs. (On Windows a venv python.exe is a
             # launcher, so the recorded PID is the launcher's, an ancestor of the test process.)
-            probe = (f"import json, os, sys; data = json.load(open({str(marker)!r}));"
-                     " sys.exit(0 if data['pid'] > 0 and data['start'] is not None else 3)")
+            # The record is written right after the process starts, so a fast child may look first:
+            # it waits up to 10 seconds for the record to appear.
+            probe = (f"import json, os, sys, time; path = {str(marker)!r}; end = time.time() + 10\n"
+                     "while not os.path.exists(path) and time.time() < end: time.sleep(0.02)\n"
+                     "data = json.load(open(path))\n"
+                     "sys.exit(0 if data['pid'] > 0 and data['start'] is not None else 3)")
             result = autogate._execute([sys.executable, "-c", probe], scratch, 30, checkpoint)
             self.assertEqual(result["exit_code"], 0, result["output"])
             self.assertFalse(marker.exists())
