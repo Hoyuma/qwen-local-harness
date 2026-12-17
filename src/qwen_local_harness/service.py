@@ -694,6 +694,7 @@ class Service:
                             jobs.release(marker, me)
                             break
                         if not marker.exists():
+                            marker.parent.mkdir(parents=True, exist_ok=True)
                             atomic_write(marker, json.dumps({**me, "at": time.time()}).encode())
                 time.sleep(0.2)
             if not owner:

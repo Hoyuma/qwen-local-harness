@@ -27,6 +27,8 @@ class TurnTests(unittest.TestCase):
 
     def test_a_step_holds_the_model_only_for_its_turn(self):
         owner = {**self.me, "job_id": "step"}
+        # The first step on a machine finds no lock folder yet.
+        os.environ["QWEN_MODEL_LOCK_DIR"] = str(Path(self.temp.name) / "new")
         self.assertLess(jobs.take_turn(owner, base_url=URL), 1)
         self.assertEqual(jobs.model_busy(URL)["job_id"], "step")
         self.assertFalse(jobs.dev_wait_path(URL).exists())

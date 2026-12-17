@@ -174,6 +174,7 @@ def take_turn(owner, stop=None, base_url=None, yield_seconds=YIELD_SECONDS):
     stop() is checked while waiting; when it returns true, ModelWaitStopped is raised."""
     path, marker, others = model_lock_path(base_url), dev_wait_path(base_url), inference_wait_path(base_url)
     started = time.monotonic()
+    path.parent.mkdir(parents=True, exist_ok=True)   # the first lock on a machine creates the folder
     # Let one waiting request go first: give it a moment to take the free lock.
     if live_holder(others):
         give_way = time.monotonic() + yield_seconds
