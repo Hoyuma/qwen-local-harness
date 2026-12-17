@@ -702,6 +702,13 @@ class Service:
             or not 0 <= temperature <= 2
         ):
             raise ValueError
+        # OCR clients may omit max_tokens even when transcribing several full pages.
+        if "max_tokens" not in data and any(
+            isinstance(part, dict) and part.get("type") == "image_url"
+            for m in messages if isinstance(m["content"], list)
+            for part in m["content"]
+        ):
+            tokens = 4096
         return self.generate(cfg, uid, messages, tokens, temperature)
 
     def generate(self, cfg, uid, messages, tokens, temperature, tools=None, names=(), ticket_id=None):

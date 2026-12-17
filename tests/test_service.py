@@ -53,7 +53,7 @@ class GatewayTests(RuntimeFixture):
             return self.web.post("/v1/chat/completions", json=body, headers=headers)
 
         with patch.object(runtime, "http") as upstream, patch(
-            "qwen_local_harness.service.context_usage", return_value=(24, 4096)
+            "qwen_local_harness.service.context_usage", return_value=(24, 8192)
         ) as usage:
             upstream.side_effect = [
                 {"modalities": {"vision": True}},
@@ -63,6 +63,7 @@ class GatewayTests(RuntimeFixture):
             self.assertEqual(post().status_code, 200)
             self.assertEqual(usage.call_args.args[1], [{"role": "user", "content": "転記"}])
             self.assertEqual(upstream.call_args.args[2]["messages"], body["messages"])
+            self.assertEqual(upstream.call_args.args[2]["max_tokens"], 4096)
             self.assertEqual(post().json()["status"], "vision_unavailable")
             for bad in ("https://example.org/image", "file:///tmp/image", "data:image/png;base64,ZmFrZQ==",
                         url.replace("png", "jpeg"), "data:image/png;base64,!"):
@@ -104,6 +105,7 @@ class GatewayTests(RuntimeFixture):
             result = self.web.post(url, json=body, headers=headers).json()
             self.assertEqual(result["choices"][0]["message"]["content"], "回答")
             self.assertEqual(upstream.call_args.args[2]["messages"], body["messages"])
+            self.assertEqual(upstream.call_args.args[2]["max_tokens"], 512)
         self.assertNotIn("private text", json.dumps(self.service.sql("SELECT * FROM usage")))
         self.web.post("/control", json={"op": "revoke", "id": uid})
         self.assertEqual(self.web.get("/v1/models", headers=headers).status_code, 401)
