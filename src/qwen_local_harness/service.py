@@ -160,7 +160,12 @@ class Service:
                     )
                     return JSONResponse(result)
                 cfg, _ = self.sources.config()
-                if not cfg or runtime.guarded(cfg, "console") or runtime.base_url(cfg) != self.sources.base_url:
+                if not cfg or runtime.guarded(cfg, "console"):
+                    return response("check_runtime", 409)
+                endpoint = runtime.base_url(cfg)
+                if project.get("base_url") and project["base_url"].rstrip("/") != endpoint:
+                    return response("check_runtime", 409)
+                if not await anyio.to_thread.run_sync(runtime.health, cfg):
                     return response("check_runtime", 409)
                 state = folder / "checkpoint.json"
                 saved = json.loads(state.read_bytes())
@@ -181,6 +186,7 @@ class Service:
                     "resume",
                     argv,
                     True,
+                    model_url=endpoint,
                     extra={"checkpoint": str(state), "steps": 3, "steps_at_start": saved["steps"]},
                 )
                 return response(job["status"], job_id=job["job_id"])

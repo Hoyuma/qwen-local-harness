@@ -244,7 +244,7 @@ def spawn(argv, log, env=None):
             return procs.popen(argv, creationflags=flags, **options), False
 
 
-def start(run_dir, kind, argv, uses_model, extra=None):
+def start(run_dir, kind, argv, uses_model, extra=None, *, model_url=None):
     """Record and launch a job. Returns the job record (status starting)."""
     job_id = str(uuid.uuid4())
     path = job_dir(run_dir) / f"{job_id}.json"
@@ -252,7 +252,8 @@ def start(run_dir, kind, argv, uses_model, extra=None):
            "uses_model": uses_model, "status": "starting", "created_at": time.time(), **(extra or {})}
     write_job(path, job)
     process, breakaway = spawn([sys.executable, "-X", "utf8", "-m", "qwen_local_harness.jobs", str(path)],
-                               path.with_suffix(".log"))
+                               path.with_suffix(".log"),
+                               env={**os.environ, "QWEN_BASE_URL": model_url} if model_url else None)
     # A sidecar avoids racing with the runner, which owns the job file once it starts.
     write_job(path.with_suffix(".launch"), {**identity(process.pid), "breakaway": breakaway})
     return read_job(path) or job, path

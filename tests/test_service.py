@@ -1,4 +1,5 @@
 import json
+import os
 import time
 from unittest.mock import patch
 
@@ -7,7 +8,7 @@ from starlette.routing import Route
 from starlette.testclient import TestClient
 from test_runtime import RuntimeFixture
 
-from qwen_local_harness import runtime
+from qwen_local_harness import jobs, runtime
 from qwen_local_harness.console.data import Sources
 from qwen_local_harness.service import Service
 
@@ -80,6 +81,25 @@ class GatewayTests(RuntimeFixture):
         self.assertEqual(result.json()["prompt_tokens"], 32257)
         self.assertEqual(upstream.call_count, 3)
         self.assertNotIn("文書", result.text)
+
+    def test_resume_passes_configured_endpoint_to_worker(self):
+        folder = self.root / "session"
+        folder.mkdir()
+        project = {"workspace": str(self.root)}
+        (folder / "checkpoint.json").write_text(json.dumps({**project, "steps": 2}))
+        endpoint = runtime.base_url(self.cfg)
+        with (
+            patch.dict(os.environ, {"QWEN_BASE_URL": "http://127.0.0.1:8081"}),
+            patch.object(self.service.sources, "find_task", return_value=(project, folder)),
+            patch.object(runtime, "health", return_value=True) as health,
+            patch.object(jobs, "spawn") as spawn,
+        ):
+            spawn.return_value = (type("Process", (), {"pid": os.getpid()})(), False)
+            result = self.web.post("/control", json={"op": "resume_task", "task_id": folder.name})
+            self.assertEqual(result.status_code, 200, result.text)
+            self.assertEqual(runtime.base_url(health.call_args.args[0]), endpoint)
+            self.assertEqual(spawn.call_args.kwargs["env"]["QWEN_BASE_URL"], endpoint)
+            self.assertEqual(os.environ["QWEN_BASE_URL"], "http://127.0.0.1:8081")
 
     def test_changes(self):
         uid, headers = self.issue("runtime.write")
