@@ -72,6 +72,10 @@ class ManagedProjects(unittest.TestCase):
         claude = json.loads(info["claude"])["mcpServers"]["qwen_local"]
         codex = tomllib.loads(info["codex"])["mcp_servers"]["qwen_local"]
         self.assertEqual(codex["env"], claude["env"])
+        # A project-local package must not shadow the harness in either process.
+        package = self.workspace / "qwen_local_harness"
+        package.mkdir()
+        (package / "__init__.py").write_text("raise RuntimeError('shadowed')")
         server = StdioServerParameters(command=sys.executable, args=claude["args"], cwd=self.workspace, env=claude["env"])
 
         async def exercise():

@@ -549,5 +549,7 @@ if __name__=="__main__":
         for key in list(os.environ):
             if key.startswith("QWEN_AGENT_") or key == "QWEN_PROJECT_CONFIG":
                 del os.environ[key]
+        # -P on the stdio server is not inherited by Python workers launched with -m.
+        os.environ["PYTHONSAFEPATH"] = "1"
         os.environ.update(registry.binding(path, Path.cwd()))
     server.run(transport="stdio")
