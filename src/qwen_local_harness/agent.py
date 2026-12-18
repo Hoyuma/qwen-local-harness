@@ -170,6 +170,11 @@ def messages(state, finalize=False):
                 "Behavioral test gate: request_behavior asks the operator to review and test the current source. "
                 "Finish requires a passing result for the current bytes. Operator outcomes are reported in the "
                 "conversation."})
+    if state.get("narrowed"):
+        initial.append({"role":"user","content":"Only these exact task files are writable: "
+                        +json.dumps(state["write_paths"],ensure_ascii=False)
+                        +". Read existing files before editing. For a new file create missing parent directories "
+                        "one at a time with make_directory, then use create_file."})
     if state.get("write_patterns"):
         # Static for the whole task, so the prompt prefix stays the same.
         initial.append({"role":"user","content":
@@ -735,12 +740,17 @@ def dispatch(name, args, files, research, state, checkpoint=None, finalizing=Fal
         patterns=state.get("write_patterns") or []
         protected=(state.get("project") or {}).get("protected_patterns",[])
         path=args["path"]
-        if path not in allowed_paths:
+        if name=="make_directory" and path in allowed_paths:
+            raise ValueError("A declared file cannot be a directory")
+        if name=="make_directory" and state.get("narrowed"):
+            if scope.is_protected(path,protected) or not any(p.startswith(path+"/") for p in allowed_paths):
+                raise ValueError("Only parent directories of requested files may be created")
+        elif path not in allowed_paths:
             if not patterns or not (scope.could_contain(path,patterns,protected) if name=="make_directory"
                                     else scope.writable(path,allowed_paths,patterns,protected)):
                 raise ValueError("Write path is outside the operator's allowlist")
             if name!="make_directory":
-                existing=scope.pattern_files(files.root,patterns,protected)
+                existing=scope.task_files(files.root,state)
                 if path not in existing and len(existing)>=state["pattern_limit"]:
                     raise ValueError(f"write.patterns already match {len(existing)} files, the operator's limit; "
                                      "change existing files instead")
@@ -856,17 +866,7 @@ def run(args):
             if args.behavior_path or args.write_path or args.read_only:
                 raise ValueError("--project-config replaces --write-path, --read-only and --behavior-path")
             settings = project.load(args.project_config,files.root)
-            requested = getattr(args, "requested_write_path", None)
-            if requested is not None:
-                if not requested or len(requested) > 64 or len(set(requested)) != len(requested):
-                    raise ValueError("Requested write paths must contain 1 to 64 distinct files")
-                for path in requested:
-                    if not files.path(path).is_file():
-                        raise ValueError("Requested write paths must already exist for snapshot testing: " + path)
-                    if not scope.writable(path, settings["write_paths"], settings["write_patterns"], settings["protected"]):
-                        raise ValueError("Requested write path is outside the operator's allowed scope: " + path)
-                settings["write_paths"] = requested
-                settings["write_patterns"] = []
+            settings = scope.task_settings(files, settings, getattr(args, "requested_write_path", None))
             autogate.configure(files,state,checkpoint,settings)
         elif args.behavior_path:
             if not state["write_paths"] or not set(state["write_paths"])<=set(args.behavior_path):
@@ -1243,7 +1243,7 @@ def build_parser():
     p.add_argument("--task",type=Path)
     p.add_argument("--review-parent", choices=("codex","claude"))
     p.add_argument("--criteria",type=Path,help="Trusted operator-supplied acceptance checks")
-    p.add_argument("--requested-write-path", action="append", help="Limit a project task to this allowed file (repeatable)")
+    p.add_argument("--requested-write-path", action="append", help="Limit a project task to this allowed existing or new file (repeatable)")
     p.add_argument("--allow-public-search",action="store_true")
     p.add_argument("--allow-git-review",action="store_true")
     paths=p.add_mutually_exclusive_group()

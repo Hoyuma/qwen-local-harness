@@ -6,7 +6,6 @@ approve or reject that exact snapshot but can never create or alter a test resul
 """
 import difflib
 import base64
-import fnmatch
 import hashlib
 import json
 import os
@@ -22,7 +21,7 @@ from . import behavior, jobs, procs, project, scope
 from .workspace import atomic_write, digest
 
 SKIP_DIRS = scope.SKIP_DIRS
-MAX_MANIFEST = 5000
+INLINE_MANIFEST = 5000   # larger baselines are stored once, outside the frequently rewritten checkpoint
 ENV_KEEP = ("SYSTEMROOT", "WINDIR", "PATH", "PATHEXT", "TEMP", "TMP", "COMSPEC", "HOME",
             "USERPROFILE", "LANG", "LC_ALL")
 
@@ -39,7 +38,7 @@ def manifest(root):
     entries = {}
     for current, folders, names in os.walk(root):
         folders[:] = sorted(name for name in folders if name not in SKIP_DIRS
-                            and not (Path(current) / name).is_symlink())
+                            and scope.traversable(Path(current) / name))
         for name in sorted(names):
             path = Path(current) / name
             if path.is_symlink() or not path.is_file():
@@ -50,14 +49,12 @@ def manifest(root):
                 for chunk in iter(lambda: stream.read(1 << 20), b""):
                     hasher.update(chunk)
             entries[relative] = hasher.hexdigest()
-            if len(entries) > MAX_MANIFEST:
-                raise ValueError(f"Workspace exceeds {MAX_MANIFEST} files")
     return entries
 
 
 def protected_manifest(entries, patterns):
     return {path: sha for path, sha in entries.items()
-            if any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)}
+            if scope.is_protected(path, patterns)}
 
 
 def write_scope(state):
@@ -91,6 +88,9 @@ def review_diff(files, checkpoint, write_paths, limit=6000, patterns=(), protect
             after = None
         if before == after:
             continue
+        if before is None and after == "":
+            parts.append(f"--- /dev/null\n+++ b/{path}\n")
+            continue
         parts.append("".join(difflib.unified_diff(
             (before or "").splitlines(True), (after or "").splitlines(True),
             fromfile="a/" + path if before is not None else "/dev/null",
@@ -105,12 +105,15 @@ def configure(files, state, checkpoint, settings):
     """Bind a new task to the operator's settings, the protected files and a baseline."""
     entries = manifest(files.root)
     state["write_paths"] = settings["write_paths"]
+    if settings.get("narrowed"):
+        state["narrowed"] = True
     patterns = settings.get("write_patterns") or []
     if patterns:
         state["write_patterns"] = patterns
         state["pattern_limit"] = settings["pattern_limit"]
+        state["total_budget"] = True
     state["behavior"] = behavior.configure(files, settings["write_paths"], settings["max_runs"], patterns,
-                                           settings["protected"])
+                                           settings["protected"], project_task=True)
     state["project"] = {
         "path": settings["path"], "sha256": settings["sha256"], "autonomy": settings["autonomy"],
         "protected": protected_manifest(entries, settings["protected"]),
@@ -119,6 +122,12 @@ def configure(files, state, checkpoint, settings):
         "limits": settings["limits"], "started_at": time.time(),
         "agent": settings.get("agent", {"mode": "auto"}),
     }
+    if len(entries) > INLINE_MANIFEST:
+        path = Path(checkpoint).with_suffix(".manifest.json")
+        raw = json.dumps(entries, ensure_ascii=False, separators=(",", ":")).encode()
+        atomic_write(path, raw)
+        state["project"].pop("baseline")
+        state["project"]["manifest"] = {"path": str(path.resolve()), "sha256": digest(raw)}
     if "instructions" in settings:
         state["project"]["instructions"] = settings["instructions"]
     state["reviews"] = []
@@ -155,6 +164,17 @@ def configure(files, state, checkpoint, settings):
         Path(checkpoint).with_name("baseline-bytes.json").unlink(missing_ok=True)
 
 
+def baseline_entries(meta):
+    """Load a hash-bound external baseline, or a small or legacy inline one."""
+    if "baseline" in meta:
+        return meta["baseline"]
+    record = meta["manifest"]
+    raw = Path(record["path"]).read_bytes()
+    if digest(raw) != record["sha256"]:
+        raise ValueError("Task baseline changed")
+    return json.loads(raw)
+
+
 def task_remaining(state):
     """Seconds left under [limits] max_task_minutes, or None when the task has no such limit."""
     meta = state.get("project") or {}
@@ -188,11 +208,15 @@ def guard(files, state):
     if now != meta["protected"]:
         changed = sorted(p for p in set(now) | set(meta["protected"]) if now.get(p) != meta["protected"].get(p))
         return {"reason": "protected_changed", "paths": changed[:20]}
-    report = scope_report(entries, meta["baseline"], *write_scope(state))
+    try:
+        baseline = baseline_entries(meta)
+    except (ValueError, OSError, KeyError):
+        return {"reason": "baseline_unavailable"}
+    report = scope_report(entries, baseline, *write_scope(state))
     if report["out_of_scope"]:
         return {"reason": "out_of_scope_change", "paths": report["out_of_scope"][:20]}
     if state.get("write_patterns"):
-        count = len(scope.pattern_files(files.root, state["write_patterns"], meta["protected_patterns"]))
+        count = len(scope.task_files(files.root, state))
         if count > state["pattern_limit"]:
             return {"reason": "needs_operator_config", "detail": "pattern_limit", "files": count,
                     "limit": state["pattern_limit"],
@@ -461,7 +485,7 @@ def run_gate(files, state, checkpoint):
     state["pause_reason"] = "review_required" if entry["status"] == "passed" else "gate_failed"
     tail = outcome["output"][-1500:]
     return {"status": entry["status"], "result": entry, "output_tail": tail,
-            "scope": scope_report(manifest(files.root), state["project"]["baseline"], *write_scope(state)),
+            "scope": scope_report(manifest(files.root), baseline_entries(state["project"]), *write_scope(state)),
             **review_diff(files, checkpoint, state["write_paths"], patterns=write_scope(state)[1],
                           protected=write_scope(state)[2])}
 

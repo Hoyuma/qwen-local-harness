@@ -447,7 +447,7 @@ function scopeEditor(m,x,index) {
   const lines=(name,items=[])=>el("textarea",{"aria-label":name,rows:3},Array.isArray(items)?items.join("\n"):"");
   const paths=lines("許可ファイル",x?.write?.paths), patterns=lines("許可パターン",x?.write?.patterns);
   const protectedFiles=lines("保護対象",x?.gate?.protected);
-  const limit=numeric("一致件数の上限",x?.write?.max_pattern_files ?? 50,[1,500]);
+  const limit=numeric("依頼ごとのファイル上限",x?.write?.max_pattern_files ?? 50,[1,500]);
   const name=el("input",{"aria-label":"プロジェクト名"}), workspace=el("input",{"aria-label":"作業先の絶対パス"});
   const folder=el("input",{"aria-label":"許可する相対フォルダー",placeholder:"例　src/app"});
   const read=i=>i.value.split("\n").map(v=>v.trim()).filter(Boolean);
@@ -465,7 +465,7 @@ function scopeEditor(m,x,index) {
       field("許可ファイル",paths,"作業先からの相対パスを 1 行に 1 件。例　src/main.py"),
       field("許可パターン",patterns,"例　src/**/*.py は配下の Python ファイル。新規作成にも適用されます。"),
       field("保護対象",protectedFiles,"パターンで許可しても変更させない対象を 1 行ずつ指定します。例　tests/*"),
-      field("一致件数の上限",limit,"許可パターンに一致するファイル数の上限です。既定は 50 件。")),
+      field("依頼ごとのファイル上限",limit,"親 AI が一度に指定できる既存・新規ファイルの合計です。既定は 50 件。登録時の一致件数が多くても保存できます。")),
     el("div",{class:"toolbar"},folder,action("配下を許可に追加",out,async()=>{
       const dir=folder.value.trim().replace(/\/+$/,"");
       if(!dir || /[*?\[\]]/.test(dir))throw new Error("相対フォルダーを指定してください");
@@ -476,7 +476,9 @@ function scopeEditor(m,x,index) {
       const body={values:{paths:read(paths),patterns:read(patterns),max_pattern_files:integer(limit)},protected:read(protectedFiles)};
       const request=x?{index,config:x.config,revision:x.config_revision}:{...identity()};
       const result=await manage({...request,...body,action:x?"preview":"check"});
-      out.replaceChildren(el("p",{},"明示したファイルと現在一致する対象　"+result.paths.length+" 件。将来一致するファイルも対象です。"),
+      out.replaceChildren(el("p",{},"明示したファイルと現在一致する対象　"+result.total+" 件。将来一致するファイルも対象です。"),
+        result.total>result.write_limit && el("p",{class:"note info"},"このまま登録できます。依頼時に親 AI が新規を含めて "+result.write_limit+" 件以内に絞ります。"),
+        result.total>result.paths.length && el("small",{},"先頭 "+result.paths.length+" 件を表示しています。"),
         el("pre",{},result.paths.join("\n")),el("details",{},el("summary",{},"保存内容"),el("pre",{},result.content)),
         action(x?"許可を保存":"共通登録簿に追加",out,async()=>{
           if(!confirm(x?"新規タスクに反映します。開始済みタスクは設定変更で停止する場合があります。":"指定した作業先への書き込みを許可します。"))return;
@@ -571,7 +573,7 @@ views.projects = async () => {
     el("p",{class:"bad"},[x.error,x.config_error,...(x.issues||[])].filter(Boolean).join("　")),
     kv([["形式",caption(labels[x.layout],"共通登録簿は作業先から設定を自動選択します。MCP 設定参照は旧 .mcp.json の値、準備済み環境は隔離したコピーを使います。")],["MCP 設定",x.managed?"共通登録簿（接続時に照合）":"Claude Code "+(x.claude?"あり":"未確認")+" / Codex "+(x.codex?"あり":"未確認")],
       ["作業フォルダー",x.workspace],["プロジェクトの設定",x.config],["書き込み許可",x.write?[...(x.write.paths||[]),...(x.write.patterns||[])].join("、"):x.legacy_write_paths || (x.config?"確認できません":"読み取り専用")],
-      ["テスト設定",x.gate?.command?.join(" ") || "手動確認"],["自律",({manual:"手動確認","auto-until-pr":"PR の準備まで自動","full-auto":"自動進行"})[x.autonomy]],["起動許可",x.runtime?.allowed_profiles?.join("、") || "許可なし"],["タスク",x.tasks],["記録先",x.sessions],["親フォルダー",x.parent],["基準",x.criteria],["サーバー",x.base_url]]),
+      x.write && ["依頼ごとのファイル上限",(x.write.max_pattern_files ?? 50)+" 件"],["テスト設定",x.gate?.command?.join(" ") || "手動確認"],["自律",({manual:"手動確認","auto-until-pr":"PR の準備まで自動","full-auto":"自動進行"})[x.autonomy]],["起動許可",x.runtime?.allowed_profiles?.join("、") || "許可なし"],["タスク",x.tasks],["記録先",x.sessions],["親フォルダー",x.parent],["基準",x.criteria],["サーバー",x.base_url]]),
     editor && el("p",{},"変更は新規タスクに適用されます。開始済みタスクは設定変更で停止します。準備済み環境は再準備が必要です。"),
     editor && el("details",{},el("summary",{},"書き込み許可を編集"),scopeEditor(m,x,index)),
     editor && el("details",{},el("summary",{},"プロジェクト設定を編集"),

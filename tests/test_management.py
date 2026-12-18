@@ -35,7 +35,9 @@ class ManagedProjects(unittest.TestCase):
 
     def test_unique_scope_preview_and_removal(self):
         self.assertEqual(manage.change(self.c, dict(self.body, action="check"))["paths"], ["a.py"])
-        for bad in (dict(protected=[]), dict(values=dict(self.body["values"], paths=["../outside.py"]))):
+        broad = manage.change(self.c, dict(self.body, action="check", protected=[]))
+        self.assertEqual((broad["total"], broad["write_limit"]), (2, 1))
+        for bad in (dict(values=dict(self.body["values"], paths=["../outside.py"])),):
             with self.assertRaises(ValueError):
                 manage.change(self.c, dict(self.body, **bad))
         manage.change(self.c, self.body)
@@ -51,6 +53,31 @@ class ManagedProjects(unittest.TestCase):
         with self.assertRaises(ValueError):
             registry.binding(self.path, self.workspace)
         self.assertTrue((self.workspace / "a.py").exists())
+
+    def test_large_project_rejected_only_at_submission(self):
+        (self.workspace / "b.py").touch()
+        manage.change(self.c, self.body)
+        info = manage.settings(self.c)
+        spec = json.loads(info["claude"])["mcpServers"]["qwen_local"]
+        server = StdioServerParameters(command=sys.executable, args=spec["args"], cwd=self.workspace, env=spec["env"])
+
+        async def exercise():
+            async with stdio_client(server) as (read, write):
+                async with ClientSession(read, write) as client:
+                    await client.initialize()
+                    context = (await client.call_tool("project_context", {})).structuredContent
+                    self.assertEqual(context["write_limit"], 1)
+                    for fields in [{}, {"write_paths":["a.py","new.py"]}]:
+                        response = await client.call_tool("run_workspace_task", {"task":"test", **fields})
+                        result = response.structuredContent
+                        self.assertEqual(result["status"], "write_scope_too_large")
+                        self.assertEqual((result["files"], result["limit"], result["retry_with"]), (2,1,"write_paths"))
+                    for path in ["private.py", "../escape.py", "bad.txt"]:
+                        result = await client.call_tool("run_workspace_task", {"task":"test","write_paths":[path]})
+                        self.assertEqual(result.structuredContent["status"], "write_scope_denied")
+                    self.assertFalse(list((Path(context["config"]).parent / "sessions").iterdir()))
+
+        asyncio.run(exercise())
 
     def test_create_client_config_once(self):
         manage.change(self.c, self.body)

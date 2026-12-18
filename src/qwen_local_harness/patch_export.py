@@ -24,7 +24,11 @@ def export(workspace, checkpoint):
     baseline = json.loads(baseline_file.read_bytes())
     paths, patterns, protected = autogate.write_scope(state)
     current_manifest = autogate.manifest(files.root)
-    report = autogate.scope_report(current_manifest, state["project"]["baseline"], paths, patterns, protected)
+    try:
+        original = autogate.baseline_entries(state["project"])
+    except (ValueError, OSError, KeyError):
+        return {"status": "baseline_unavailable"}
+    report = autogate.scope_report(current_manifest, original, paths, patterns, protected)
     if report["out_of_scope"]:
         return {"status": "out_of_scope", "paths": report["out_of_scope"][:20]}
     candidates = sorted(set(baseline) | set(paths) | set(scope.pattern_files(files.root, patterns, protected)))
@@ -32,7 +36,7 @@ def export(workspace, checkpoint):
     for path in candidates:
         target = files.path(path)
         encoded = baseline.get(path)
-        if encoded is None and path in state["project"]["baseline"]:
+        if encoded is None and path in original:
             return {"status": "baseline_unavailable", "path": path}
         if encoded is not None:
             before[path] = base64.b64decode(encoded, validate=True)

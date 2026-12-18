@@ -8,6 +8,7 @@ protected file is never writable, whatever the write patterns say.
 import fnmatch
 import os
 import re
+import stat
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
 
@@ -54,12 +55,12 @@ def matches(path, patterns):
 
 
 def is_protected(path, protected):
-    return any(fnmatch.fnmatchcase(path, pattern) for pattern in protected)
+    return any(fnmatch.fnmatch(path, pattern) for pattern in protected)
 
 
 def writable(path, paths, patterns, protected):
     """A listed path, or a path matching a write pattern that is not protected."""
-    return path in paths or (matches(path, patterns) and not is_protected(path, protected))
+    return not is_protected(path, protected) and (path in paths or matches(path, patterns))
 
 
 def could_contain(directory, patterns, protected):
@@ -74,6 +75,12 @@ def could_contain(directory, patterns, protected):
     return False
 
 
+def traversable(path):
+    """Never descend through a symlink or a Windows junction."""
+    info = path.lstat()
+    return stat.S_ISDIR(info.st_mode) and not getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+
+
 def pattern_files(root, patterns, protected):
     """Existing files that match a write pattern and are not protected, sorted (names only)."""
     if not patterns:
@@ -82,7 +89,7 @@ def pattern_files(root, patterns, protected):
     found = []
     for current, folders, names in os.walk(root):
         folders[:] = sorted(name for name in folders if name not in SKIP_DIRS
-                            and not (Path(current) / name).is_symlink())
+                            and traversable(Path(current) / name))
         for name in names:
             path = Path(current) / name
             if path.is_symlink() or not path.is_file():
@@ -91,3 +98,59 @@ def pattern_files(root, patterns, protected):
             if matches(relative, patterns) and not is_protected(relative, protected):
                 found.append(relative)
     return sorted(found)
+
+
+class ScopeLimit(ValueError):
+    def __init__(self, count, limit):
+        self.count = count
+        self.limit = limit
+        super().__init__(f"Task scope includes {count} files (limit {limit}). "
+                         "Retry with fewer explicit write_paths, including any new files.")
+
+    def response(self):
+        return {"status": "write_scope_too_large", "files": self.count, "limit": self.limit,
+                "retry_with": "write_paths", "error": str(self)}
+
+
+def task_settings(files, policy, requested):
+    """Only narrow the operator policy. Explicit requests never expand project-wide globs."""
+    limit = policy["pattern_limit"]
+    paths = policy["write_paths"]
+    patterns = policy["write_patterns"]
+    protected = policy["protected"]
+    if requested is None:
+        # Omitting write_paths must not bypass the task limit. Paths also matched by a
+        # glob count once, and declared prospective paths already consume a slot.
+        count = len(set(paths).union(pattern_files(files.root, patterns, protected)))
+        if count > limit:
+            raise ScopeLimit(count, limit)
+        return policy
+    if len(requested) > limit:
+        raise ScopeLimit(len(requested), limit)
+    unique = {name.casefold() for name in requested}
+    if not requested or len(unique) != len(requested):
+        raise ValueError("Supply distinct nonempty write_paths")
+    for name in requested:
+        target = files.path(name)
+        if (not writable(name, paths, patterns, protected)
+                or any(part in SKIP_DIRS for part in name.split("/")[:-1])):
+            raise ValueError("Write path is outside the operator's allowlist: " + name)
+        if target.exists() and not target.is_file():
+            raise ValueError("Expected a file path: " + name)
+        for parent in PurePosixPath(name).parents:
+            if parent == PurePosixPath("."):
+                break
+            directory = files.root / parent
+            if parent.as_posix().casefold() in unique or (directory.exists() and not directory.is_dir()):
+                raise ValueError("Expected a parent directory: " + str(parent))
+    return {**policy, "write_paths": list(requested), "write_patterns": [], "narrowed": True}
+
+
+def task_files(root, state):
+    """Legacy checkpoints budgeted only pattern matches, not the explicitly listed files."""
+    paths, patterns = state.get("write_paths", []), state.get("write_patterns", [])
+    protected = state.get("project", {}).get("protected_patterns", [])
+    matched = set(pattern_files(root, patterns, protected))
+    if state.get("total_budget"):
+        matched.update(paths)
+    return matched
