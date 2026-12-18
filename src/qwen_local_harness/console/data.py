@@ -6,6 +6,7 @@ that can happen is the one list_tasks already does everywhere: a job whose proce
 marked orphaned (jobs.refresh).
 """
 import json
+import hashlib
 import os
 import tomllib
 from pathlib import Path
@@ -178,7 +179,7 @@ def read_project(entry, base):
         sessions = Path(env["QWEN_AGENT_SESSIONS"])
         config = Path(env["QWEN_PROJECT_CONFIG"]) if env.get("QWEN_PROJECT_CONFIG") else None
         row.update(layout="legacy", workspace=env.get("QWEN_AGENT_WORKSPACE"), base_url=env.get("QWEN_BASE_URL"),
-                   criteria=env.get("QWEN_AGENT_CRITERIA"))
+                   criteria=env.get("QWEN_AGENT_CRITERIA"), legacy_write_paths=env.get("QWEN_AGENT_WRITE_PATHS"))
     else:
         sessions, config = parent / "sessions", parent / "qwen-project.toml"
         row.update(layout="prepared" if (parent / "prepared.json").is_file() else "folder",
@@ -188,9 +189,15 @@ def read_project(entry, base):
                config=str(config) if config else None, config_exists=bool(config and config.is_file()))
     if row["config_exists"]:
         try:
-            document = tomllib.loads(config.read_text(encoding="utf-8-sig"))
+            raw = config.read_bytes()
+            document = tomllib.loads(raw.decode("utf-8-sig"))
+            if len(raw) <= 65536 and not config.is_symlink():
+                row["config_content"] = raw.decode("utf-8-sig")
+                row["config_revision"] = hashlib.sha256(raw).hexdigest()
             row["autonomy"] = document.get("autonomy", "manual")
             row["runtime"] = document.get("runtime")
+            row["write"] = document.get("write", {})
+            row["gate"] = document.get("gate", {})
         except (OSError, ValueError) as error:
             row["config_error"] = f"{type(error).__name__}: {error}"
     row["tasks"] = sum(1 for _ in sessions.glob("*/checkpoint.json")) if row["sessions_exists"] else 0

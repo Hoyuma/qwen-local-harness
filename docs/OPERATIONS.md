@@ -6,6 +6,7 @@
 |---|---|
 | エンジン・モデル・コンテキストを確認 | MCP `status` |
 | テキストだけの提案 | MCP `propose(task)` または `qwen_local_harness.qwen_propose` |
+| 指定ファイルを使った相談 | MCP `consult(question, paths)`。作業コピー内のテキスト最大8件、合計16000文字。ファイル名と SHA-256 を返します。編集しません |
 | 作業を開始・再開・確認 | MCP `run_workspace_task(task, steps)`、`resume_workspace_task(task_id, steps, finalize)`、`workspace_task_status(task_id)`。操作する呼び出しの既定は3ステップ |
 | ファイルを扱う | Qwenの `list_files`、`read_file`、`find_text`、`create_file`、`make_directory`、`edit_file`、`edit_file_multi`、`ensure_final_newline`、`list_changes` |
 | 複数か所の編集 | `edit_file_multi(path, expected_sha256, edits)` は 1 つのファイルの最大 8 か所を 1 回で書き換える。どの `old` も 1 回だけ現れ、互いに重ならないときだけ書き、1 件でも満たさなければ何も書かない。差分は 1 つにまとめて返す |
@@ -171,6 +172,7 @@ max_pattern_files = 50               # パターンに一致してよいファ�
 ### 流れ（auto-until-pr / full-auto）
 
 1. `run_workspace_task` → Qwenが編集し `request_behavior` を呼ぶと `pause_reason: gate_requested` で止まる
+   - `write_paths` を渡すと、そのタスクで書けるファイルを設定済みの許可範囲内の既存ファイルに絞れます。範囲外、保護対象、未作成のファイルは拒否します。新規ファイルを作る場合は省略してパターン許可を使用します。実行中タスクは変更しません。
    - Qwen の履歴に入る `request_behavior` の結果では、ファイルごとの sha256 の一覧（manifest）を件数（`files`）に置き換えます。1 ファイルあたり約 67 トークンで、そのあとのすべての要求に残るためです。`sha256` と `request_id` は残します。checkpoint（`behavior.pending`、`behavior.results`）、監査ログ、`run_gate` やレビューの結果には、manifest がそのまま残ります。直すファイルは、Qwen 自身の編集の結果と、レビューの理由に書かれたパスで伝わります。
 2. `run_gate(task_id)` → ハーネスが設定のコマンドを実行。結果は `source: "harness"` で記録され、`scope`（範囲外の変更）と `diff`（元テキストとの差分）を返す。全出力は `sessions/<task>/gate-<request_id>.log`
 3. 合格なら `submit_review(task_id, sha256, verdict, reasons, scope_checked)`。不合格なら `resume_workspace_task` で診断をQwenに返す

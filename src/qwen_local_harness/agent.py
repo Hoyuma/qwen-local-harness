@@ -851,7 +851,19 @@ def run(args):
         if getattr(args,"project_config",None):
             if args.behavior_path or args.write_path or args.read_only:
                 raise ValueError("--project-config replaces --write-path, --read-only and --behavior-path")
-            autogate.configure(files,state,checkpoint,project.load(args.project_config,files.root))
+            settings = project.load(args.project_config,files.root)
+            requested = getattr(args, "requested_write_path", None)
+            if requested is not None:
+                if not requested or len(requested) > 64 or len(set(requested)) != len(requested):
+                    raise ValueError("Requested write paths must contain 1 to 64 distinct files")
+                for path in requested:
+                    if not files.path(path).is_file():
+                        raise ValueError("Requested write paths must already exist for snapshot testing: " + path)
+                    if not scope.writable(path, settings["write_paths"], settings["write_patterns"], settings["protected"]):
+                        raise ValueError("Requested write path is outside the operator's allowed scope: " + path)
+                settings["write_paths"] = requested
+                settings["write_patterns"] = []
+            autogate.configure(files,state,checkpoint,settings)
         elif args.behavior_path:
             if not state["write_paths"] or not set(state["write_paths"])<=set(args.behavior_path):
                 raise ValueError("Every writable path must be included in the behavioral snapshot")
@@ -1203,6 +1215,7 @@ def build_parser():
     p.add_argument("--task",type=Path)
     p.add_argument("--review-parent", choices=("codex","claude"))
     p.add_argument("--criteria",type=Path,help="Trusted operator-supplied acceptance checks")
+    p.add_argument("--requested-write-path", action="append", help="Limit a project task to this allowed file (repeatable)")
     p.add_argument("--allow-public-search",action="store_true")
     p.add_argument("--allow-git-review",action="store_true")
     paths=p.add_mutually_exclusive_group()

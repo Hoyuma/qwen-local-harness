@@ -82,6 +82,26 @@ class AutoGateTests(unittest.TestCase):
     def saved(self):
         return json.loads(self.state.read_bytes())
 
+    def test_requested_paths_cannot_expand_project_scope(self):
+        (self.workspace / "example.py").write_text("pass\n", encoding="utf-8")
+        (self.workspace / "other.json").write_text("{}\n", encoding="utf-8")
+        self.config.write_text(self.config.read_text(encoding="utf-8").replace(
+            'paths = ["inventory.json"]', 'paths = ["inventory.json"]\npatterns = ["*.py"]'), encoding="utf-8")
+        for paths, accepted in [(["example.py"], True), (["other.json"], False), (["tests/test_inventory.py"], False)]:
+            with self.subTest(paths=paths):
+                state = self.root / "sessions" / f"requested-{len(list((self.root / 'sessions').iterdir()))}.json"
+                args = self.args(resume=False, state=state, project_config=self.config, requested_write_path=paths)
+                with patch.object(agent, "request", return_value={"default_generation_settings": {"n_ctx": 16384}}), \
+                        patch.object(agent.time, "monotonic", side_effect=[0, 31]):
+                    if accepted:
+                        agent.run(args)
+                        saved = json.loads(state.read_bytes())
+                        self.assertEqual(saved["write_paths"], paths)
+                        self.assertFalse(saved.get("write_patterns"))
+                    else:
+                        with self.assertRaises(ValueError):
+                            agent.run(args)
+
     def test_staged_review(self):
         state = self.saved()
         state["flow"] = {"parent":"codex", "events":[]}

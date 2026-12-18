@@ -330,11 +330,23 @@ views.projects = async () => {
     table([["名前", (x) => x.name], ["形式", (x) => x.layout], ["自律", (x) => x.autonomy], ["タスク", (x) => x.tasks],
       ["設定", (x) => x.config_exists ? "あり" : x.config ? "なし" : "—"], ["draft", (x) => x.draft ? "あり" : null],
       ["親フォルダー", (x) => x.parent], ["問題", (x) => x.error || x.config_error ? tag("error") : null]], p.projects)));
-  for (const x of p.projects) {
+  for (const [index, x] of p.projects.entries()) {
+    const editor = x.config_content !== undefined ? el("textarea", {rows: 18, "aria-label": `${x.name} のプロジェクト設定`, style: "width:100%"}, x.config_content) : null;
+    const result = el("p", {class: "small", role: "status"});
     blocks.push(card(x.name, kv([["親フォルダー", x.parent], ["形式", x.layout], ["sessions", x.sessions],
       ["作業フォルダー", x.workspace], ["プロジェクトの設定", x.config], ["autonomy", x.autonomy],
+      ["書き込み許可", x.write ? json(x.write) : x.legacy_write_paths || "設定なし（読み取り専用）"],
+      ["テスト設定", x.gate ? json(x.gate) : null],
       ["[runtime]", x.runtime ? json(x.runtime) : null], ["基準", x.criteria], ["サーバー", x.base_url],
-      ["問題", x.error || x.config_error]])));
+      ["問題", x.error || x.config_error]]),
+      editor && el("details", {}, el("summary", {}, "プロジェクト設定を編集"),
+        el("p", {class: "small"}, "保存は新しいタスクに適用されます。開始済みタスクは設定変更を検出すると停止します。準備済みプロジェクトは変更後に project_prepare を再実行してください。"),
+        editor, action("設定を保存", result, async () => {
+          const response = await post("/api/project-config", {index, config: x.config, revision: x.config_revision, content: editor.value});
+          const body = await response.json();
+          if (!response.ok) { result.textContent = `保存できません：${body.error}`; return; }
+          await render();
+        }), result)));
   }
   return blocks;
 };
@@ -348,7 +360,7 @@ function offline() {
 async function render(auto=false) {
   const ticket = ++revision;
   try {
-    if (auto && state.view==="tasks" && $("view").contains(document.activeElement)) return;
+    if (auto && (state.view==="projects" || state.view==="tasks" && $("view").contains(document.activeElement))) return;
     const blocks = await views[state.view]();
     if (ticket !== revision) return;
     const view = $("view");

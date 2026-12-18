@@ -1,4 +1,4 @@
-"""The console's Web app: the protections (DESIGN-console-ui.md §4.3) and the read-only API.
+"""The console's Web app and its local access protections.
 
 Protections, in the order a request meets them:
 - Host must be 127.0.0.1:<port> or localhost:<port> (421 otherwise; DNS rebinding).
@@ -12,12 +12,14 @@ Protections, in the order a request meets them:
 - Every answer has CSP default-src 'self' and frame-ancestors 'none', nosniff and no-store, and
   no CORS headers. The page writes values with textContent only.
 
-C1 has no write endpoints: the POST routes are /login, /api/heartbeat and /reopen (a second launch
-asks the running console to open its own window with a fresh one-time value; the value is never
-returned to the caller).
+The project configuration editor only writes registered project settings after validation and a
+revision check. /reopen asks the running console to open a window with a fresh one-time value.
 """
 import hmac
+import hashlib
+import os
 import secrets
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -28,7 +30,8 @@ from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from .. import tasks
+from .. import tasks, project
+from ..workspace import atomic_write
 from . import data
 
 STATIC = Path(__file__).with_name("static")
@@ -279,6 +282,39 @@ def api_projects(request):
     return JSONResponse(request.app.state.console.sources.projects())
 
 
+async def api_project_config(request):
+    """Edit only a registered project config; reject stale or invalid replacements."""
+    try:
+        body = await request.json()
+        if not isinstance(body, dict) or set(body) != {"index", "config", "revision", "content"}:
+            raise ValueError("invalid request")
+        index, revision, content = body["index"], body["revision"], body["content"]
+        rows = request.app.state.console.sources.projects()["projects"]
+        if type(index) is not int or not 0 <= index < len(rows) or not isinstance(content, str) or len(content) > 65536:
+            raise ValueError("invalid project or content")
+        row = rows[index]
+        if not row.get("config_exists") or not row.get("workspace") or body["config"] != row["config"]:
+            raise ValueError("project config and workspace are required")
+        path = Path(row["config"])
+        if path.is_symlink():
+            raise ValueError("symbolic link config is not supported")
+        with request.app.state.console.lock:
+            original = path.read_bytes()
+            if hashlib.sha256(original).hexdigest() != revision:
+                return JSONResponse({"error": "revision_conflict"}, status_code=409)
+            fd, name = tempfile.mkstemp(prefix=".qwen-config-", suffix=".toml", dir=path.parent)
+            try:
+                with os.fdopen(fd, "wb") as file:
+                    file.write(content.encode("utf-8"))
+                project.load(name, row["workspace"])
+            finally:
+                Path(name).unlink(missing_ok=True)
+            atomic_write(path, content.encode("utf-8"))
+        return JSONResponse({"status": "saved", "prepared": row.get("layout") == "prepared"})
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return JSONResponse({"error": str(error)}, status_code=400)
+
+
 def api_speed(request):
     sources = request.app.state.console.sources
     return JSONResponse(sources.speed(sources.projects()))
@@ -300,6 +336,7 @@ ROUTES = [
     Route("/api/tasks/{task_id}/audit", api_task_audit),
     Route("/api/records", api_records),
     Route("/api/projects", api_projects),
+    Route("/api/project-config", api_project_config, methods=["POST"]),
     Route("/api/speed", api_speed),
     Mount("/static", StaticFiles(directory=STATIC)),
 ]
