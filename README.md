@@ -55,6 +55,8 @@ macOS/Linuxでも同じモジュールに同じ引数を渡せます。新規タ
 
 ## 3. Claude Code / Codex と接続する
 
+実案件では [操作画面の共通登録簿](docs/CONSOLE.md#共通登録簿) を使うと、Codex と Claude Code が同じ作業先・書き込み許可を参照します。更新後は起動用の Python で `python -m pip install -e .` を実行し、操作画面を再起動してください。
+
 デモ作成で `.mcp.json` と `.codex/config.toml` が生成されます。MCPサーバーはデモ内の `workspace/` を扱い、書き込みは `inventory.json` に制限されます。
 
 ### Claude Code の対話画面

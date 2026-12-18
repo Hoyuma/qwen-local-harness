@@ -187,9 +187,9 @@ class ProtectionTests(ConsoleCase):
         for method in ("PUT", "DELETE", "PATCH", "OPTIONS"):
             self.assertEqual(self.client.request(method, "/api/status").status_code, 405)
 
-    def test_config_editor_is_the_only_project_write_route(self):
+    def test_only_operator_routes_allow_writes(self):
         posts = sorted(route.path for route in console_app.ROUTES if "POST" in (getattr(route, "methods", None) or ()))
-        self.assertEqual(posts, ["/api/heartbeat", "/api/project-config", "/login", "/reopen"])
+        self.assertEqual(posts, ["/api/heartbeat", "/api/manage", "/api/project-config", "/login", "/reopen"])
         others = {method for route in console_app.ROUTES for method in (getattr(route, "methods", None) or ())}
         self.assertEqual(others - {"GET", "HEAD", "POST"}, set())
 

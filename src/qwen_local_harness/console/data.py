@@ -125,11 +125,13 @@ class Sources:
 
     def projects(self):
         path = self.projects_file
-        found = {"registry": str(path), "exists": path.is_file(), "projects": [], "example": REGISTRY_EXAMPLE}
+        found = {"revision": hashlib.sha256(b"").hexdigest(), "registry": str(path), "exists": path.is_file(), "projects": [], "example": REGISTRY_EXAMPLE}
         if not found["exists"]:
             return found
         try:
-            entries = tomllib.loads(path.read_text(encoding="utf-8-sig")).get("project", [])
+            raw = path.read_bytes()
+            found["revision"] = hashlib.sha256(raw).hexdigest()
+            entries = tomllib.loads(raw.decode("utf-8-sig")).get("project", [])
             if not isinstance(entries, list):
                 raise ValueError("[[project]] must be an array of tables")
         except (OSError, ValueError) as error:
@@ -174,8 +176,12 @@ def read_project(entry, base):
     row = {"name": entry["name"], "parent": str(parent)}
     if not parent.is_dir():
         return {**row, "error": "The parent folder does not exist"}
-    env = legacy_env(parent / ".mcp.json")
-    if env:
+    env = None if entry.get("managed_workspace") else legacy_env(parent / ".mcp.json")
+    if entry.get("managed_workspace"):
+        sessions, config = parent / "sessions", parent / "qwen-project.toml"
+        row.update(layout="prepared" if (parent / "prepared.json").exists() else "managed",
+                   workspace=entry["managed_workspace"], managed=True)
+    elif env:
         sessions = Path(env["QWEN_AGENT_SESSIONS"])
         config = Path(env["QWEN_PROJECT_CONFIG"]) if env.get("QWEN_PROJECT_CONFIG") else None
         row.update(layout="legacy", workspace=env.get("QWEN_AGENT_WORKSPACE"), base_url=env.get("QWEN_BASE_URL"),
@@ -187,6 +193,26 @@ def read_project(entry, base):
                    draft=(parent / "qwen-project.draft.toml").is_file())
     row.update(sessions=str(sessions), sessions_exists=sessions.is_dir(),
                config=str(config) if config else None, config_exists=bool(config and config.is_file()))
+    issues = []
+    if not row.get("workspace") or not Path(row["workspace"]).is_dir():
+        issues.append("作業フォルダーが見つかりません")
+    if not sessions.is_dir():
+        issues.append("記録先が見つかりません")
+    if config and not config.is_file():
+        issues.append("設定ファイルが見つかりません")
+    if not row.get("managed"):
+        codex = parent / ".codex/config.toml"
+        try:
+            servers = tomllib.loads(codex.read_text("utf-8-sig")).get("mcp_servers", {}) if codex.exists() else {}
+            other = servers.get("qwen_local", {}).get("env", {})
+            row["codex"] = bool(other)
+            row["claude"] = bool(env)
+            if other and any(other.get(k) != (env or {}).get(k) for k in
+                             ("QWEN_AGENT_WORKSPACE", "QWEN_AGENT_SESSIONS", "QWEN_PROJECT_CONFIG", "QWEN_AGENT_WRITE_PATHS")):
+                issues.append("Codex と Claude Code の設定が異なります")
+        except (OSError, ValueError, AttributeError):
+            issues.append("Codex 設定を読み取れません")
+    row["issues"] = issues
     if row["config_exists"]:
         try:
             raw = config.read_bytes()
