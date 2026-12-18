@@ -114,6 +114,17 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
             page.wait_for_timeout(300)
         assert runtime.health(cfg)
         page.get_by_role("button", name="チャット", exact=True).click()
+        # Render untrusted model text without executing HTML or activating unsafe links.
+        result = page.evaluate("""async () => {
+          const {renderMarkdown} = await import('/static/markdown.js');
+          const node = renderMarkdown('# 見出し\\n\\n* **天気**: 晴れ\\n\\n[安全](https://example.com) [危険](javascript:alert(1))\\n\\n<img src=x onerror=alert(1)>');
+          return {heading: node.querySelector('h1')?.textContent, strong: node.querySelector('li strong')?.textContent,
+            safe: node.querySelector('a[href^="https:"]')?.rel, unsafe: node.querySelector('a[href^="javascript:"]') !== null,
+            image: node.querySelector('img') !== null, text: node.textContent};
+        }""")
+        assert result["heading"] == "見出し" and result["strong"] == "天気"
+        assert "noopener" in result["safe"] and not result["unsafe"] and not result["image"]
+        assert "<img" in result["text"]
         # Each answer takes a moment (FAKE_CHAT_SECONDS): the first one can be adopted while the
         # others are still generated.
         page.get_by_placeholder("メッセージを入力").fill("候補を提案")
@@ -127,6 +138,10 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         page.get_by_placeholder("メッセージを入力").fill("続き")
         page.locator("#chat-send").click()
         page.get_by_text("sample 3", exact=True).wait_for()
+        page.get_by_label("回答の表示").select_option("plain")
+        assert page.locator(".answer .text").count() > 0
+        page.get_by_label("回答の表示").select_option("markdown")
+        assert page.locator(".answer .markdown").count() > 0
         page.locator("#chat-send", has_text="送信 ↑").wait_for()
         # A failed request gives the message back instead of locking the conversation.
         assert runtime.stop(cfg, "browser smoke", "operator")["status"] == "stopped"

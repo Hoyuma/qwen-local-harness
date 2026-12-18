@@ -1,3 +1,5 @@
+import { renderMarkdown } from "./markdown.js";
+
 // The operator console. Values are written with textContent only, never as HTML.
 const $ = (id) => document.getElementById(id);
 const state = { view: "overview", csrf: sessionStorage.getItem("qwen-console-csrf"), task: null, status: null,
@@ -969,6 +971,8 @@ function changesBox(turn, answer, index) {
   return el("div", {class: "changes"}, view, ...buttons, out);
 }
 
+let markdownDisplay = true;
+
 function answerCard(turn, answer, index, isLast) {
   const chosen = turn.pick === index;
   const status = {running: "生成中", waiting: "確認待ち", error: "失敗", cancelled: "中止", interrupted: "中断"}[answer.status];
@@ -978,7 +982,7 @@ function answerCard(turn, answer, index, isLast) {
       answer.drafting && answer.steps.some(s => s.category === "write") ? el("span", {class: "tag"}, "下書き") : null),
     answer.steps.length ? el("div", {class: "steps"}, answer.steps.map(stepView)) : null,
     answer.status === "waiting" && approvals.has(answer.id) ? approvalBox(answer) : null,
-    answer.text ? el("div", {class: "text"}, answer.text) : answer.status === "running" ? el("p", {class: "muted"}, "生成中…") : null,
+    answer.text ? (markdownDisplay ? renderMarkdown(answer.text) : el("div", {class: "text"}, answer.text)) : answer.status === "running" ? el("p", {class: "muted"}, "生成中…") : null,
     answer.error ? el("p", {class: "bad small"}, answer.error) : null,
     changesBox(turn, answer, index),
     el("footer", {}, answer.elapsed != null ? el("small", {class: "muted"}, answer.elapsed + " 秒　" + (answer.stop || "")) : null,
@@ -1094,6 +1098,12 @@ function genPanel() {
         onchange: () => saveChat().catch(() => {})}, s.system)));
 }
 
+function selectMarkdownDisplay() {
+  const control = select("回答の表示", [["markdown", "Markdown"], ["plain", "プレーンテキスト"]], markdownDisplay ? "markdown" : "plain");
+  control.onchange = () => { markdownDisplay = control.value === "markdown"; refreshChat(); };
+  return control;
+}
+
 views.chat = async () => {
   const [{chats}, folderInfo] = await Promise.all([control("history"), loadFolders()]);
   state.folderSuggestions = folderInfo.suggestions;
@@ -1132,6 +1142,7 @@ views.chat = async () => {
           chat = conversation(); render();
         }) : null),
       el("div", {class: "thread"},
+        el("label", {class: "markdown-toggle"}, "回答の表示 ", selectMarkdownDisplay()),
         el("div", {id: "chat-turns"}, ...turnsView()),
         el("section", {class: "card composer"},
           el("div", {id: "chat-status"}, ...statusLine()),

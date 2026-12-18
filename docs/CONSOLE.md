@@ -133,3 +133,5 @@ extra_args = ["--mmproj", "C:/models/mmproj-F16.gguf", "--no-mmproj-offload", "-
 従来の起動方法に戻す場合も、新しい段階レビューのタスクは新しい版で完了してください。旧版は新しい承認条件を認識しません。
 
 試験は python -m unittest discover -s tests と、Edge とブラウザー用依存関係のある環境で python tests/browser_console.py を実行します（Edge 以外の Chromium は環境変数 QWEN_BROWSER に実行ファイルを指定）。後者は一時フォルダーと疑似モデルを使います。
+
+チャットの回答は Markdown 表示とプレーンテキスト表示を切り替えられます（切り替えは開いている画面の間だけ有効）。見出し、リスト、強調、引用、コード、表、リンクなどに対応します。安全のため HTML と画像は表示用の記法として実行せず、リンクは http / https / mailto のみ有効です。回答原文やモデルへの指示は変わりません。Markdown 解析には同梱の marked 18.0.2（MIT）を使用します。
