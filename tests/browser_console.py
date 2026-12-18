@@ -181,6 +181,14 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
             safe: node.querySelector('a[href^="https:"]')?.rel, unsafe: node.querySelector('a[href^="javascript:"]') !== null,
             image: node.querySelector('img') !== null, text: node.textContent};
         }""")
+        japanese = page.evaluate("""async () => {
+          const {renderMarkdown} = await import('/static/markdown.js');
+          const node = renderMarkdown('明日以降は**「厳冬」**に。強い**「大雪」**を伴う。気温は**低い**です。 `**「例」**`');
+          return {strong: [...node.querySelectorAll('strong')].map(n => n.textContent),
+                  text: node.textContent, code: node.querySelector('code').textContent};
+        }""")
+        assert japanese["strong"] == ["「厳冬」", "「大雪」", "低い"]
+        assert japanese["code"] == "**「例」**"
         assert result["heading"] == "見出し" and result["strong"] == "天気"
         assert "noopener" in result["safe"] and not result["unsafe"] and not result["image"]
         assert "<img" in result["text"]
