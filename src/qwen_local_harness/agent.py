@@ -816,6 +816,8 @@ def run(args):
                      or args.behavior_result or args.request_behavior or args.refresh_behavior_request):
         raise ValueError("--run-gate and --review are separate operations on a resumed task")
     files=Files(args.workspace)
+    if getattr(args, "requested_write_path", None) is not None and (args.resume or not getattr(args, "project_config", None)):
+        raise ValueError("--requested-write-path requires a new task with --project-config")
     checkpoint=args.state
     if checkpoint.resolve().is_relative_to(files.root):
         raise ValueError("Keep checkpoints outside the delegated workspace")
