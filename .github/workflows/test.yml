@@ -1,6 +1,7 @@
 name: Tests
 on:
   push:
+    branches: [main]
   pull_request:
 
 permissions:
@@ -8,6 +9,7 @@ permissions:
 
 jobs:
   workflow-tests:
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
