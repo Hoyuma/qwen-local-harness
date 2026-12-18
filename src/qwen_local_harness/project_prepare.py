@@ -46,7 +46,7 @@ GIT_SECONDS = 600
 
 def git_env():
     env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
-    env.update(GIT_TERMINAL_PROMPT="0")
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
     return env
 
 
