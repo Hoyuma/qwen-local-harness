@@ -23,13 +23,14 @@ COMMAND = '["{python}", "-I", "-m", "unittest", "discover", "-s", "tests"]'
 
 
 def git(*args, cwd):
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True,
-                   env={**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                   env={**env, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
                         "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid"})
 
 
 def head(repo):
-    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, env=dict(os.environ)).stdout.strip()
+    return subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo, capture_output=True, text=True, env=prep.git_env()).stdout.strip()
 
 
 @unittest.skipUnless(GIT, "git is not installed")
@@ -65,7 +66,7 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(result["status"], "needs_operator_config", result)
         repo = self.parent / "repo"
         self.assertEqual(result["branch"], "qwen/inventory-20261206")
-        result_branch = subprocess.run(["git", "branch", "--show-current"], cwd=repo, capture_output=True, text=True, env=dict(os.environ))
+        result_branch = subprocess.run(["git", "branch", "--show-current"], cwd=repo, capture_output=True, text=True, env=prep.git_env())
         self.assertEqual(result_branch.returncode, 0, result_branch.stderr)
         branch = result_branch.stdout
         self.assertEqual(branch.strip(), "qwen/inventory-20261206")
@@ -107,7 +108,7 @@ class PrepareTests(unittest.TestCase):
         git("add", "src/app.py", cwd=self.source)
         app.write_text("VALUE = 3\n", encoding="utf-8")
         (self.source / "secret.txt").write_text("untracked", encoding="utf-8")
-        before = subprocess.run(["git", "status", "--porcelain"], cwd=self.source, capture_output=True).stdout
+        before = subprocess.run(["git", "status", "--porcelain"], cwd=self.source, capture_output=True, env=prep.git_env()).stdout
         result = self.first(include_working_changes=True)
         self.assertEqual(result["status"], "needs_operator_config")
         self.assertFalse(result["source_snapshot"]["untracked_included"])
@@ -115,7 +116,7 @@ class PrepareTests(unittest.TestCase):
         self.assertFalse((self.parent / "repo" / "secret.txt").exists())
         self.assertNotEqual(head(self.parent / "repo"), original_head)
         self.assertEqual(head(self.source), original_head)
-        self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=self.source, capture_output=True).stdout, before)
+        self.assertEqual(subprocess.run(["git", "status", "--porcelain"], cwd=self.source, capture_output=True, env=prep.git_env()).stdout, before)
         self.config()
         self.assertEqual(prep.prepare(str(self.parent))["status"], "ready")
 
@@ -126,6 +127,14 @@ class PrepareTests(unittest.TestCase):
         self.assertEqual(result["source_snapshot"]["untracked_paths"], ["chosen.txt"])
         self.assertEqual((self.parent / "repo" / "chosen.txt").read_text(), "chosen")
         self.assertFalse((self.parent / "repo" / "private.txt").exists())
+
+    def test_capture_ignores_unrelated_injected_git_configuration(self):
+        (self.source / "src" / "app.py").write_text("VALUE = 9\n", encoding="utf-8")
+        with patch.dict(os.environ, {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": "invalid"}):
+            os.environ.pop("GIT_CONFIG_VALUE_0", None)
+            result = self.first(include_working_changes=True)
+        self.assertEqual(result["status"], "needs_operator_config")
+        self.assertEqual((self.parent / "repo" / "src" / "app.py").read_text(), "VALUE = 9\n")
 
     def test_second_call_is_ready_idempotent_and_notices_changes(self):
         self.first()
