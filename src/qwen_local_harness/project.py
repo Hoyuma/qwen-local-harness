@@ -101,20 +101,49 @@ def load(path, workspace):
         settings["timeout_seconds"])
     if settings["result"] not in PARSERS:
         raise ValueError("gate.result must be one of " + ", ".join(PARSERS))
+    named = gate.get("checks", {})
+    if not isinstance(named, dict) or len(named) > 16:
+        raise ValueError("gate.checks must be a table of at most 16 named commands")
+    settings["checks"] = {}
+    for name, check in named.items():
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,39}", name) or not isinstance(check, dict) or set(check) - {"command", "result"}:
+            raise ValueError("Each gate.checks entry needs a simple name and command/result table")
+        result = check.get("result", "exit_code")
+        if result not in PARSERS:
+            raise ValueError("gate.checks result must be one of " + ", ".join(PARSERS))
+        settings["checks"][name] = {"command": _strings(check.get("command"), "gate.checks command", 1, 32),
+                                    "result": result}
     if autonomy != "manual":
         settings["command"] = _strings(gate.get("command"), "gate.command", 1, 32)
     settings["runtime"] = runtime_allowance(document.get("runtime", {}))
     if "project" in document:
         settings["project"] = project_table(document["project"])
     agent = document.get("agent", {})
-    if not isinstance(agent, dict) or set(agent) - {"mode", "think_steps"}:
-        raise ValueError("agent takes only mode and think_steps")
+    if not isinstance(agent, dict) or set(agent) - {"mode", "think_steps", "instructions_file"}:
+        raise ValueError("agent takes only mode, think_steps and instructions_file")
     if agent.get("mode", "auto") not in tiers.MODES:
         raise ValueError("agent.mode must be one of " + ", ".join(tiers.MODES))
     # Steps that may think (deliberate plan reviews only). 0, the default, keeps thinking off until
     # the template check and live measurements set a default.
     settings["agent"] = {"mode": agent.get("mode", "auto"),
                          "think_steps": _integer(agent, "think_steps", 0, 12, tiers.THINK_STEPS)}
+    if "instructions_file" in agent:
+        name = agent["instructions_file"]
+        if not isinstance(name, str) or not name.strip() or len(name) > 400:
+            raise ValueError("agent.instructions_file must be a nonempty path")
+        instruction_path = Path(name)
+        if not instruction_path.is_absolute():
+            instruction_path = path.parent / instruction_path
+        instruction_path = instruction_path.resolve(strict=True)
+        if instruction_path.is_relative_to(workspace) or not instruction_path.is_file():
+            raise ValueError("Keep the instructions file outside the delegated workspace")
+        content = instruction_path.read_bytes()
+        if not content or len(content) > 12000 or b"\x00" in content:
+            raise ValueError("Instructions must be a nonempty UTF-8 file of at most 12000 bytes")
+        text = content.decode("utf-8-sig")
+        if not text.strip():
+            raise ValueError("Instructions must not be empty")
+        settings["instructions"] = {"path": str(instruction_path), "sha256": digest(content), "text": text}
     return settings
 
 

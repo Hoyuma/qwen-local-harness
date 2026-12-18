@@ -2,12 +2,14 @@ import argparse
 import contextlib
 import io
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from qwen_local_harness import agent, autogate, project
+from qwen_local_harness import agent, autogate, project, patch_export
 from qwen_local_harness.setup import create_demo
 from qwen_local_harness.workspace import digest
 
@@ -101,6 +103,57 @@ class AutoGateTests(unittest.TestCase):
                     else:
                         with self.assertRaises(ValueError):
                             agent.run(args)
+
+    def test_project_instructions_are_fixed_and_changes_stop_task(self):
+        rules = self.root / "rules.md"
+        rules.write_text("Use Japanese comments.\n", encoding="utf-8")
+        with self.config.open("a", encoding="utf-8") as stream:
+            stream.write('\n[agent]\ninstructions_file = "rules.md"\n')
+        new_state = self.root / "sessions" / "guidance.json"
+        with patch.object(agent, "request", return_value={"default_generation_settings": {"n_ctx": 16384}}), \
+                patch.object(agent.time, "monotonic", side_effect=[0, 31]):
+            agent.run(self.args(resume=False, state=new_state, project_config=self.config))
+        state = json.loads(new_state.read_bytes())
+        self.assertTrue(any("Use Japanese comments" in row["content"] for row in agent.messages(state)))
+        rules.write_text("Changed.\n", encoding="utf-8")
+        self.assertEqual(autogate.guard(agent.Files(self.workspace), state)["reason"], "instructions_changed")
+
+    def test_named_check_does_not_record_a_gate_result(self):
+        if self.saved()["project"]["autonomy"] == "manual":
+            self.skipTest("Named checks require an automatic project")
+        with self.config.open("a", encoding="utf-8") as stream:
+            stream.write('\n[gate.checks.quick]\ncommand = ["{python}", "-c", "print(123)"]\n')
+        new_state = self.root / "sessions" / "checks.json"
+        with patch.object(agent, "request", return_value={"default_generation_settings": {"n_ctx": 16384}}), \
+                patch.object(agent.time, "monotonic", side_effect=[0, 31]):
+            agent.run(self.args(resume=False, state=new_state, project_config=self.config))
+        result = agent.run(self.args(state=new_state, named_check="quick"))["check"]
+        self.assertEqual(result["status"], "passed")
+        self.assertIn("123", result["output_tail"])
+        state = json.loads(new_state.read_bytes())
+        self.assertEqual(state["behavior"]["results"], [])
+        self.assertEqual(state["named_checks"][0]["sha256"], result["sha256"])
+        unknown = agent.run(self.args(state=new_state, named_check="missing"))["check"]
+        self.assertEqual(unknown["status"], "unknown_check")
+
+    def test_export_patch_preserves_exact_bytes_and_applies_to_baseline(self):
+        old = b'\xef\xbb\xbf{"value": 1}\r\n'
+        new = b'\xef\xbb\xbf{"value": 2}'
+        self.target.write_bytes(old)
+        state_file = self.root / "sessions" / "patch.json"
+        with patch.object(agent, "request", return_value={"default_generation_settings": {"n_ctx": 16384}}), \
+                patch.object(agent.time, "monotonic", side_effect=[0, 31]):
+            agent.run(self.args(resume=False, state=state_file, project_config=self.config))
+        self.target.write_bytes(new)
+        result = patch_export.export(self.workspace, state_file)
+        self.assertEqual(result["status"], "exported")
+        other = self.root / "apply"
+        other.mkdir()
+        (other / "inventory.json").write_bytes(old)
+        env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+        subprocess.run(["git", "apply", "--check", result["path"]], cwd=other, check=True, capture_output=True, env=env)
+        subprocess.run(["git", "apply", result["path"]], cwd=other, check=True, capture_output=True, env=env)
+        self.assertEqual((other / "inventory.json").read_bytes(), new)
 
     def test_staged_review(self):
         state = self.saved()

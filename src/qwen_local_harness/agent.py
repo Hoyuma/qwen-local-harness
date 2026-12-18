@@ -151,6 +151,8 @@ def pending_reason(state):
 
 def messages(state, finalize=False):
     initial=[{"role":"system","content":INSTRUCTIONS},{"role":"user","content":state["objective"]}]
+    if instructions := state.get("project", {}).get("instructions"):
+        initial.append({"role":"user","content":"Operator project instructions:\n" + instructions["text"]})
     if state.get("criteria"):
         initial.append({"role":"user","content":"Required acceptance checks: "+json.dumps(state["criteria"],ensure_ascii=False)})
     if state.get("operator_note"):
@@ -811,7 +813,7 @@ def run(args):
         raise ValueError("--refresh-behavior-request requires --resume alone")
     if args.request_behavior and (not args.resume or args.verify or args.behavior_result or args.refresh_behavior_request):
         raise ValueError("--request-behavior requires --resume alone")
-    gate_ops=bool(getattr(args,"run_gate",False))+bool(getattr(args,"review",None))
+    gate_ops=bool(getattr(args,"run_gate",False))+bool(getattr(args,"review",None))+bool(getattr(args,"named_check",None))
     if gate_ops and (not args.resume or gate_ops>1 or args.verify or args.finalize or args.accept_behavior
                      or args.behavior_result or args.request_behavior or args.refresh_behavior_request):
         raise ValueError("--run-gate and --review are separate operations on a resumed task")
@@ -890,6 +892,11 @@ def run(args):
         atomic_write(checkpoint,state_bytes(state))
         audit_event(audit,"harness_gate","harness",{k:v for k,v in result.items() if k!="diff"})
         return {"gate":result}
+    if getattr(args,"named_check",None):
+        result=autogate.run_named_check(files,state,checkpoint,args.named_check)
+        atomic_write(checkpoint,state_bytes(state))
+        audit_event(audit,"named_check","harness",result)
+        return {"check":result}
     if getattr(args,"review",None):
         review_file=args.review.resolve(strict=True)
         if review_file.is_relative_to(files.root):
@@ -1241,6 +1248,7 @@ def build_parser():
     p.add_argument("--final-compact",action="store_true")
     p.add_argument("--project-config",type=Path,help="Operator-written qwen-project.toml outside the workspace")
     p.add_argument("--run-gate",action="store_true",help="Run the project's fixed gate command for the current snapshot")
+    p.add_argument("--named-check",help="Run a registered supplementary check on the current snapshot")
     p.add_argument("--review",type=Path,help="Record a reviewer verdict JSON for the current snapshot")
     return p
 
