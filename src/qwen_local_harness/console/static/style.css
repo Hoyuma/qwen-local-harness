@@ -152,3 +152,12 @@ main button.help {position:relative;padding:0;border:1px solid #91a3bc;color:#46
 .settings .profiles {grid-template-columns:repeat(auto-fit,minmax(min(180px,100%),1fr))}
 .settings button.profile {margin:0;min-height:85px;justify-content:center}
 @media(max-width:800px){nav#tabs #exit-app {margin:0} .grid {grid-template-columns:minmax(0,1fr)} .pill{white-space:normal}}
+.markdown-toggle {display:block;margin:0 0 8px;letter-spacing:0;font-weight:400;text-align:right}
+.answer .markdown {line-height:1.6;overflow-wrap:anywhere;min-width:0}
+.answer .markdown > :first-child {margin-top:0}
+.answer .markdown > :last-child {margin-bottom:0}
+.answer .markdown pre {overflow:auto;white-space:pre;max-width:100%}
+.answer .markdown :not(pre) > code {background:#e5eaf4;padding:2px 4px;border-radius:3px}
+.answer .markdown blockquote {border-left:3px solid #aab9dc;margin-left:0;padding-left:12px;color:#52617b}
+.answer .markdown table {display:block;overflow-x:auto;border-collapse:collapse}
+.answer .markdown th,.answer .markdown td {border:1px solid #c7d1e5;padding:4px 8px}
