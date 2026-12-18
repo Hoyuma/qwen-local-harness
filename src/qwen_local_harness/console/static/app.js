@@ -298,8 +298,9 @@ async function taskDetail(taskId) {
       el("p",{},tag(stage(s)),"　",nextStep(s).join(" · ")),
       state.status?.service && el("div",{class:"toolbar"},
         queued(s) ? action("待機をキャンセル",feedback,async()=>{
-          await control("stop_task",{task_id:taskId,job_id:s.running_job.job_id,mode:"checkpoint",reason:"画面で待機をキャンセル"});
-          await render();
+          const reply=await control("stop_task",{task_id:taskId,job_id:s.running_job.job_id,mode:"checkpoint",reason:"画面で待機をキャンセル"});
+          feedback.textContent=reply.status==="stop_requested"?"キャンセルを依頼しました":"待機は終了しています";
+          setTimeout(()=>{if(state.view==="tasks" && state.task===taskId)render();},600);
         }) : s.running_job && el("div",{},action("安全停止",feedback,stop("checkpoint")),
           el("details",{},el("summary",{},"緊急操作"),action("強制停止",feedback,stop("now")))),
         s.can_resume && action("確認して再開",feedback,async()=>{
@@ -308,7 +309,9 @@ async function taskDetail(taskId) {
           }
         }),
         !s.running_job && (s.archived || done(s) || !t.revision) && action(s.archived?"一覧に戻す":"アーカイブ",feedback,async()=>{
-          await control("archive_task",{task_id:taskId,archive:!s.archived});openTask(null);
+          await control("archive_task",{task_id:taskId,archive:!s.archived});
+          state.archive=false;
+          openTask(null);
         })),feedback, handoff, kv([["プロジェクト", t.project],["依頼元（自己申告）",sourceName(s.client)],
       ["計画の次の作業",t.plan?.next], ["親の最終確認",when(s.last_received)], ["進め方", ({manual:"手動確認","auto-until-pr":"PR の準備まで自動","full-auto":"自動進行"})[s.autonomy]],
       ["ステップ", s.steps], ["段", t.tier ? `${t.tier}${t.tier_fixed ? "（固定）" : ""}` : null], ["思考を使った回数", t.think_used],

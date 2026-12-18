@@ -66,6 +66,8 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
             data["objective"] = (
                 "通信失敗時の再試行回数を変更" if status == "halted" else "月別の明細を出力する" * 10
             )
+            if status == "paused":
+                data["operator_accepted"] = True
             path.write_text(json.dumps(data), encoding="utf8")
             with registry.open("a", encoding="utf8") as f:
                 f.write(f'[[project]]\nname="{project}"\nparent={json.dumps(str(sessions.parent))}\n')
@@ -88,8 +90,13 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         page.get_by_placeholder("依頼・プロジェクトを検索").fill("月別")
         assert "月別の明細を出力する" * 10 in page.locator("tbody tr").inner_text()
         page.locator("tbody tr").click()
+        page.get_by_role("button", name="アーカイブ", exact=True).wait_for()
         assert page.get_by_text("確認して再開", exact=True).count() == 0
-        page.get_by_text("← 開発一覧").click()
+        page.get_by_role("button", name="アーカイブ", exact=True).click()
+        page.get_by_role("button", name="アーカイブ（1）", exact=True).click()
+        page.locator("tbody tr").click()
+        page.get_by_role("button", name="一覧に戻す", exact=True).click()
+        page.get_by_text("依頼一覧", exact=True).wait_for()
         assert page.locator("input").first.input_value() == "月別"
         page.set_viewport_size({"width": 1200, "height": 850})
         page.get_by_text("モデル設定", exact=True).click()
