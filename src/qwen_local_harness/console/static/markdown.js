@@ -8,7 +8,20 @@ const renderer = {
   image({text}) { return escapeHtml(text || ""); }
 };
 
-marked.use({renderer});
+// CommonMark punctuation boundaries can leave **「…」** unpaired in Japanese prose.
+// Match only simple text. Let marked handle escapes, code, links and nested formatting.
+const japaneseStrong = {
+  name: "japaneseStrong",
+  level: "inline",
+  tokenizer(src) {
+    const match = /^\*\*([^*\n`\\<>\[\]]+)\*\*(?!\*)/u.exec(src);
+    if (!match || !/^[「『【（〈《]|[」』】）〉》、。！？：]$/u.test(match[1]) ||
+        match[1].trim() !== match[1] || !/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(match[1])) return;
+    return {type: "strong", raw: match[0], text: match[1], tokens: this.lexer.inlineTokens(match[1])};
+  }
+};
+
+marked.use({renderer, extensions:[japaneseStrong]});
 
 export function renderMarkdown(source) {
   const container = document.createElement("div");

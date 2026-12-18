@@ -85,6 +85,15 @@ class ManagedProjects(unittest.TestCase):
                     context = (await client.call_tool("project_context", {})).structuredContent
                     self.assertEqual(context["workspace"], str(self.workspace))
                     self.assertEqual(context["protected"], ["private.py"])
+                    self.assertTrue(context["managed"])
+                    self.assertEqual(context["autonomy"], "manual")
+                    self.assertFalse(context["public_search"])
+                    policy = Path(context["config"])
+                    policy.write_text('autonomy = "auto-until-pr"\n' + policy.read_text("utf8") +
+                                      '\ncommand = ["{python}", "-m", "unittest"]\n', encoding="utf8")
+                    updated = (await client.call_tool("project_context", {})).structuredContent
+                    self.assertEqual(updated["autonomy"], "auto-until-pr")
+                    self.assertNotEqual(updated["sha256"], context["sha256"])
                     result = await client.call_tool("project_prepare", {"parent": str(self.root / "unexpected")})
                     self.assertEqual(result.structuredContent["status"], "operator_registration_required")
                     self.path.write_text("", encoding="utf8")

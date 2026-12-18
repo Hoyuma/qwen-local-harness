@@ -58,12 +58,16 @@ async def consult(question: str, paths: list[str]) -> dict[str, Any]:
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
 async def project_context() -> dict[str, Any]:
-    """Check the selected folder and operator scope before delegation. Never create missing projects."""
+    """Check workspace, operator policy and review mode before delegation. Never create missing projects.
+    autonomy describes gate operation, not permission to edit. Compare the actual workspace and scope."""
     try:
         workspace, _ = settings()
         config = os.getenv("QWEN_PROJECT_CONFIG")
         policy = project.load(config, workspace) if config else {}
         return {"workspace": str(workspace), "config": config, "sha256": policy.get("sha256"),
+                "managed": bool(os.getenv("QWEN_PROJECT_REGISTRY")),
+                "autonomy": policy.get("autonomy"),
+                "public_search": os.getenv("QWEN_AGENT_PUBLIC_SEARCH") == "1",
                 "write": policy["write_paths"] if config else json.loads(os.getenv("QWEN_AGENT_WRITE_PATHS", "[]")),
                 "patterns": policy.get("write_patterns", []), "protected": policy.get("protected", [])}
     except (KeyError, OSError, ValueError) as exc:
