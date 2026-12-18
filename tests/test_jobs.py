@@ -111,6 +111,37 @@ def remove_tree(path, seconds=10):
 
 
 class IdentityAndLockTests(unittest.TestCase):
+    def test_queue_orders_live_runners_and_expires(self):
+        with tempfile.TemporaryDirectory() as scratch, patch.dict(os.environ, {"QWEN_MODEL_LOCK_DIR": scratch}):
+            root = Path(scratch)
+            owner = jobs.identity()
+            lock = jobs.dev_lock_path()
+            self.assertIs(jobs.acquire(lock, owner), True)
+            order = []
+
+            def run(n):
+                result = jobs.wait_for_development(root / str(n), {}, owner, root / "checkpoint.json")
+                if result is None:
+                    order.append(n)
+                    jobs.release(lock, owner)
+
+            workers = []
+            try:
+                for n in range(2):
+                    worker = threading.Thread(target=run, args=(n,))
+                    worker.start()
+                    workers.append(worker)
+                    poll(root / str(n), lambda job: job and job.get("queue_position") == n + 1, 5)
+            finally:
+                jobs.release(lock, owner)
+                for worker in workers:
+                    worker.join(timeout=10)
+            self.assertEqual(order, [0, 1])
+            with patch.object(jobs, "QUEUE_SECONDS", 0):
+                self.assertEqual(jobs.wait_for_development(root / "3", {}, owner, root / "checkpoint.json"),
+                                 "queue_timeout")
+            self.assertFalse(lock.exists())
+
     def test_identity_requires_matching_start_time(self):
         me = jobs.identity()
         self.assertTrue(jobs.alive(me))
@@ -235,6 +266,25 @@ class BackgroundJobTests(unittest.TestCase):
         audit = (root / "sessions" / task_id / "checkpoint.audit.jsonl").read_text(encoding="utf-8")
         self.assertIn("stop_requested", audit)
 
+    def test_input_stamp_tracks_config_and_only_requested_files(self):
+        root = Path(self.scratch)
+        folder = root / "files"
+        folder.mkdir()
+        config = root / "qwen-project.toml"
+        config.write_text('[write]\npatterns=["*.txt"]')
+        argv = ["--workspace", str(folder), "--state", str(root / "checkpoint.json"),
+                "--project-config", str(config), "--requested-write-path", "one.txt"]
+        target = folder / "one.txt"
+        target.write_text("a")
+        before = jobs.input_stamp(argv)
+        (folder / "two.txt").write_text("b")
+        self.assertEqual(before, jobs.input_stamp(argv))
+        target.write_text("c")
+        self.assertNotEqual(before, jobs.input_stamp(argv))
+        target.write_text("a")
+        config.write_text('[write]\npatterns=["*.txt"]\n# changed')
+        self.assertNotEqual(before, jobs.input_stamp(argv))
+
     def test_qwen_steps_stop_at_checkpoint_and_model_is_exclusive(self):
         server = ThreadingHTTPServer(("127.0.0.1", 0), FakeModel)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -250,9 +300,14 @@ class BackgroundJobTests(unittest.TestCase):
                                                                "wait_seconds": 2})).structuredContent
                     self.assertEqual(first["status"], "running", first)
                     other = (await call("run_workspace_task", {"task": "edit", "steps": 2,
-                                                               "wait_seconds": 30})).structuredContent
+                                                               "wait_seconds": 1})).structuredContent
                     state = (await call("job_status", {"job_id": first["job_id"]})).structuredContent
-                    self.assertEqual(other["status"], "model_busy", (other, state))
+                    self.assertEqual(other["job_status"], "queued", (other, state))
+                    self.assertEqual(other["queue_position"], 1)
+                    await call("task_stop", {"task_id": other["task_id"], "reason": "cancel"})
+                    ended = (await call("job_status", {"job_id": other["job_id"], "wait_seconds": 5})).structuredContent
+                    self.assertEqual(ended["status"], "cancelled")
+                    self.assertFalse((root / "sessions" / other["task_id"] / "checkpoint.json").exists())
                     # Between two steps the model is free for one chat or app request, and the job
                     # says it waits for its next step while that request is answered.
                     url = f"http://127.0.0.1:{server.server_port}"

@@ -288,10 +288,24 @@ class Service:
                 if not cfg:
                     return response("runtime_unconfigured", 503)
                 return await anyio.to_thread.run_sync(self.agent_step, cfg, data)
-            if op in ("stop_task", "resume_task"):
+            if op in ("stop_task", "resume_task", "archive_task"):
                 project, folder = self.sources.find_task(self.sources.projects(), data["task_id"])
                 if not folder:
                     return response("unknown_task", 404)
+                if op == "archive_task":
+                    flag = folder / "ARCHIVED"
+                    if data.get("archive") is False:
+                        flag.unlink(missing_ok=True)
+                        return response("restored")
+                    if data.get("archive") is not True or tasks.running_job(folder):
+                        return response("archive_refused", 409)
+                    state = folder / "checkpoint.json"
+                    if state.exists():
+                        status = tasks.checkpoint_summary(state, folder.name)["status"]
+                        if status not in ("completed", "operator_accepted", "ready_for_pr"):
+                            return response("archive_refused", 409)
+                    atomic_write(flag, str(time.time()).encode())
+                    return response("archived")
                 if op == "stop_task":
                     result = await anyio.to_thread.run_sync(
                         tasks.stop_task,
@@ -300,6 +314,7 @@ class Service:
                         data["mode"],
                         data["reason"],
                         "console",
+                        data.get("job_id"),
                     )
                     return JSONResponse(result)
                 cfg, _ = self.sources.config()
@@ -311,15 +326,17 @@ class Service:
                 if not await anyio.to_thread.run_sync(runtime.health, cfg):
                     return response("check_runtime", 409)
                 state = folder / "checkpoint.json"
-                saved = json.loads(state.read_bytes())
+                if not state.exists():
+                    return response("resume_refused", 409)
+                raw = state.read_bytes()
+                saved = json.loads(raw)
                 if (
                     not project.get("workspace")
                     or Path(saved["workspace"]).resolve() != Path(project["workspace"]).resolve()
-                    or saved.get("pending")
-                    or saved.get("halted")
-                    or saved.get("final")
-                    or saved.get("behavior", {}).get("pending")
+                    or data.get("revision") != hashlib.sha256(raw).hexdigest()
+                    or not tasks.describe(folder, saved, tasks.task_jobs(folder))["can_resume"]
                     or tasks.running_job(folder)
+                    or saved.get("project", {}).get("path") != project.get("config")
                 ):
                     return response("resume_refused", 409)
                 self.log("console", op, folder.name)
@@ -330,7 +347,9 @@ class Service:
                     argv,
                     True,
                     model_url=endpoint,
-                    extra={"checkpoint": str(state), "steps": 3, "steps_at_start": saved["steps"]},
+                    extra={"checkpoint": str(state), "steps": 3, "steps_at_start": saved["steps"],
+                           "workspace": saved["workspace"],
+                           "managed_registry": str(self.sources.projects_file) if project.get("managed") else None},
                 )
                 return response(job["status"], job_id=job["job_id"])
             if op == "history":

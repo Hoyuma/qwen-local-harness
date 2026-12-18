@@ -7,6 +7,8 @@ because Windows reuses PIDs quickly.
 import json
 import os
 import signal
+import sqlite3
+from contextlib import closing
 import subprocess
 import sys
 import tempfile
@@ -130,7 +132,7 @@ def model_lock_path(base_url=None):
 # Sharing the model between development jobs, chat and apps.
 #
 # - The development lock (model-<host>-<port>.jobs) is held by a model job for its whole run, as
-#   the model lock was before: a second model job is refused, and runtime start, stop and
+#   the model lock was before: other model jobs queue, and runtime start, stop and
 #   reconfigure take it too, so the server never restarts between the steps of a job.
 # - The model lock is held only while one request is answered. A job holds it for each step and
 #   lets it go while its tools, tests and reviews run, so a chat or app request can be answered.
@@ -315,12 +317,83 @@ def spawn(argv, log, env=None):
             return procs.popen(argv, creationflags=flags, **options), False
 
 
+ACTIVE = ("starting", "queued", "running")
+QUEUE_SECONDS = 1800
+
+
+def input_stamp(argv):
+    """Bind a pending model job to the submitted inputs, including new pattern matches."""
+    from . import agent, project, scope
+    from .workspace import Files, digest
+
+    args = agent.build_parser().parse_args(argv)
+    files = Files(args.workspace)
+    data = {"workspace": str(files.root)}
+    for path in (args.state, args.task, args.criteria):
+        if path:
+            data[str(path)] = digest(path.read_bytes()) if path.exists() else None
+    saved = json.loads(args.state.read_bytes()) if args.resume else {}
+    config = args.project_config or saved.get("project", {}).get("path")
+    paths = saved.get("write_paths") or args.write_path or []
+    patterns = []
+    if config:
+        policy = project.load(config, files.root)
+        data["policy"] = [policy["path"], policy["sha256"], policy.get("instructions", {}).get("sha256")]
+        paths = args.requested_write_path or saved.get("write_paths", policy["write_paths"])
+        patterns = [] if args.requested_write_path else (
+            saved.get("write_patterns", []) if args.resume else policy["write_patterns"])
+        matched = scope.pattern_files(files.root, patterns, policy["protected"])
+        if len(matched) > policy["pattern_limit"]:
+            raise ValueError("Too many writable files")
+        paths = paths + matched
+    data["files"] = {}
+    for name in set(paths + (args.behavior_path or [])):
+        path = files.path(name)
+        data["files"][name] = digest(files.read_bytes(path)) if path.exists() else None
+    return digest(json.dumps(data, sort_keys=True).encode())
+
+
+def wait_for_development(path, job, owner, checkpoint):
+    """Order live runners by admission to the endpoint queue. Never hold SQLite while sleeping."""
+    lock = dev_lock_path()
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    deadline = time.monotonic() + QUEUE_SECONDS
+    with closing(sqlite3.connect(lock.with_suffix(".queue.sqlite3"), isolation_level=None)) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS waiting (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT)")
+        ticket = db.execute("INSERT INTO waiting(owner) VALUES (?)", (json.dumps(owner),)).lastrowid
+        try:
+            while True:
+                if stop_requested(checkpoint):
+                    return "cancelled"
+                if time.monotonic() >= deadline:
+                    return "queue_timeout"
+                rows = db.execute("SELECT id, owner FROM waiting WHERE id <= ? ORDER BY id", (ticket,)).fetchall()
+                ahead = 0
+                for number, record in rows:
+                    if number == ticket:
+                        break
+                    if alive(json.loads(record)):
+                        ahead += 1
+                    else:
+                        db.execute("DELETE FROM waiting WHERE id = ?", (number,))
+                if not ahead and acquire(lock, owner) is True:
+                    return None
+                if job.get("queue_position") != ahead + 1:
+                    job.update(status="queued", queue_position=ahead + 1)
+                    write_job(path, job)
+                time.sleep(0.25)
+        finally:
+            db.execute("DELETE FROM waiting WHERE id = ?", (ticket,))
+
+
 def start(run_dir, kind, argv, uses_model, extra=None, *, model_url=None):
     """Record and launch a job. Returns the job record (status starting)."""
     job_id = str(uuid.uuid4())
     path = job_dir(run_dir) / f"{job_id}.json"
     job = {"job_id": job_id, "task_id": Path(run_dir).name, "kind": kind, "argv": argv, "path": str(path),
            "uses_model": uses_model, "status": "starting", "created_at": time.time(), **(extra or {})}
+    if uses_model:
+        job["input_stamp"] = input_stamp(argv)
     write_job(path, job)
     process, breakaway = spawn([sys.executable, "-X", "utf8", "-m", "qwen_local_harness.jobs", str(path)],
                                path.with_suffix(".log"),
@@ -333,12 +406,12 @@ def start(run_dir, kind, argv, uses_model, extra=None, *, model_url=None):
 def refresh(path):
     """Read a job and mark it orphaned if its process vanished without finishing."""
     job = read_job(path)
-    if job and job["status"] in ("starting", "running"):
+    if job and job["status"] in ACTIVE:
         owner = job.get("runner") or read_job(Path(path).with_suffix(".launch"))
         # Before the runner registers itself, allow a moment for the launch record to appear.
         if owner and not alive(owner) and (job.get("runner") or time.time() - job["created_at"] > 2):
             job = read_job(path)
-            if job["status"] in ("starting", "running"):
+            if job["status"] in ACTIVE:
                 job.update(status="orphaned", finished_at=time.time())
                 write_job(path, job)
     return job
@@ -351,7 +424,7 @@ def run(path):
     path = Path(path)
     job = read_job(path)
     me = identity()
-    job.update(status="running", runner=me, started_at=time.time())
+    job.update(runner=me)
     write_job(path, job)
     checkpoint = Path(job["checkpoint"]) if job.get("checkpoint") else None
     # Runtime jobs belong to no task; their own operations take the model lock when needed.
@@ -364,16 +437,34 @@ def run(path):
                                                   "holder": holder})
             return
         held.append(task_lock)
-        if checkpoint:
+        if checkpoint and (stop_requested(checkpoint) or {}).get("job_id") != job["job_id"]:
             stop_path(checkpoint).unlink(missing_ok=True)
         if job["uses_model"]:
-            # The whole job holds the development lock; each step takes the model lock (take_turn).
-            holder = acquire(dev_lock_path(), {**me, "job_id": job["job_id"], "task_id": job["task_id"],
-                                               "checkpoint": str(checkpoint)})
-            if holder is not True:
-                job.update(status="rejected", result={"status": "model_busy", "holder": holder})
+            from . import registry
+            owner = {**me, "job_id": job["job_id"], "task_id": job["task_id"], "checkpoint": str(checkpoint)}
+            refusal = wait_for_development(path, job, owner, checkpoint)
+            if refusal:
+                job.update(status="cancelled" if refusal == "cancelled" else "rejected", result={"status": refusal})
                 return
             held.append(dev_lock_path())
+            try:
+                registry.check_binding()
+                if job.get("managed_registry"):
+                    binding = registry.binding(job["managed_registry"], job["workspace"])
+                    if Path(binding["QWEN_AGENT_SESSIONS"]) != checkpoint.parent.parent:
+                        raise ValueError("Project binding changed")
+                changed = input_stamp(job["argv"]) != job["input_stamp"]
+            except (OSError, ValueError, KeyError):
+                changed = True
+            if stop_requested(checkpoint):
+                job.update(status="cancelled", result={"status": "cancelled"})
+                return
+            if changed:
+                job.update(status="rejected", result={"status": "queue_inputs_changed"})
+                return
+        job.pop("queue_position", None)
+        job.update(status="running", started_at=time.time())
+        write_job(path, job)
         modules = {"runtime": runtime.cli, "project_prepare": project_prepare.cli}
         result = modules.get(job.get("module"), agent.cli)(job["argv"])
         job.update(status="finished", result=result)

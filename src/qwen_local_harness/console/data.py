@@ -155,7 +155,7 @@ class Sources:
                 run_dir = tasks.task_dir(item["sessions"], task_id)
             except OSError:
                 continue
-            if (run_dir / "checkpoint.json").is_file():
+            if (run_dir / "checkpoint.json").is_file() or any((run_dir / "jobs").glob("*.json")):
                 return item, run_dir
         return None, None
 
@@ -221,12 +221,15 @@ def read_project(entry, base):
                 row["config_content"] = raw.decode("utf-8-sig")
                 row["config_revision"] = hashlib.sha256(raw).hexdigest()
             row["autonomy"] = document.get("autonomy", "manual")
-            row["runtime"] = document.get("runtime")
+            row["runtime"] = document.get("runtime", {"allowed_profiles": [], "ranges": {}})
+            for section in ("limits", "agent", "review"):
+                row[section] = document.get(section, {})
             row["write"] = document.get("write", {})
             row["gate"] = document.get("gate", {})
         except (OSError, ValueError) as error:
             row["config_error"] = f"{type(error).__name__}: {error}"
-    row["tasks"] = sum(1 for _ in sessions.glob("*/checkpoint.json")) if row["sessions_exists"] else 0
+    row["tasks"] = len({p.parent for p in sessions.glob("*/checkpoint.json")} |
+                       {p.parent.parent for p in sessions.glob("*/jobs/*.json")}) if row["sessions_exists"] else 0
     return row
 
 
@@ -249,12 +252,16 @@ def task_detail(project, run_dir):
         detail["summary"] = tasks.checkpoint_summary(state, run_dir.name)
     except (OSError, ValueError, KeyError) as error:
         detail["summary"] = {"status": "unavailable_task", "error": str(error)}
-    saved = read_json(state) or {}
+    raw = state.read_bytes() if state.is_file() else None
+    try:
+        saved = json.loads(raw) if raw else {}
+    except ValueError:
+        saved = {}
     detail.update({key: saved.get(key) for key in (
         "tier", "tier_fixed", "think_used", "plan", "plan_updates", "invalid_replies", "write_paths", "workspace")})
     detail["objective"] = saved.get("objective")
     detail["flow"] = saved.get("flow")
-    if saved.get("flow") and project.get("workspace") and Path(saved["workspace"]).resolve()==Path(project["workspace"]).resolve():
+    if saved.get("project") and project.get("workspace") and Path(saved.get("workspace", "")).resolve()==Path(project["workspace"]).resolve():
         from .. import autogate
         from ..workspace import Files
         try:
@@ -272,16 +279,17 @@ def task_detail(project, run_dir):
                                   for event in events if event["name"] == "model_reply_rejected"][-10:]
     detail["thinking"] = [event.get("result") for event in events if event["name"] == "thinking"][-20:]
     detail["stop_requests"] = [event.get("result") for event in events if event["name"] == "stop_requested"][-5:]
-    found = []
-    if (run_dir / "jobs").is_dir():
-        for path in (run_dir / "jobs").glob("*.json"):
-            job = jobs.refresh(path)
-            if job:
-                found.append(job)
-    found.sort(key=lambda job: job["created_at"], reverse=True)
+    found = tasks.task_jobs(run_dir)
+    detail["summary"].update(tasks.describe(run_dir, saved, found))
+    detail["summary"]["task_id"] = run_dir.name
+    if not detail["objective"] and (run_dir / "objective.txt").is_file():
+        detail["objective"] = (run_dir / "objective.txt").read_text("utf-8", errors="replace")
+    if raw is not None:
+        detail["revision"] = hashlib.sha256(raw).hexdigest()
+    found.reverse()
     detail["jobs"] = [{**tasks.view(job), "created_at": job["created_at"], "finished_at": job.get("finished_at")}
                       for job in found[:10]]
-    return clip(detail)
+    return {**clip(detail), "objective": detail["objective"]}
 
 
 def attention(cfg_error, server, projects, rows, records):
@@ -297,6 +305,8 @@ def attention(cfg_error, server, projects, rows, records):
             notes.append({"kind": "project_error", "project": item["name"],
                           "text": item.get("error") or item["config_error"]})
     for row in rows:
+        if row.get("archived") and not row.get("running_job"):
+            continue
         if row.get("halted") or row["status"] in ("halted", "unavailable_task", "interrupted_write", "stale_approval"):
             notes.append({"kind": row["status"], "project": row["project"], "task_id": row["task_id"],
                           "text": row.get("pause_reason") or row["status"]})

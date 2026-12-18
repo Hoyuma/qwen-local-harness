@@ -13,7 +13,7 @@ from pathlib import Path
 from . import jobs
 from .workspace import atomic_write
 
-ACTORS = ("claude", "operator", "console")
+ACTORS = ("mcp", "claude", "operator", "console")
 STOP_MODES = ("checkpoint", "now")
 TAIL_BYTES = 1 << 20     # tail_audit reads at most the last 1 MiB of a log
 
@@ -107,10 +107,10 @@ def view(job, include_diff=False):
     """Shape a job record for a client (the MCP server or the console)."""
     base = {"job_id": job["job_id"], "task_id": job["task_id"], "kind": job["kind"]}
     status = job["status"]
-    if status in ("starting", "running"):
-        return {**base, "status": "running", "job_status": status, "progress": progress(job)}
+    if status in jobs.ACTIVE:
+        return {**base, "status": "running", "job_status": status, "queue_position": job.get("queue_position"), "progress": progress(job)}
     result = job.get("result") or {}
-    if status in ("rejected", "failed", "orphaned"):
+    if status in ("rejected", "failed", "orphaned", "cancelled"):
         return {**base, "status": result.get("status", status), "job_status": status, **{
             key: value for key, value in result.items() if key != "status"}}
     if job["kind"] in ("gate", "review", "prepare") or job["kind"].startswith("runtime"):
@@ -148,7 +148,7 @@ def running_job(run_dir):
     if folder.is_dir():
         for path in folder.glob("*.json"):
             job = jobs.refresh(path)
-            if job and job["status"] in ("starting", "running"):
+            if job and job["status"] in jobs.ACTIVE:
                 return {"job_id": job["job_id"]}
     return None
 
@@ -164,42 +164,70 @@ def task_dir(sessions, task_id):
     return run_dir
 
 
+def resumable(saved):
+    # A missing handoff is never permission to continue a parent-controlled task.
+    return (not any(saved.get(k) for k in ("pending", "halted", "final", "operator_accepted", "flow"))
+            and not saved.get("behavior", {}).get("pending")
+            and saved.get("project", {}).get("autonomy", "manual") == "manual"
+            and saved.get("pause_reason") in ("step_budget", "time_budget", "stopped_by_request"))
+
+
+def describe(folder, saved, found):
+    running = next((job for job in found if job["status"] in jobs.ACTIVE), None)
+    start = next((job for job in found if job["kind"] == "start"), {})
+    row = dict(title=start.get("title"), client=start.get("client"), jobs=len(found),
+               archived=(folder / "ARCHIVED").is_file(), running_job=None, last_job=None)
+    if found:
+        last = found[-1]
+        row["last_job"] = {key: last.get(key) for key in ("job_id", "kind", "status", "created_at")}
+        row["job_reason"] = (last.get("result") or {}).get("status")
+    if running:
+        row["running_job"] = {key: running.get(key) for key in ("job_id", "kind", "status", "queue_position")}
+        row["running_job"]["progress"] = progress(running)
+    row["can_resume"] = bool(saved and resumable(saved) and not running and not row["archived"]
+                             and row.get("job_reason") not in ("queue_inputs_changed", "queue_timeout", "cancelled"))
+    if not saved and found:
+        row["status"] = "waiting" if running else row.get("job_reason") or last["status"]
+    return row
+
+
+def task_jobs(folder):
+    records = (jobs.refresh(path) for path in (folder / "jobs").glob("*.json"))
+    return sorted((job for job in records if job), key=lambda job: job["created_at"])
+
+
 def list_tasks(sessions):
-    """Every task under sessions, newest first: its summary (or why it is unreadable), the running
-    job with its progress, and the number of jobs."""
+    """Include queued starts, which intentionally have no checkpoint yet."""
     rows = []
-    for state in Path(sessions).glob("*/checkpoint.json"):
-        task_id = state.parent.name
+    for folder in Path(sessions).iterdir():
         try:
-            uuid.UUID(task_id)
-        except ValueError:
+            folder = task_dir(sessions, folder.name)
+        except (ValueError, OSError):
             continue
+        state = folder / "checkpoint.json"
+        found = task_jobs(folder)
+        if not state.is_file() and not found:
+            continue
+        saved = {}
         try:
-            row = checkpoint_summary(state, task_id)
+            saved = json.loads(state.read_bytes())
+            row = checkpoint_summary(state, folder.name)
             row = {key: row[key] for key in ("status", "task_id", "steps", "autonomy", "pause_reason",
                     "halted", "review_stage", "review_state", "last_received", "next_actor") if key in row}
         except (OSError, ValueError, KeyError):
-            row = {"status": "unavailable_task", "task_id": task_id}
-        try:
-            saved = json.loads(state.read_bytes())
-            objective = " ".join(str(saved.get("objective") or "").split())
-            row.update(title=objective[:60] + ("…" if len(objective) > 60 else ""), tier=saved.get("tier"), plan_next=(saved.get("plan") or {}).get("next"))
-        except (OSError, ValueError):
-            pass
-        found = [jobs.refresh(path) for path in (state.parent / "jobs").glob("*.json")] \
-            if (state.parent / "jobs").is_dir() else []
-        found = sorted((job for job in found if job), key=lambda job: job["created_at"])
-        running = next((job for job in found if job["status"] in ("starting", "running")), None)
-        row["jobs"] = len(found)
-        row["running_job"] = {"job_id": running["job_id"], "kind": running["kind"],
-                              "progress": progress(running)} if running else None
-        row["last_job"] = {key: found[-1].get(key) for key in ("job_id", "kind", "status", "created_at")} if found else None
-        row["updated_at"] = state.stat().st_mtime
+            row = {"status": "unavailable_task", "task_id": folder.name}
+        row.update(describe(folder, saved, found))
+        objective = saved.get("objective")
+        if not objective and (folder / "objective.txt").is_file():
+            objective = (folder / "objective.txt").read_text("utf-8", errors="replace")
+        row.update(objective=objective, tier=saved.get("tier"), plan_next=(saved.get("plan") or {}).get("next"))
+        row["updated_at"] = max(state.stat().st_mtime if state.exists() else 0,
+                                found[-1]["created_at"] if found else 0)
         rows.append(row)
     return sorted(rows, key=lambda row: row["updated_at"], reverse=True)
 
 
-def stop_task(sessions, task_id, mode, reason, actor):
+def stop_task(sessions, task_id, mode, reason, actor, expected_job=None):
     """Stop the task's running job. mode checkpoint asks Qwen to pause at the next step boundary (or
     stops a running gate without a result); mode now kills the job and the commands it started."""
     if mode not in STOP_MODES or not isinstance(reason, str) or not reason.strip() or len(reason) > 600 \
@@ -211,10 +239,14 @@ def stop_task(sessions, task_id, mode, reason, actor):
         return {"status": "invalid_task_id_or_workspace"}
     state = run_dir / "checkpoint.json"
     holder = jobs._read(run_dir / "job.lock")
-    if not holder or not jobs.alive(holder):
+    if not holder or not jobs.alive(holder) or (expected_job and holder.get("job_id") != expected_job):
         return {"status": "no_running_job", "task_id": task_id}
-    request = {"mode": mode, "reason": reason.strip(), "actor": actor, "at": time.time()}
+    request = {"job_id": holder["job_id"], "mode": mode, "reason": reason.strip(), "actor": actor, "at": time.time()}
     path = run_dir / "jobs" / f"{holder['job_id']}.json"
+    # An audit file created before the first checkpoint would invalidate a fresh start.
+    if mode == "checkpoint" and not state.exists():
+        atomic_write(jobs.stop_path(state), json.dumps(request).encode())
+        return {"status":"stop_requested", "task_id":task_id, "job_id":holder["job_id"]}
     with state.with_suffix(".audit.jsonl").open("a", encoding="utf-8") as log:
         log.write(json.dumps({"name": "stop_requested", "actor": actor, "result": request}, ensure_ascii=False) + "\n")
     if mode == "checkpoint":

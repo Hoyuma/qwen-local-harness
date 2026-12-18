@@ -132,6 +132,17 @@ class Harness(unittest.TestCase):
         return [row for row in rows if row["name"] == name]
 
 
+class ProbeTests(Harness):
+    def test_version_retry_cannot_execute_even_across_resume(self):
+        probe = ("run_reviewed_command", {"profile": "python_version"})
+        with patch.object(agent.Files, "run_reviewed_command", return_value={"ok": True}) as run:
+            self.start([probe], steps=1)
+            self.resume([probe, read(1), edit(1, 1, 2)], steps=3)
+        self.assertEqual(run.call_count, 1)
+        self.assertTrue(self.events("tool_redirect"))
+        self.assertEqual(self.saved()["changes"][0]["path"], WRITABLE[0])
+
+
 class CompactionTests(Harness):
     def test_no_message_count_compaction_by_default(self):
         self.assertEqual(agent.build_parser().parse_args(["--workspace", "w", "--state", "s"]).compact_every, 0)

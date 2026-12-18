@@ -1,4 +1,5 @@
 import io
+import hashlib
 import json
 import os
 import socket
@@ -168,7 +169,7 @@ class GatewayTests(RuntimeFixture):
         folder = self.root / "session"
         folder.mkdir()
         project = {"workspace": str(self.root)}
-        (folder / "checkpoint.json").write_text(json.dumps({**project, "steps": 2}))
+        (folder / "checkpoint.json").write_text(json.dumps({**project, "steps": 2, "pause_reason":"step_budget"}))
         endpoint = runtime.base_url(self.cfg)
         with (
             patch.dict(os.environ, {"QWEN_BASE_URL": "http://127.0.0.1:8081"}),
@@ -177,11 +178,58 @@ class GatewayTests(RuntimeFixture):
             patch.object(jobs, "spawn") as spawn,
         ):
             spawn.return_value = (type("Process", (), {"pid": os.getpid()})(), False)
-            result = self.web.post("/control", json={"op": "resume_task", "task_id": folder.name})
+            result = self.web.post("/control", json={"op": "resume_task", "task_id": folder.name,
+                "revision": hashlib.sha256((folder / "checkpoint.json").read_bytes()).hexdigest()})
             self.assertEqual(result.status_code, 200, result.text)
             self.assertEqual(runtime.base_url(health.call_args.args[0]), endpoint)
             self.assertEqual(spawn.call_args.kwargs["env"]["QWEN_BASE_URL"], endpoint)
             self.assertEqual(os.environ["QWEN_BASE_URL"], "http://127.0.0.1:8081")
+
+    def test_review_and_archive_controls(self):
+        folder = self.root / "session"
+        folder.mkdir()
+        project = {"workspace": str(self.root)}
+        state = folder / "checkpoint.json"
+        data = dict(**project, steps=1, pending=False, savings=[], final=None, pause_reason="step_budget")
+        with patch.object(self.service.sources, "find_task", return_value=(project, folder)), patch.object(runtime, "health", return_value=True):
+            for key, value in [("operator_accepted", True), ("behavior", {"pending": {"id": 1}}),
+                               ("flow", {"parent":"codex"}), ("pause_reason","needs_guidance")]:
+                state.write_text(json.dumps({**data, key: value}))
+                result = self.web.post("/control", json={"op":"resume_task", "task_id":folder.name,
+                    "revision":hashlib.sha256(state.read_bytes()).hexdigest()})
+                self.assertEqual(result.status_code, 409)
+            request = {"op":"archive_task", "task_id":folder.name, "archive":True}
+            self.assertEqual(self.web.post("/control", json=request).status_code, 409)
+            state.write_text(json.dumps({**data, "operator_accepted": True}))
+            original = state.read_bytes()
+            self.assertEqual(self.web.post("/control", json=request).json()["status"], "archived")
+            self.assertTrue((folder / "ARCHIVED").exists())
+            self.web.post("/control", json={**request, "archive": False})
+            self.assertFalse((folder / "ARCHIVED").exists())
+            self.assertEqual(original, state.read_bytes())
+
+    def test_inference_attribution(self):
+        from types import SimpleNamespace
+        from qwen_local_harness.console.app import inference_source
+        console = SimpleNamespace(service=self.service)
+        uid, _ = self.issue("inference")
+        server = {"status":"running", "base_url":runtime.base_url(self.cfg)}
+        rows = [dict(task_id="abc", project="example", title="修正")]
+        def source():
+            return inference_source(console, self.cfg, server, rows)
+        with patch.object(jobs, "live_holder") as live, patch.object(runtime, "http") as http:
+            live.return_value = None
+            http.return_value = [{"is_processing": False}]
+            self.assertEqual(source(), "待機中")
+            http.return_value = [{"is_processing": True}]
+            self.assertEqual(source(), "不明")
+            live.return_value = dict(job_id="step", task_id="abc")
+            self.assertEqual(source(), "開発 · example / 修正")
+            live.return_value = dict(job_id="inference", pid=os.getpid())
+            self.service.active = "console"
+            self.assertEqual(source(), "チャット")
+            self.service.active = uid
+            self.assertEqual(source(), "API · client")
 
     def test_changes(self):
         uid, headers = self.issue("runtime.write")
