@@ -105,7 +105,7 @@ class GatewayTests(RuntimeFixture):
         url = "/v1/chat/completions"
         self.assertEqual(self.web.post(url, json=dict(body, tools=[]), headers=headers).status_code, 422)
         with (
-            patch("qwen_local_harness.service.context_usage", return_value=(512, 1024)),
+            patch("qwen_local_harness.service.context_usage", return_value=(512, 8192)),
             patch.object(
                 runtime,
                 "http",
@@ -115,10 +115,36 @@ class GatewayTests(RuntimeFixture):
             result = self.web.post(url, json=body, headers=headers).json()
             self.assertEqual(result["choices"][0]["message"]["content"], "回答")
             self.assertEqual(upstream.call_args.args[2]["messages"], body["messages"])
-            self.assertEqual(upstream.call_args.args[2]["max_tokens"], 512)
+            self.assertEqual(upstream.call_args.args[2]["max_tokens"], 4096)
         self.assertNotIn("private text", json.dumps(self.service.sql("SELECT * FROM usage")))
         self.web.post("/control", json={"op": "revoke", "id": uid})
         self.assertEqual(self.web.get("/v1/models", headers=headers).status_code, 401)
+
+    def test_tuzuri_json_schema_forwarded_and_invalid_formats_rejected(self):
+        _, headers = self.issue("inference")
+        url = "/v1/chat/completions"
+        fmt = {"type": "json_schema", "json_schema": {"name": "tuzuri_answer", "strict": False,
+               "schema": {"type": "object", "properties": {"answer": {"type": "string"}}}}}
+        body = {"model": "qwen-local", "messages": [{"role": "user", "content": "まとめて"}],
+                "response_format": fmt}
+        with (patch("qwen_local_harness.service.context_usage", return_value=(10, 32768)),
+              patch.object(runtime, "http", return_value={"choices": [{"message": {"content": '{"answer":"ok"}'},
+                                                                    "finish_reason": "length"}]}) as upstream):
+            result = self.web.post(url, json=body, headers=headers)
+            self.assertEqual(result.status_code, 200)
+            self.assertEqual(result.json()["choices"][0]["message"]["content"], '{"answer":"ok"}')
+            self.assertEqual(result.json()["choices"][0]["finish_reason"], "length")
+            self.assertEqual(upstream.call_args.args[2]["response_format"], fmt)
+            self.assertEqual(upstream.call_args.args[2]["max_tokens"], 4096)
+            self.assertEqual(upstream.call_args.kwargs["timeout"], 1500)
+            self.assertEqual(self.web.post(url, json=dict(body, max_tokens=8192), headers=headers).status_code, 200)
+            self.assertEqual(upstream.call_args.args[2]["max_tokens"], 8192)
+            self.assertEqual(self.web.post(url, json=dict(body, max_tokens=16385), headers=headers).status_code, 422)
+            for bad in (None, {}, {"type": "json_object"},
+                        {"type": "json_schema", "json_schema": {"name": "x", "schema": []}},
+                        {"type": "json_schema", "json_schema": {"name": "x", "schema": {}, "strict": "false"}}):
+                self.assertEqual(self.web.post(url, json=dict(body, response_format=bad), headers=headers).status_code, 422)
+            self.assertEqual(upstream.call_count, 2)
 
     def test_large_japanese_body_is_checked_before_generation(self):
         _, headers = self.issue("inference")

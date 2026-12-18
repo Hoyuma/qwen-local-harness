@@ -62,7 +62,7 @@ Claude Code では review_parent="claude"、Codex では review_parent="codex" �
 
 | 権限 | 操作 |
 | --- | --- |
-| inference | GET /v1/models と POST /v1/chat/completions。綴では OpenAI 互換、ベース URL http://127.0.0.1:18787/v1、モデル qwen-local。テキストと画像（対応モデルのみ）。ツール・ストリームは非対応 |
+| inference | GET /v1/models と POST /v1/chat/completions。綴では OpenAI 互換、ベース URL http://127.0.0.1:18787/v1、モデル qwen-local。テキストと画像（対応モデルのみ）、response_format の json_schema に対応。JSON Schema による生成の制約は推論サーバーに委ねます。ツール・ストリームは非対応 |
 | runtime.read | GET /management/runtime、GET /management/profiles、POST /management/runtime/preview |
 | runtime.write | 上記に加え POST /management/runtime/changes、GET または DELETE /management/changes/{id}。自分の予約を照会・取消 |
 
@@ -70,7 +70,7 @@ Claude Code では review_parent="claude"、Codex では review_parent="codex" �
 
 ## 文書をまとめて処理する場合
 
-綴の入力文字数とモデルのトークン数には固定の換算比がありません。API は最大 26 MiB の JSON を受け取り、稼働中のモデルでテンプレート適用後の入力を数えます。入力と出力枠（既定はテキスト512、画像付き4,096）の合計が上限を超えると、生成前に HTTP 413 と context_length_exceeded、prompt_tokens、max_tokens、context_limit を返します。長い原稿を黙って削る処理や、生成キーで自動的にモデルを再起動する処理はありません。上限超過時は文書単位に分けるか、許可された長文用プロファイルをモデル設定で選択してください。
+綴の入力文字数とモデルのトークン数には固定の換算比がありません。API は最大 26 MiB の JSON を受け取り、稼働中のモデルでテンプレート適用後の入力を数えます。出力枠はテキスト・画像ともに既定で 4,096 トークン、明示指定は最大 16,384 です。API は thinking を無効にして生成を依頼しますが、モデルの挙動によっては考えた過程も出力枠を消費します。入力と出力枠の合計がコンテキスト上限を超えると、生成前に HTTP 413 と context_length_exceeded、prompt_tokens、max_tokens、context_limit を返します。推論サーバーの応答は最大 25 分待ち、モデルの順番待ちは別に最大 120 秒です。出力枠で切れた場合は finish_reason の length をそのまま返します。長い原稿を黙って削る処理や、生成キーで自動的にモデルを再起動する処理はありません。上限超過時は文書単位に分けるか、許可された長文用プロファイルをモデル設定で選択してください。
 
 ### 長文用の設定例
 

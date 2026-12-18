@@ -61,6 +61,9 @@ def context_usage(cfg, messages, tools=None):
 
 CONSOLE_WAIT = 600  # seconds the console's own chat waits for its turn
 API_WAIT = 120      # seconds an app waits; a development step can take this long
+API_DEFAULT_TOKENS = 4096
+MAX_OUTPUT_TOKENS = 16384
+GENERATION_TIMEOUT = 1500  # seconds, shorter than Tuzuri's 30-minute local timeout
 TOOL_OPS = ("folders", "folder_add", "folder_remove", "tool", "changes", "apply", "discard", "revert")
 
 
@@ -689,14 +692,24 @@ class Service:
 
     def chat(self, cfg, uid, data):
         if (
-            set(data) - {"model", "messages", "stream", "max_tokens", "temperature"}
+            set(data) - {"model", "messages", "stream", "max_tokens", "temperature", "response_format"}
             or data.get("model") != "qwen-local"
             or data.get("stream", False) is not False
         ):
             raise ValueError
         messages = data["messages"]
-        tokens = data.get("max_tokens", 512)
+        tokens = data.get("max_tokens", API_DEFAULT_TOKENS)
         temperature = data.get("temperature", 0.7)
+        response_format = data.get("response_format")
+        if "response_format" in data:
+            if not isinstance(response_format, dict) or set(response_format) != {"type", "json_schema"} or response_format["type"] != "json_schema":
+                raise ValueError
+            schema = response_format["json_schema"]
+            if (not isinstance(schema, dict) or set(schema) - {"name", "schema", "strict"}
+                    or not isinstance(schema.get("name"), str) or not schema["name"]
+                    or not isinstance(schema.get("schema"), dict)
+                    or ("strict" in schema and type(schema["strict"]) is not bool)):
+                raise ValueError
         if (
             not isinstance(messages, list)
             or not 1 <= len(messages) <= 100
@@ -709,24 +722,17 @@ class Service:
             )
             or messages[-1]["role"] != "user"
             or type(tokens) is not int
-            or not 1 <= tokens <= 4096
+            or not 1 <= tokens <= MAX_OUTPUT_TOKENS
             or type(temperature) not in (int, float)
             or not 0 <= temperature <= 2
         ):
             raise ValueError
-        # OCR clients may omit max_tokens even when transcribing several full pages.
-        if "max_tokens" not in data and any(
-            isinstance(part, dict) and part.get("type") == "image_url"
-            for m in messages if isinstance(m["content"], list)
-            for part in m["content"]
-        ):
-            tokens = 4096
-        return self.generate(cfg, uid, messages, tokens, temperature)
+        return self.generate(cfg, uid, messages, tokens, temperature, response_format=response_format)
 
-    def generate(self, cfg, uid, messages, tokens, temperature, tools=None, names=(), ticket_id=None):
+    def generate(self, cfg, uid, messages, tokens, temperature, tools=None, names=(), ticket_id=None, response_format=None):
         if (
             type(tokens) is not int
-            or not 1 <= tokens <= 4096
+            or not 1 <= tokens <= MAX_OUTPUT_TOKENS
             or type(temperature) not in (int, float)
             or not 0 <= temperature <= 2
         ):
@@ -811,7 +817,9 @@ class Service:
             }
             if tools:
                 body.update(tools=tools, tool_choice="auto", parallel_tool_calls=False)
-            result = runtime.http(cfg, "/v1/chat/completions", body, timeout=500)
+            if response_format is not None:
+                body["response_format"] = response_format
+            result = runtime.http(cfg, "/v1/chat/completions", body, timeout=GENERATION_TIMEOUT)
             choice = result["choices"][0]
             if tools is not None:
                 message, problems = reply_message(choice, names)
