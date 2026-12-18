@@ -5,6 +5,7 @@ outcome to the request ID and SHA-256 of the tested snapshot. A reviewer (Claude
 approve or reject that exact snapshot but can never create or alter a test result.
 """
 import difflib
+import base64
 import fnmatch
 import hashlib
 import json
@@ -118,6 +119,8 @@ def configure(files, state, checkpoint, settings):
         "limits": settings["limits"], "started_at": time.time(),
         "agent": settings.get("agent", {"mode": "auto"}),
     }
+    if "instructions" in settings:
+        state["project"]["instructions"] = settings["instructions"]
     state["reviews"] = []
     texts = {}
     for path in [*settings["write_paths"], *scope.pattern_files(files.root, patterns, settings["protected"])]:
@@ -126,6 +129,30 @@ def configure(files, state, checkpoint, settings):
         except (ValueError, OSError):
             texts[path] = None
     atomic_write(baseline_path(checkpoint), json.dumps(texts, ensure_ascii=False).encode())
+    # Keep exact bytes for an optional applyable patch, including BOMs and line endings.
+    raw = {}
+    total = 0
+    for path in texts:
+        try:
+            data = files.read_bytes(files.path(path))
+        except (ValueError, OSError):
+            if path in entries:
+                raw = None
+                break
+            raw[path] = None
+            continue
+        if entries.get(path) != digest(data):
+            raw = None
+            break
+        total += len(data)
+        if total > 16_000_000:
+            raw = None
+            break
+        raw[path] = base64.b64encode(data).decode("ascii")
+    if raw is not None:
+        atomic_write(Path(checkpoint).with_name("baseline-bytes.json"), json.dumps(raw).encode())
+    else:
+        Path(checkpoint).with_name("baseline-bytes.json").unlink(missing_ok=True)
 
 
 def task_remaining(state):
@@ -147,6 +174,12 @@ def guard(files, state):
             return {"reason": "config_changed", "path": meta["path"]}
     except OSError:
         return {"reason": "config_changed", "path": meta["path"], "error": "unreadable"}
+    if instructions := meta.get("instructions"):
+        try:
+            if project.current_sha256(instructions["path"]) != instructions["sha256"]:
+                return {"reason": "instructions_changed", "path": instructions["path"]}
+        except OSError:
+            return {"reason": "instructions_changed", "path": instructions["path"], "error": "unreadable"}
     left = task_remaining(state)
     if left is not None and left <= 0:
         return {"reason": "time_limit", "limit_minutes": meta["limits"]["max_task_minutes"]}
@@ -343,6 +376,37 @@ def parse(kind, output, exit_code, timed_out):
     if failed and not failures:
         failures = [f"{failed} failing test(s); see log"]
     return passed, failed, failures
+
+
+def run_named_check(files, state, checkpoint, name):
+    """Run an operator-registered supplementary check; it never substitutes for the main gate."""
+    if not is_auto(state):
+        return {"status": "disabled_in_manual_mode"}
+    if reason := guard(files, state):
+        return halt(state, reason)
+    settings = project.load(state["project"]["path"], files.root)
+    check = settings["checks"].get(name)
+    if not check:
+        return {"status": "unknown_check", "available": sorted(settings["checks"])}
+    before = behavior.snapshot(files, state["behavior"])
+    outcome = _execute(_command(check["command"]), files.root, settings["timeout_seconds"], checkpoint)
+    if outcome["stopped"]:
+        return {"status": "stopped", "name": name}
+    if reason := guard(files, state):
+        return halt(state, {**reason, "during": "named_check"})
+    if behavior.snapshot(files, state["behavior"]) != before:
+        return halt(state, {"reason": "source_changed_during_gate"})
+    passed, failed, failures = parse(check["result"], outcome["output"], outcome["exit_code"], outcome["timed_out"])
+    log = Path(checkpoint).with_name(f"check-{uuid.uuid4()}.log")
+    atomic_write(log, outcome["output"].encode("utf-8"))
+    result = {"status": "passed" if failed == 0 and outcome["exit_code"] == 0 else "failed", "name": name,
+              "sha256": before, "passed": passed, "failed": failed, "failures": failures,
+              "exit_code": outcome["exit_code"], "timed_out": outcome["timed_out"],
+              "duration_ms": outcome["duration_ms"], "config_sha256": settings["sha256"],
+              "command_sha256": digest(json.dumps(check["command"]).encode()), "log_path": str(log)}
+    state.setdefault("named_checks", []).append(result)
+    return {**result, "output_tail": outcome["output"][-1500:],
+            "note": "Supplementary check only; the main gate and review are still required."}
 
 
 def run_gate(files, state, checkpoint):

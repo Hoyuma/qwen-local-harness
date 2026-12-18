@@ -7,6 +7,7 @@
 | エンジン・モデル・コンテキストを確認 | MCP `status` |
 | テキストだけの提案 | MCP `propose(task)` または `qwen_local_harness.qwen_propose` |
 | 指定ファイルを使った相談 | MCP `consult(question, paths)`。作業コピー内のテキスト最大8件、合計16000文字。ファイル名と SHA-256 を返します。編集しません |
+| パッチ出力 | MCP `export_patch(task_id)`。開始時のバイト列から Git patch を作り sessions 内のパスとハッシュを返す。範囲外の変更があれば拒否する。古いタスクや基準が大きすぎるタスクでは利用できない |
 | 作業を開始・再開・確認 | MCP `run_workspace_task(task, steps)`、`resume_workspace_task(task_id, steps, finalize)`、`workspace_task_status(task_id)`。操作する呼び出しの既定は3ステップ |
 | ファイルを扱う | Qwenの `list_files`、`read_file`、`find_text`、`create_file`、`make_directory`、`edit_file`、`edit_file_multi`、`ensure_final_newline`、`list_changes` |
 | 複数か所の編集 | `edit_file_multi(path, expected_sha256, edits)` は 1 つのファイルの最大 8 か所を 1 回で書き換える。どの `old` も 1 回だけ現れ、互いに重ならないときだけ書き、1 件でも満たさなければ何も書かない。差分は 1 つにまとめて返す |
@@ -128,10 +129,15 @@ max_rejects = 2                   # 0〜8
 [agent]
 mode = "auto"                     # auto | light | deliberate（段の固定）
 think_steps = 0                   # 思考してよいステップの数（0〜12、0 で無効）
+# instructions_file = "project-rules.md" # 任意。設定ファイルからの相対パス、作業コピー外
 [limits]
 self_test_runs = 6                # Qwen の run_tests の回数（0〜20、0 で一覧から外す）
 self_test_timeout_seconds = 120   # run_tests の時間の上限（既定は 120 と gate の timeout_seconds の小さいほう。gate を超えない）
 ```
+
+`[agent] instructions_file` は操作者が管理する UTF-8 ファイル（最大12,000バイト）です。開始時の内容を各ステップのプロンプトに添え、変更や削除を検出するとタスクを停止します。設定ファイルと同様に委譲先の作業コピーの外に置いてください。
+
+追加テストは `[gate.checks.knowledge]` のようなテーブルに `command = ["pnpm", "--filter", "@tuzuri/knowledge", "test"]` と任意の `result = "exit_code"` を登録し、`run_gate(task_id, name="knowledge")` で実行します。追加テストは対象 SHA と結果を記録しますが、必須の `run_gate(task_id)` とレビューを置き換えません。テストは操作者が登録したコマンドだけです。
 
 `run_tests(selector?)` は、自動モードでゲートがあるときだけ Qwen の道具の一覧に入ります。`[gate] command` と同じコマンドを、Qwen が自分で実行します。
 - `selector` で絞り込めます。unittest では `-k` に渡す名前（例 `test_module.TestClass.test_method`）、pytest ではノード ID（例 `tests/test_x.py::test_y`）です。どちらも protected のテストファイルを指すものだけを受け付け、それ以外の引数やオプションは渡せません。
@@ -207,6 +213,7 @@ Claude Code では設定ファイルを `permissions.deny`（例：`Edit(//C:/pa
 ```
 
 - **1 回目**（親フォルダーが空か、まだないとき）：`project_prepare(parent, source, base, name)`。
+  - `include_working_changes=true` を指定すると、`base` がソースの現在の HEAD である場合に限り、追跡済みのステージ済み・未ステージ差分を新しいコピー内のコミットに記録します。未追跡ファイルは `untracked_paths` に明示した非除外のテキストファイルだけを含めます。元のリポジトリは変更しません。ソースが取得中に変化すれば失敗します。新しい親フォルダーでのみ使用できます。
   - source はローカルのリポジトリのパスだけを受け付けます。URL は拒否します。クローン元には何も書きません。
   - `git clone --no-hardlinks` で `repo\` にクローンし、`qwen/<name>-<yyyymmdd>` のブランチを base から作ります。同じ名前のブランチがクローン元にあれば拒否します。main、master、base そのものでは作業しません。
   - テストの仕組みは、ファイルだけを見て推定します（何も実行しません）。pytest、unittest、npm、不明の 4 通りです。

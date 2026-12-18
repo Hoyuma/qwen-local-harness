@@ -179,7 +179,7 @@ async def execute(task_id, workspace, sessions, steps, wait_seconds, task=None, 
                     argv.extend(("--behavior-path",path))
             elif os.environ.get("QWEN_AGENT_BEHAVIOR_PATH"):
                 argv+=["--behavior-path",os.environ["QWEN_AGENT_BEHAVIOR_PATH"]]
-    kind="gate" if operation and operation[0]=="--run-gate" else "review" if operation else (
+    kind="gate" if operation and operation[0] in ("--run-gate", "--named-check") else "review" if operation else (
         "finalize" if finalize else "start" if task is not None else "resume")
     job,path=jobs.start(run_dir,kind,argv,uses_model=operation is None,
                         extra={"checkpoint":str(state),"steps":steps,"steps_at_start":steps_at_start})
@@ -221,16 +221,20 @@ async def resume_workspace_task(task_id: str, steps: int = 3, finalize: bool = F
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
-async def run_gate(task_id: str, wait_seconds: int = 200) -> dict[str, Any]:
+async def run_gate(task_id: str, wait_seconds: int = 200, name: str | None = None) -> dict[str, Any]:
     """Run the operator's fixed test command (from qwen-project.toml) on the task's current source.
     The harness records the outcome; callers cannot choose the command or supply results.
     Returns the result, a deterministic scope report and the diff to review.
+    name selects an operator-registered supplementary check; it does not replace the main gate.
     Waits up to wait_seconds (0-230); otherwise returns a job_id for job_status."""
     try:
         workspace,sessions,_=task_files(task_id)
     except (OSError,ValueError,KeyError):
         return {"status":"invalid_task_id_or_workspace"}
-    return await execute(task_id,workspace,sessions,1,wait_seconds,operation=["--run-gate"])
+    if name is not None and (not isinstance(name, str) or not name or len(name) > 40):
+        return {"status":"invalid_check_name"}
+    return await execute(task_id,workspace,sessions,1,wait_seconds,
+                         operation=["--named-check", name] if name is not None else ["--run-gate"])
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
@@ -333,6 +337,25 @@ async def workspace_task_status(task_id: str) -> dict[str, Any]:
     return summary
 
 
+@server.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldHint=False))
+async def export_patch(task_id: str) -> dict[str, Any]:
+    """Save an exact-byte Git patch in the task's session folder and return its path and hashes.
+    Applies to tasks created with exact baseline capture. Does not edit the workspace."""
+    from . import agent, patch_export
+    try:
+        workspace, sessions, checkpoint = task_files(task_id)
+        if not checkpoint.is_file():
+            return {"status": "unknown_task"}
+        if busy := running_job(sessions / task_id):
+            return {"status": "task_busy", "running_job_id": busy.get("job_id")}
+        def run():
+            with agent.checkpoint_lock(checkpoint):
+                return patch_export.export(workspace, checkpoint)
+        return await anyio.to_thread.run_sync(run)
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        return {"status": "patch_export_failed", "error": str(error)}
+
+
 def prepare_folder():
     """Where project_prepare jobs are recorded (the parent folder may not exist yet)."""
     folder=Path(os.environ.get("QWEN_PREPARE_JOBS",Path(tempfile.gettempdir())/"qwen-local-harness"/"prepare"))
@@ -342,16 +365,29 @@ def prepare_folder():
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=False))
 async def project_prepare(parent: str, source: str | None = None, base: str | None = None,
-                          name: str | None = None, wait_seconds: int = 200) -> dict[str, Any]:
+                          name: str | None = None, wait_seconds: int = 200,
+                          include_working_changes: bool = False,
+                          untracked_paths: list[str] | None = None) -> dict[str, Any]:
     """Prepare a project folder for delegation. First call (new, empty parent; source is a local
     repository path, base a branch or tag, name a-z0-9-): clones into parent/repo, creates the branch
     qwen/<name>-<date>, writes qwen-project.draft.toml and returns needs_operator_config; a person then
     saves qwen-project.toml. Second call (same parent): checks the settings, the clone and the fixed
     tests (the baseline must pass) and returns ready with prepared.json. The source is never written.
+    include_working_changes snapshots tracked staged and unstaged changes from the source's current HEAD
+    into a new commit in the clone. Untracked files are included only when explicitly listed in
+    untracked_paths; ignored files and unsupported file types cannot be included. Source is never changed.
     Waits up to wait_seconds (0-230); otherwise returns a job_id for job_status."""
     if not 0<=wait_seconds<=MAX_WAIT:
         return {"status":"invalid_wait_seconds","max":MAX_WAIT}
     argv=["--parent",parent,"--actor","claude"]
+    if include_working_changes:
+        argv.append("--include-working-changes")
+    if untracked_paths is not None:
+        if not isinstance(untracked_paths, list) or len(untracked_paths) > 64 or any(
+                not isinstance(path, str) or not path or len(path) > 400 for path in untracked_paths):
+            return {"status":"invalid_untracked_paths"}
+        for path in untracked_paths:
+            argv.extend(("--untracked-path", path))
     for flag,value in (("--source",source),("--base",base),("--name",name)):
         if value is not None:
             argv+=[flag,value]

@@ -29,7 +29,7 @@ import tomllib
 from pathlib import Path
 
 from . import autogate, procs, project, scope
-from .workspace import atomic_write, digest
+from .workspace import Files, atomic_write, digest
 
 SCHEMA = 1
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{0,39}")
@@ -44,9 +44,15 @@ LISTED = 40               # test and config files listed in the draft
 GIT_SECONDS = 600
 
 
+def git_env():
+    env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    env.update(GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    return env
+
+
 def git(*args, cwd=None, check=True):
     result = procs.run(["git", *args], cwd=cwd, capture_output=True, text=True, timeout=GIT_SECONDS,
-                       stdin=subprocess.DEVNULL, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"})
+                       stdin=subprocess.DEVNULL, env=git_env())
     if check and result.returncode:
         raise RuntimeError(f"git {' '.join(args[:2])} failed: {(result.stderr or result.stdout).strip()[:400]}")
     return result
@@ -181,7 +187,22 @@ def resolve_base(source, base):
     return None
 
 
-def first_call(parent, source, base, name, today=None):
+def working_patch(source, commit):
+    """Capture tracked staged and unstaged changes against the current HEAD, without modifying it."""
+    if git("rev-parse", "HEAD", cwd=source).stdout.strip() != commit:
+        raise ValueError("Working changes require base to be the source's current HEAD")
+    result = procs.run(["git", "-c", "core.quotepath=false", "diff", "--binary", "--no-ext-diff",
+                        "--no-textconv", "HEAD", "--"], cwd=source, capture_output=True,
+                       timeout=GIT_SECONDS, stdin=subprocess.DEVNULL, check=False,
+                       env=git_env())
+    if result.returncode:
+        raise RuntimeError("Could not capture source working changes")
+    if len(result.stdout) > 8_000_000:
+        raise ValueError("Working changes exceed the 8 MB patch limit")
+    return result.stdout
+
+
+def first_call(parent, source, base, name, today=None, include_working_changes=False, untracked_paths=None):
     """Clone, branch and draft. Refuses anything that could touch a repository the person did not name."""
     if not NAME.fullmatch(name or ""):
         return {"status": "invalid_request", "error": "name must be 1 to 40 of a-z, 0-9 and -, starting with a letter or digit"}
@@ -203,6 +224,22 @@ def first_call(parent, source, base, name, today=None):
     commit = resolve_base(source, base)
     if not commit:
         return {"status": "unknown_base", "base": base}
+    patch = working_patch(source, commit) if include_working_changes else b""
+    untracked_paths = untracked_paths or []
+    if untracked_paths and (not include_working_changes or len(untracked_paths) > 64 or
+                            len(set(untracked_paths)) != len(untracked_paths)):
+        raise ValueError("Specify at most 64 distinct untracked files with include_working_changes")
+    extra = {}
+    if untracked_paths:
+        listing = procs.run(["git", "ls-files", "--others", "--exclude-standard", "-z"], cwd=source,
+                            capture_output=True, timeout=GIT_SECONDS, check=True, env=git_env()).stdout.decode("utf-8").split("\0")
+        source_files = Files(source)
+        for relative in untracked_paths:
+            if not isinstance(relative, str) or relative not in listing:
+                raise ValueError("Only explicitly named, non-ignored untracked files can be included")
+            extra[relative] = source_files.read_bytes(source_files.path(relative))
+        if sum(map(len, extra.values())) + len(patch) > 8_000_000:
+            raise ValueError("Working changes exceed the 8 MB snapshot limit")
     branch = f"{BRANCH_PREFIX}{name}-{(today or time.strftime('%Y%m%d'))}"
     if branch in (*RESERVED, base) or git("rev-parse", "--verify", "--quiet", "refs/heads/" + branch,
                                           cwd=source, check=False).returncode == 0:
@@ -210,13 +247,44 @@ def first_call(parent, source, base, name, today=None):
     parent.mkdir(parents=True, exist_ok=True)
     git("clone", "--quiet", "--no-hardlinks", "--no-checkout", str(source), str(paths["repo"]))
     git("switch", "--quiet", "-c", branch, commit, cwd=paths["repo"])
+    snapshot = None
+    if include_working_changes:
+        if working_patch(source, commit) != patch:
+            raise ValueError("Source working changes changed during capture; discard this new parent and retry")
+        for relative, data in extra.items():
+            if source_files.read_bytes(source_files.path(relative)) != data:
+                raise ValueError("An untracked file changed during capture; discard this new parent and retry")
+            target = Files(paths["repo"]).path(relative)
+            if target.exists():
+                raise ValueError("Untracked path already exists in the clone")
+            target.parent.mkdir(parents=True, exist_ok=True)
+            atomic_write(target, data)
+        if patch:
+            for operation in (("--check",), ()):
+                result = procs.run(["git", "apply", *operation, "--binary", "-"], cwd=paths["repo"], input=patch,
+                                   capture_output=True, timeout=GIT_SECONDS, check=False, env=git_env())
+                if result.returncode:
+                    raise RuntimeError("Could not apply captured changes to the new clone: " +
+                                       result.stderr.decode(errors="replace")[:400])
+        if patch or extra:
+            git("add", "-A", cwd=paths["repo"])
+            if extra:
+                git("add", "-f", "--", *extra, cwd=paths["repo"])
+            git("-c", "user.name=Qwen Local", "-c", "user.email=qwen-local@localhost", "-c", "commit.gpgsign=false",
+                "-c", f"core.hooksPath={os.devnull}", "commit", "--quiet", "--no-verify", "-m",
+                "Snapshot source working changes", cwd=paths["repo"])
+        snapshot = {"tracked_changes_sha256": digest(patch), "commit": git("rev-parse", "HEAD", cwd=paths["repo"]).stdout.strip(),
+                    "untracked_included": bool(extra), "untracked_paths": sorted(extra)}
     paths["sessions"].mkdir()
     detected = detect(paths["repo"])
     record = {"schema": SCHEMA, "name": name, "source": str(source), "base": base, "branch": branch,
               "fork_point": commit, "detected": detected, "created_at": time.time()}
+    if snapshot is not None:
+        record["source_snapshot"] = snapshot
     write_json(paths["record"], record)
     atomic_write(paths["draft"], draft_text(record, detected).encode("utf-8"))
     return {"status": "needs_operator_config", "parent": str(parent), "repo": str(paths["repo"]), "branch": branch,
+            "source_snapshot": snapshot,
             "fork_point": commit, "draft": str(paths["draft"]), "detected": detected,
             "next": ["Read and correct the draft (write.paths, gate.command, protected).",
                      "Run gate.command once in repo/ and keep it only if it passes.",
@@ -390,12 +458,15 @@ def remove(parent, reason, actor):
     return {"status": "removed", "parent": str(parent), "reason": reason.strip()}
 
 
-def prepare(parent, source=None, base=None, name=None, runtime_config=None, actor="operator", today=None):
+def prepare(parent, source=None, base=None, name=None, runtime_config=None, actor="operator", today=None,
+            include_working_changes=False, untracked_paths=None):
     parent = Path(parent)
     if not parent.is_absolute():
         return {"status": "invalid_request", "error": "parent must be an absolute path"}
     parent = Path(os.path.abspath(parent))
     if (parent / "prepare.json").is_file():
+        if include_working_changes or untracked_paths:
+            return {"status": "invalid_request", "error": "Working changes require a new, empty project parent"}
         if not (parent / "qwen-project.toml").is_file():
             record = read_json(parent / "prepare.json") or {}
             return {"status": "needs_operator_config", "parent": str(parent), "draft": str(parent / "qwen-project.draft.toml"),
@@ -403,7 +474,7 @@ def prepare(parent, source=None, base=None, name=None, runtime_config=None, acto
         return second_call(parent, runtime_config, actor)
     if source is None or base is None or name is None:
         return {"status": "invalid_request", "error": "source, base and name are required for a new parent"}
-    return first_call(parent, source, base, name, today)
+    return first_call(parent, source, base, name, today, include_working_changes, untracked_paths)
 
 
 def build_parser():
@@ -412,6 +483,8 @@ def build_parser():
     parser.add_argument("--source")
     parser.add_argument("--base")
     parser.add_argument("--name")
+    parser.add_argument("--include-working-changes", action="store_true")
+    parser.add_argument("--untracked-path", action="append")
     parser.add_argument("--runtime-config", default=os.environ.get("QWEN_RUNTIME_CONFIG"))
     parser.add_argument("--actor", choices=("operator", "claude", "console"), default="operator")
     parser.add_argument("--remove", action="store_true", help="People only: delete the prepared parent folder")
@@ -423,7 +496,8 @@ def cli(argv):
     args = build_parser().parse_args(argv)
     if args.remove:
         return remove(Path(os.path.abspath(args.parent)), args.reason, args.actor)
-    return prepare(args.parent, args.source, args.base, args.name, args.runtime_config, args.actor)
+    return prepare(args.parent, args.source, args.base, args.name, args.runtime_config, args.actor,
+                   include_working_changes=args.include_working_changes, untracked_paths=args.untracked_path)
 
 
 if __name__ == "__main__":
