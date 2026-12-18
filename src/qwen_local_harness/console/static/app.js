@@ -327,7 +327,11 @@ async function manage(body, path="/api/manage") {
   if (!response.ok) throw new Error(data.error || "設定を確認してください");
   return data;
 }
-const field = (title, input, tip) => el("div", {}, el("label", {}, title, input), help(tip));
+const caption = (title, tip) => el("span", {class:"caption"}, help(tip), title);
+function field(title, input, tip) {
+  input.id ||= "field-" + crypto.randomUUID();
+  return el("div", {}, caption(el("label", {for:input.id}, title), tip), input);
+}
 const numeric = (label, value, [min,max]) => el("input", {type:"number", "aria-label":label, min,max,step:1,value});
 function integer(input) {
   if (!input.value || !input.reportValidity()) throw new Error(input.getAttribute("aria-label") + " を確認してください");
@@ -348,12 +352,12 @@ function modelEditor(m) {
   const bounds = {};
   const policy = m.policy && el("details",{},el("summary",{},"起動の許可と上書き範囲"),
     el("p",{},"操作画面と管理 API に共通の許可です。両端を空欄にすると、その項目の上書きを禁止します。"),
-    checks.map(c => el("label",{},c,c.value,"　")),help("チェックしたプロファイルを起動候補にします。個別プロジェクトの MCP 権限は別設定です。"),
+    el("div",{class:"choices"},caption("起動を許可","チェックしたプロファイルを起動候補にします。個別プロジェクトの MCP 権限は別設定です。"),checks.map(c => el("label",{},c,c.value,"　"))),
     el("div",{class:"manage"},PARAMS.slice(1).map(([label,key])=>{
       const [a,b]=m.policy.ranges[key] || ["",""];
       const low=numeric(key+" 下限",a,m.limits[key]), high=numeric(key+" 上限",b,m.limits[key]);
       bounds[key]=[low,high];
-      return el("div",{},label,help(hints[key]),el("small",{},key+"　"+m.limits[key].join("〜")),
+      return el("div",{},caption(label,hints[key]),el("small",{},key+"　"+m.limits[key].join("〜")),
         el("label",{},"下限",low),el("label",{},"上限",high));
     })),action("起動ポリシーを保存",out,async()=>{
       const ranges={};
@@ -383,10 +387,10 @@ function modelEditor(m) {
         state.settings=null; await render();
       })),
     el("details",{},el("summary",{},"モデルの追加・再起動制限・ベンチマーク（詳細設定）"),
-      el("p",{},"models",help("gguf はローカルのモデルファイル、hf はリポジトリと量子化名。分割 GGUF は先頭ファイルを指定します。"),
-        " profiles",help("model は登録名です。extra_args は起動時の追加引数です。画像用の mmproj は対応するモデルに合わせます。"),
-        " reconfigure",help("min_interval_seconds は再起動間隔、max_per_hour は毎時の上限、pause_timeout_seconds は一時停止の待ち時間です。"),
-        " benchmark",help("tokens は入力長、runs は測定回数、n_predict は生成するトークン数です。")),
+      el("p",{},caption("models","gguf はローカルのモデルファイル、hf はリポジトリと量子化名。分割 GGUF は先頭ファイルを指定します。"),
+        caption("profiles","model は登録名です。extra_args は起動時の追加引数です。画像用の mmproj は対応するモデルに合わせます。"),
+        caption("reconfigure","min_interval_seconds は再起動間隔、max_per_hour は毎時の上限、pause_timeout_seconds は一時停止の待ち時間です。"),
+        caption("benchmark","tokens は入力長、runs は測定回数、n_predict は生成するトークン数です。")),
       advanced,action("詳細設定を保存",out,async()=>{
         if(!confirm("モデル・プロファイル・再起動制限・測定設定を置き換えます。実行中のモデルは再起動しません。"))return;
         await manage({action:"advanced",content:advanced.value,revision:m.runtime_revision}); state.settings=null; await render();
@@ -452,16 +456,16 @@ views.projects = async () => {
   const editor=x?.config_content!==undefined && el("textarea",{rows:18,"aria-label":x.name+" のプロジェクト設定",class:"wide"},x.config_content);
   const detail=x?card(x.name,
     el("p",{class:"bad"},[x.error,x.config_error,...(x.issues||[])].filter(Boolean).join("　")),
-    kv([["形式",el("span",{},labels[x.layout],help("共通登録簿は作業先から設定を自動選択します。MCP 設定参照は旧 .mcp.json の値、準備済み環境は隔離したコピーを使います。"))],["MCP 設定",x.managed?"共通登録簿（接続時に照合）":"Claude Code "+(x.claude?"あり":"未確認")+" / Codex "+(x.codex?"あり":"未確認")],
+    kv([["形式",caption(labels[x.layout],"共通登録簿は作業先から設定を自動選択します。MCP 設定参照は旧 .mcp.json の値、準備済み環境は隔離したコピーを使います。")],["MCP 設定",x.managed?"共通登録簿（接続時に照合）":"Claude Code "+(x.claude?"あり":"未確認")+" / Codex "+(x.codex?"あり":"未確認")],
       ["作業フォルダー",x.workspace],["プロジェクトの設定",x.config],["書き込み許可",x.write || x.legacy_write_paths || (x.config?"確認できません":"読み取り専用")],
       ["テスト設定",x.gate],["自律",x.autonomy],["起動許可",x.runtime],["タスク",x.tasks],["記録先",x.sessions],["親フォルダー",x.parent],["基準",x.criteria],["サーバー",x.base_url]]),
     editor && el("p",{},"変更は新規タスクに適用されます。開始済みタスクは設定変更で停止します。準備済み環境は再準備が必要です。"),
     editor && el("details",{},el("summary",{},"書き込み許可を編集"),scopeEditor(m,x,index)),
     editor && el("details",{},el("summary",{},"プロジェクト設定を編集"),
-      el("p",{},"autonomy",help("manual は手動確認、auto-until-pr は PR 準備まで、full-auto は自動進行です。自動設定にはテストが必要です。"),
-        " gate",help("command は検証コマンドの配列、timeout_seconds は制限秒数、max_runs は試行上限です。信頼できるコマンドだけを登録します。"),
-        " limits",help("max_steps は最大手数、max_job_minutes と max_task_minutes はジョブとタスクの制限時間です。"),
-        " runtime",help("このプロジェクトの MCP が利用するプロファイルと数値の許可範囲です。操作画面・管理 API の許可とは独立しています。")),editor,
+      el("p",{},caption("autonomy","manual は手動確認、auto-until-pr は PR 準備まで、full-auto は自動進行です。自動設定にはテストが必要です。"),
+        caption("gate","command は検証コマンドの配列、timeout_seconds は制限秒数、max_runs は試行上限です。信頼できるコマンドだけを登録します。"),
+        caption("limits","max_steps は最大手数、max_job_minutes と max_task_minutes はジョブとタスクの制限時間です。"),
+        caption("runtime","このプロジェクトの MCP が利用するプロファイルと数値の許可範囲です。操作画面・管理 API の許可とは独立しています。")),editor,
       action("設定を保存",out,async()=>{await manage({index,config:x.config,revision:x.config_revision,content:editor.value},"/api/project-config");await render();})),
     x.managed && el("details",{},el("summary",{},"この作業先に MCP 接続設定を作成"),
       el("p",{},"端末固有のパスを含むため Git に含めないでください。既存ファイルは上書きしません。"),
@@ -676,7 +680,7 @@ function settingsForm(info, changes, clients) {
         el("small", {}, ok ? (PURPOSE[name] || `batch ${p.batch} / ubatch ${p.ubatch}`) : "ポリシーで未許可"));
     }));
 
-  const makeDiff = () => table([["項目", ([label, key]) => el("span", {}, label, "　", el("code", {}, key), help(hints[key]))],
+  const makeDiff = () => table([["項目", ([label, key]) => caption(el("span",{},label,"　",el("code",{},key)),hints[key])],
     [current ? `現在 / ${info.current.profile}` : "現在（停止中）", ([, key]) => current ? current[key] : "—"],
     [`変更後 / ${st.profile || "—"}`, ([, key]) => el("span", {class: changed(key) ? "changed" : ""}, text(proposal()[key]))]], PARAMS);
 
@@ -701,7 +705,7 @@ function settingsForm(info, changes, clients) {
         banner.replaceWith(notice);
         banner = notice;
       };
-      return el("label", {}, el("span", {}, key), help(hints[key]), input, el("small", {class: "muted"}, `${low}〜${high}`));
+      return el("div", {}, caption(key,hints[key]), input, el("small", {class: "muted"}, `${low}〜${high}`));
     }), action("上書きを消す", out, async () => { st.overrides = {}; redraw("summary"); }))
       : el("p", {class: "muted small"}, "個別の上書きは無効です。下の「起動設定の管理」で項目ごとに下限と上限を設定できます。"));
 
@@ -751,11 +755,11 @@ function settingsForm(info, changes, clients) {
     el("h1", {}, "モデル設定"),
     el("p", {class: "muted"}, "適用中　", current ? [String(current.model), "　/　", info.current.profile, "　·　", kilo(current.ctx)] : "なし（停止中）",
       "　　GPU 使用者　", info.owner || "不明"),
-    cards, el("h2", {}, "起動設定の変更点",help("容量は入力と回答の合計です。短文は16K、複数資料は64K、さらに長い文章は128Kが目安です。")), diff, editor, banner,
+    cards, el("h2", {}, caption("起動設定の変更点","容量は入力と回答の合計です。短文は16K、複数資料は64K、さらに長い文章は128Kが目安です。")), diff, editor, banner,
     wait ? el("p", {class: "warn"}, `再起動の上限（${rate.min_interval_seconds} 秒間隔・1 時間に ${rate.max_per_hour} 回）により、次は ${clock(Date.now() / 1000 + wait)} 以降。直近 1 時間 ${rate.recent_hour} 回。`)
       : el("p", {class: "muted small"}, `再起動の上限　${rate.min_interval_seconds} 秒間隔・1 時間に ${rate.max_per_hour} 回（直近 ${rate.recent_hour} 回）`),
-    timing, help("空き次第は処理の終了を待ちます。区切りで止めた開発タスクは手動で再開します。期限を過ぎた予約は実行しません。"),
-    reason,help("起動・停止・変更の理由を履歴に記録します。認証情報は入力しないでください。"),
+    el("div",{class:"setting-line"},caption("変更の時機","空き次第は処理の終了を待ちます。区切りで止めた開発タスクは手動で再開します。期限を過ぎた予約は実行しません。"),timing),
+    el("div",{class:"setting-line"},caption("変更理由","起動・停止・変更の理由を履歴に記録します。認証情報は入力しないでください。"),reason),
     el("div", {class: "toolbar"}, action(info.running ? "変更内容を確認" : "起動内容を確認", out, () => ask("apply"), {class: "primary", disabled: !allowed.length || undefined}),
       el("details", {class: "inline"}, el("summary", {}, "停止"), el("p", {class: "small"}, "モデルを停止します。実行中の開発は失敗する場合があります。"),
         action("停止を確認", out, () => ask("stop")))),
@@ -945,11 +949,21 @@ function attachImage(target, input) {
   file.onchange=()=>{load(file.files[0]);file.value="";};
   input.onpaste=e=>{const f=e.clipboardData.files[0];if(f?.type.startsWith("image/")){e.preventDefault();load(f);}};
   update();
-  return el("div",{class:"attach-bar",id:"attachment"}, file,pick,note,
-    help("画像を選択するか入力欄に貼り付けます。画像付きの質問ではツールを無効にします。画像は履歴に保存しません。回答の文字は会話に残ります。"));
+  return el("div",{class:"attach-bar",id:"attachment"}, file,caption(pick,"画像を選択するか入力欄に貼り付けます。画像付きの質問ではツールを無効にします。画像は履歴に保存しません。回答の文字は会話に残ります。"),note);
 }
 function help(label) {
-  return el("button",{type:"button",class:"help","aria-label":label},"?",el("span",{role:"tooltip"},label));
+  const tip = el("span",{role:"tooltip"},label);
+  const button = el("button",{type:"button",class:"help","aria-label":label},"?",tip);
+  function position() {
+    const box = button.getBoundingClientRect();
+    const left = Math.max(10, Math.min(box.left, innerWidth - tip.offsetWidth - 12));
+    const above = box.top - tip.offsetHeight - 8;
+    tip.style.left = left + "px";
+    tip.style.top = (above >= 10 ? above : box.bottom + 8) + "px";
+  }
+  button.onmouseenter = button.onfocus = position;
+  button.onkeydown = event => { if (event.key === "Escape") button.blur(); };
+  return button;
 }
 
 async function generate(count, retry=false) {
@@ -1229,16 +1243,15 @@ function genPanel() {
   function choice(key, label, options, tip) {
     const input = select(label, options, s[key]);
     input.onchange = () => { s[key] = input.value; saveChat().catch(e => {chatError = e.message; refreshChat();}); };
-    return el("span", {}, label, help(tip), input);
+    return field(label,input,tip);
   }
-  const num = (key, label, attrs) => el("label", {}, label, " ", el("input", {type: "number", value: s[key], "aria-label": label, ...attrs,
-    onchange: (e) => { const v = Number(e.target.value); if (v >= attrs.min && v <= attrs.max) { s[key] = v; saveChat().catch(() => {}); } else e.target.value = s[key]; }}));
+  const num = (key, label, attrs, tip) => field(label, el("input", {type: "number", value: s[key], "aria-label": label, ...attrs,
+    onchange: (e) => { const v = Number(e.target.value); if (v >= attrs.min && v <= attrs.max) { s[key] = v; saveChat().catch(() => {}); } else e.target.value = s[key]; }}),tip);
   return el("details", {class: "gen", open: state.genOpen || undefined, ontoggle: (e) => { state.genOpen = e.target.open; }}, el("summary", {}, `生成設定　temperature ${s.temperature} · 最大 ${s.max_tokens} トークン`),
-    el("div", {class: "toolbar"}, choice("language","回答言語",[["auto","自動"],["ja","日本語優先"],["en","英語優先"]],"次の回答から優先します。翻訳やコードの言語は指定できます。自動は言語指示を加えません。"),
+    el("div", {class: "manage"}, choice("language","回答言語",[["auto","自動"],["ja","日本語優先"],["en","英語優先"]],"次の回答から優先します。翻訳やコードの言語は指定できます。自動は言語指示を加えません。"),
       choice("style","回答スタイル",[["standard","標準"],["short","簡潔"],["detail","丁寧に解説"]],"回答の長さや説明の詳しさの目安です。構成は固定しません。"),
-      help("temperature は語の選び方の幅です。低いほど安定し、高いほど多様になります。最大出力は回答の長さの上限で、文字数とは異なります。"),
-      num("temperature", "temperature", {min: 0, max: 2, step: 0.1}),
-      num("max_tokens", "1 回の最大出力（トークン）", {min: 64, max: 4096, step: 64})),
+      num("temperature", "temperature", {min: 0, max: 2, step: 0.1},"低いほど語の選び方が安定し、高いほど多様になります。"),
+      num("max_tokens", "1 回の最大出力（トークン）", {min: 64, max: 4096, step: 64},"回答の長さの上限です。トークン数と文字数は異なります。")),
     el("label", {class: "block"}, "システムプロンプト（この会話だけ）",
       el("textarea", {rows: 3, "aria-label": "システムプロンプト", oninput: (e) => { s.system = e.target.value; },
         onchange: () => saveChat().catch(() => {})}, s.system)));

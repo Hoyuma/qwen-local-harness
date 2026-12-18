@@ -92,6 +92,17 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         page.set_viewport_size({"width": 1200, "height": 850})
         page.get_by_text("モデル設定", exact=True).click()
         page.get_by_text("起動の許可と上書き範囲", exact=True).click()
+        icons = page.locator(".settings table .help")
+        assert len({round(icon.bounding_box()["x"]) for icon in icons.all()}) == 1
+        page.set_viewport_size({"width": 390, "height": 800})
+        last_help = page.locator(".manage .help:visible").last
+        last_help.hover()
+        tip = last_help.get_by_role("tooltip").bounding_box()
+        assert tip["x"] >= 0 and tip["x"] + tip["width"] <= 390
+        assert tip["y"] >= 0 and tip["y"] + tip["height"] <= 800
+        page.set_viewport_size({"width": 1200, "height": 850})
+        if output:
+            page.locator(".settings table").first.screenshot(path=Path(output) / "model-help.png")
         page.get_by_label("batch 下限", exact=True).fill("128")
         page.get_by_text("起動ポリシーを保存", exact=True).click()
         page.get_by_text("起動の許可と上書き範囲", exact=True).locator("..").locator("input[aria-label='batch 下限'][value='128']").wait_for(state="attached")
