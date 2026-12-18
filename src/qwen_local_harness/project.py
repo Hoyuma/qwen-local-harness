@@ -1,5 +1,4 @@
 """Operator-written project settings (qwen-project.toml) for the automatic gate."""
-import fnmatch
 import re
 import tomllib
 from pathlib import Path
@@ -18,9 +17,10 @@ MAX_GATE_SECONDS = 3600  # Gate runs are background jobs, so they are no longer 
 
 
 def _strings(value, name, low, high):
-    if (not isinstance(value, list) or not low <= len(value) <= high
+    if (not isinstance(value, list) or len(value) < low or (high is not None and len(value) > high)
             or not all(isinstance(item, str) and item.strip() and len(item) <= 400 for item in value)):
-        raise ValueError(f"{name} must list {low} to {high} nonempty strings")
+        size = f"{low} to {high}" if high is not None else f"at least {low}"
+        raise ValueError(f"{name} must list {size} nonempty strings")
     return value
 
 
@@ -65,13 +65,13 @@ def load(path, workspace):
                                                                   scope.MAX_PATTERNS)]
     if len(set(patterns)) != len(patterns):
         raise ValueError("write.patterns must be distinct")
-    # With patterns, write.paths may be empty; without them it names 1 to 64 files.
-    paths = _strings(write.get("paths", [] if patterns else None), "write.paths", 0 if patterns else 1, 64)
+    # The operator inventory can be larger than any one task.
+    paths = _strings(write.get("paths", [] if patterns else None), "write.paths", 0 if patterns else 1, None)
     pattern_limit = _integer(write, "max_pattern_files", 1, scope.MAX_PATTERN_FILES, scope.PATTERN_FILES)
     if len({item.casefold() for item in paths}) != len(paths):
         raise ValueError("write.paths must be distinct")
     protected = _strings(gate.get("protected", []), "gate.protected", 0, 64)
-    clash = [item for item in paths if any(fnmatch.fnmatchcase(item, pattern) for pattern in protected)]
+    clash = [item for item in paths if scope.is_protected(item, protected)]
     if clash:
         raise ValueError("Writable paths cannot be protected: " + ", ".join(clash))
     settings = {

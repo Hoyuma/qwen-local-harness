@@ -14,7 +14,7 @@ from typing import Any
 
 import anyio
 from mcp.types import ToolAnnotations
-from . import jobs, project, runtime, tasks, registry
+from . import jobs, project, runtime, tasks, registry, scope
 from . import project_prepare as preparation
 from .tasks import checkpoint_summary, last_action, progress, running_job  # noqa: F401 (moved)
 from .qwen_mcp import server
@@ -65,6 +65,7 @@ async def project_context() -> dict[str, Any]:
         config = os.getenv("QWEN_PROJECT_CONFIG")
         policy = project.load(config, workspace) if config else {}
         return {"workspace": str(workspace), "config": config, "sha256": policy.get("sha256"),
+                "write_limit": policy.get("pattern_limit", 64),
                 "managed": bool(os.getenv("QWEN_PROJECT_REGISTRY")),
                 "autonomy": policy.get("autonomy"),
                 "public_search": os.getenv("QWEN_AGENT_PUBLIC_SEARCH") == "1",
@@ -213,6 +214,8 @@ async def execute(task_id, workspace, sessions, steps, wait_seconds, task=None, 
         extra.update(client=client_name(), title=title)
     try:
         job,path=jobs.start(run_dir,kind,argv,uses_model=operation is None,extra=extra)
+    except scope.ScopeLimit as error:
+        return error.response()
     except (OSError, ValueError) as error:
         return {"status":"invalid_job_inputs","error":str(error)}
     return await wait(path,wait_seconds)
@@ -224,21 +227,31 @@ async def run_workspace_task(task: str, steps: int = 3, wait_seconds: int = 200,
     """Set review_parent to codex or claude for staged approval on automatic projects. Start Qwen on the operator-selected workspace. May create or edit text files.
     Provide a short Japanese title (1-80 characters) for the console. Queued jobs report job_status queued,
     poll job_status instead of resubmitting, or use task_stop to cancel.
-    Optional write_paths narrows the task to specific files within the operator's configured scope.
+    write_paths narrows the operator scope to exact existing or new files. If write_scope_too_large,
+    retry with at most limit paths. Never omit write_paths to bypass a refusal.
     Waits up to wait_seconds (0-230); if still running, returns status running with a job_id
     to pass to job_status."""
     if title is not None and (not title.strip() or len(title)>80 or len(title.splitlines())!=1):
         return {"status":"invalid_title"}
     if not task.strip() or len(task)>12000:
         return {"status":"invalid_task"}
-    if write_paths is not None and (not isinstance(write_paths, list) or not 1 <= len(write_paths) <= 64
+    if write_paths is not None and (not isinstance(write_paths, list) or not write_paths
             or any(not isinstance(path, str) or not path for path in write_paths)
-            or len(set(write_paths)) != len(write_paths)):
+            or len({path.casefold() for path in write_paths}) != len(write_paths)):
         return {"status":"invalid_write_paths"}
     try:
         workspace,sessions=settings()
     except (OSError,ValueError,KeyError):
         return {"status":"workspace_not_configured"}
+    try:
+        if config := os.getenv("QWEN_PROJECT_CONFIG"):
+            scope.task_settings(Files(workspace), project.load(config, workspace), write_paths)
+        elif write_paths and len(write_paths) > 64:
+            raise scope.ScopeLimit(len(write_paths), 64)
+    except scope.ScopeLimit as error:
+        return error.response()
+    except (OSError, ValueError) as error:
+        return {"status":"write_scope_denied", "error":str(error)}
     return await execute(str(uuid.uuid4()),workspace,sessions,steps,wait_seconds,task,review_parent=review_parent,
                          write_paths=write_paths,title=title)
 

@@ -339,12 +339,15 @@ def input_stamp(argv):
     if config:
         policy = project.load(config, files.root)
         data["policy"] = [policy["path"], policy["sha256"], policy.get("instructions", {}).get("sha256")]
-        paths = args.requested_write_path or saved.get("write_paths", policy["write_paths"])
+        if args.requested_write_path is not None:
+            policy = scope.task_settings(files, policy, args.requested_write_path)
+        paths = saved.get("write_paths", policy["write_paths"])
         patterns = [] if args.requested_write_path else (
             saved.get("write_patterns", []) if args.resume else policy["write_patterns"])
         matched = scope.pattern_files(files.root, patterns, policy["protected"])
-        if len(matched) > policy["pattern_limit"]:
-            raise ValueError("Too many writable files")
+        count = len(set(paths).union(matched)) if not args.resume or saved.get("total_budget") else len(matched)
+        if count > policy["pattern_limit"]:
+            raise scope.ScopeLimit(count, policy["pattern_limit"])
         paths = paths + matched
     data["files"] = {}
     for name in set(paths + (args.behavior_path or [])):

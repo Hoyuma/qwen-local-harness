@@ -6,15 +6,22 @@ from . import scope
 from .workspace import digest
 
 
-def configure(files, paths, attempts, patterns=None, protected=None):
+def configure(files, paths, attempts, patterns=None, protected=None, *, project_task=False):
     """The snapshot that tests and reviews are bound to: the listed paths, plus (with write
     patterns) every file that matches them when the snapshot is taken, so a file created or
     removed through a pattern changes the snapshot and needs a new test and review."""
     paths=[paths] if isinstance(paths,str) else paths
-    if not (0 if patterns else 1)<=len(paths)<=64 or len({path.casefold() for path in paths})!=len(paths):
-        raise ValueError("Supply 1 to 64 distinct behavior paths")
+    maximum = scope.MAX_PATTERN_FILES if project_task else 64
+    if not (0 if patterns else 1)<=len(paths)<=maximum or len({path.casefold() for path in paths})!=len(paths):
+        raise ValueError(f"Supply 1 to {maximum} distinct behavior paths")
     gate={"limit":attempts,"pending":None,"results":[]}
-    if len(paths)==1 and not patterns:
+    # For a declared new path, absence is different from an empty file. Once a task
+    # starts, keep this manifest format even after file creation and across resumes.
+    if project_task:
+        missing = sorted(path for path in paths if not files.path(path).exists())
+        if missing:
+            gate["new_paths"] = missing
+    if len(paths)==1 and not patterns and "new_paths" not in gate:
         gate["path"]=paths[0]
     else:
         gate["paths"]=sorted(paths)
@@ -35,7 +42,11 @@ def manifest(files, gate):
     paths=list(gate["paths"])
     if gate.get("patterns"):
         paths+=[path for path in scope.pattern_files(files.root,gate["patterns"],gate["protected"]) if path not in paths]
-    return {path:digest(files.read_bytes(files.path(path))) for path in paths}
+    entries = {}
+    for path in paths:
+        target = files.path(path)
+        entries[path] = None if path in gate.get("new_paths", ()) and not target.exists() else digest(files.read_bytes(target))
+    return entries
 
 
 def manifest_digest(entries):

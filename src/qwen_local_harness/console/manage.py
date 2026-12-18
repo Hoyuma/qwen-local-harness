@@ -122,9 +122,9 @@ def preview(workspace, content):
         files.path(path)
     patterns = [scope.check_pattern(p) for p in write.get("patterns", [])]
     matched = scope.pattern_files(workspace, patterns, doc.get("gate", {}).get("protected", []))
-    if len(matched) > write.get("max_pattern_files", scope.PATTERN_FILES):
-        raise ValueError("パターンに一致するファイルが上限を超えています")
-    return dict(content=content, paths=sorted(set(matched + write.get("paths", []))))
+    paths = sorted(set(matched + write.get("paths", [])))
+    return dict(content=content, paths=paths[:500], total=len(paths),
+                write_limit=write.get("max_pattern_files", scope.PATTERN_FILES))
 
 
 def project_fields(content, changes):

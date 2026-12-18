@@ -156,6 +156,11 @@ class PrepareTests(unittest.TestCase):
         rebuilt = prep.prepare(str(self.parent))
         self.assertEqual((rebuilt["status"], rebuilt["replaced"]), ("ready", "config_changed"))
 
+    def test_broad_permissions_can_be_prepared_before_task_selection(self):
+        self.first()
+        self.config(paths='["src/new.py"]\npatterns = ["src/**/*.py", "*.md"]\nmax_pattern_files = 1')
+        self.assertEqual(prep.prepare(str(self.parent))["status"], "ready")
+
     def test_second_call_refusals(self):
         self.first()
         repo = self.parent / "repo"
