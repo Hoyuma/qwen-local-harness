@@ -127,6 +127,30 @@ def preview(workspace, content):
     return dict(content=content, paths=sorted(set(matched + write.get("paths", []))))
 
 
+def project_fields(content, changes):
+    """Change only form fields. Preserve comments, write scope, named checks and clone metadata."""
+    keys = {"limits": {"max_steps", "max_task_minutes", "max_job_minutes", "no_progress_steps",
+                       "self_test_runs", "self_test_timeout_seconds"},
+            "agent": {"mode", "think_steps", "instructions_file"},
+            "review": {"max_rejects"}, "runtime": {"allowed_profiles", "ranges"},
+            "gate": {"command", "result", "timeout_seconds", "max_runs"}}
+    doc = tomlkit.parse(content)
+    for section, values in changes.items():
+        if section == "autonomy":
+            doc[section] = values
+            continue
+        if section not in keys or not isinstance(values, dict) or set(values) - keys[section]:
+            raise ValueError("編集できない項目です")
+        if section not in doc:
+            doc[section] = {}
+        for key, value in values.items():
+            if value is None and key in ("instructions_file", "command"):
+                doc[section].pop(key, None)
+            else:
+                doc[section][key] = value
+    return tomlkit.dumps(doc)
+
+
 def change(console, body):
     action = body["action"]
     if action in ("profile", "policy", "advanced"):
@@ -138,7 +162,7 @@ def change(console, body):
     if snapshot.get("error") or snapshot["revision"] != rev:
         raise ValueError("登録簿を確認してください")
     rows = snapshot["projects"]
-    if action in ("connect", "preview", "remove") and (
+    if action in ("connect", "preview", "fields", "remove") and (
             type(body["index"]) is not int or not 0 <= body["index"] < len(rows)):
         raise ValueError("登録先を確認してください")
     if action == "connect":
@@ -161,10 +185,12 @@ def change(console, body):
         except FileExistsError:
             raise ValueError("既存の設定は上書きしません。下の接続設定と照合してください") from None
         return {"saved": True}
-    if action == "preview":
+    if action in ("preview", "fields"):
         row = rows[body["index"]]
         if row["config_revision"] != body["revision"] or row["config"] != body["config"]:
             raise ValueError("設定が変更されました")
+        if action == "fields":
+            return {"content": project_fields(row["config_content"], body["changes"])}
         config = tomlkit.parse(row["config_content"])
         if set(body["values"]) != {"paths", "patterns", "max_pattern_files"}:
             raise ValueError("書き込み設定を確認してください")

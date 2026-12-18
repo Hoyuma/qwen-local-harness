@@ -30,7 +30,7 @@ from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from .. import tasks, project
+from .. import tasks, project, jobs, runtime
 from ..workspace import atomic_write
 from . import data, manage
 
@@ -200,6 +200,37 @@ async def heartbeat(request):
     return JSONResponse({"ok": True, "idle_seconds": request.app.state.console.idle_seconds})
 
 
+def inference_source(console, cfg, server, running):
+    """Identify a request, never infer the caller solely from GPU ownership or a queued job."""
+    holder = jobs.live_holder(jobs.model_lock_path(server["base_url"]))
+    service = getattr(console, "service", None)
+    if holder:
+        if holder.get("job_id") == "step":
+            for row in running:
+                if row["task_id"] == holder.get("task_id"):
+                    return "開発 · " + row["project"] + " / " + (row.get("title") or row["task_id"][:8])
+        if service and holder.get("job_id") == "inference" and holder["pid"] == os.getpid():
+            with service.lock:
+                uid = service.active
+                if uid == "console":
+                    return "チャット"
+                clients = service.sql("SELECT name FROM clients WHERE id=?", uid)
+                if clients:
+                    return "API · " + clients[0]["name"]
+        return "不明"
+    if server.get("gpu_owner") not in (None, "harness"):
+        return "不明"
+    if server["status"] == "stopped":
+        return "モデル停止中"
+    try:
+        slots = runtime.http(cfg or console.sources.probe(), "/slots", timeout=0.6)
+        if isinstance(slots, list) and slots and all(isinstance(s, dict) and s.get("is_processing") is False for s in slots):
+            return "待機中"
+    except (ValueError, OSError):
+        pass
+    return "不明"
+
+
 def overview(console):
     sources = console.sources
     cfg, error = sources.config()
@@ -210,6 +241,7 @@ def overview(console):
     running = [{key: row.get(key) for key in ("project", "title", "task_id", "status", "steps", "tier", "running_job")}
                for row in rows if row.get("running_job")]
     return data.clip({
+        "inference_source": inference_source(console, cfg, server, running),
         "time": console.clock(), "server": server,
         "config": {"path": str(sources.runtime_config) if sources.runtime_config else None, "error": error,
                    "loaded": bool(cfg), "example": "examples/qwen-runtime.example.toml"},
@@ -239,7 +271,7 @@ def api_server(request):
 
 def api_tasks(request):
     sources = request.app.state.console.sources
-    return JSONResponse(data.clip({"tasks": sources.tasks(sources.projects())}))
+    return JSONResponse({"tasks": sources.tasks(sources.projects())})
 
 
 def located(request):

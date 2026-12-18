@@ -107,12 +107,20 @@ async def wait(path, seconds):
         job=jobs.refresh(path)
         if job is None:
             return {"status":"unknown_job"}
-        if job["status"] not in ("starting","running") or time.monotonic()>=deadline:
+        if job["status"] not in jobs.ACTIVE or time.monotonic()>=deadline:
             return view(job)
         await anyio.sleep(min(0.25,max(deadline-time.monotonic(),0)))
 
 
-async def execute(task_id, workspace, sessions, steps, wait_seconds, task=None, finalize=False, operation=None, review_parent=None, write_paths=None):
+def client_name():
+    """MCP self-identification is display metadata only, never authority for review."""
+    try:
+        return server.get_context().session.client_params.clientInfo.name[:100]
+    except (LookupError, AttributeError, ValueError, RuntimeError):
+        return "MCP"
+
+
+async def execute(task_id, workspace, sessions, steps, wait_seconds, task=None, finalize=False, operation=None, review_parent=None, write_paths=None, title=None):
     if operation is None and not 1<=steps<=40:
         return {"status":"invalid_step_budget"}
     if not 0<=wait_seconds<=MAX_WAIT:
@@ -196,18 +204,27 @@ async def execute(task_id, workspace, sessions, steps, wait_seconds, task=None, 
                 argv+=["--behavior-path",os.environ["QWEN_AGENT_BEHAVIOR_PATH"]]
     kind="gate" if operation and operation[0] in ("--run-gate", "--named-check") else "review" if operation else (
         "finalize" if finalize else "start" if task is not None else "resume")
-    job,path=jobs.start(run_dir,kind,argv,uses_model=operation is None,
-                        extra={"checkpoint":str(state),"steps":steps,"steps_at_start":steps_at_start})
+    extra={"checkpoint":str(state),"steps":steps,"steps_at_start":steps_at_start}
+    if task is not None:
+        extra.update(client=client_name(), title=title)
+    try:
+        job,path=jobs.start(run_dir,kind,argv,uses_model=operation is None,extra=extra)
+    except (OSError, ValueError) as error:
+        return {"status":"invalid_job_inputs","error":str(error)}
     return await wait(path,wait_seconds)
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=True))
 async def run_workspace_task(task: str, steps: int = 3, wait_seconds: int = 200, review_parent: str | None = None,
-                             write_paths: list[str] | None = None) -> dict[str, Any]:
+                             write_paths: list[str] | None = None, title: str | None = None) -> dict[str, Any]:
     """Set review_parent to codex or claude for staged approval on automatic projects. Start Qwen on the operator-selected workspace. May create or edit text files.
+    Provide a short Japanese title (1-80 characters) for the console. Queued jobs report job_status queued,
+    poll job_status instead of resubmitting, or use task_stop to cancel.
     Optional write_paths narrows the task to specific files within the operator's configured scope.
     Waits up to wait_seconds (0-230); if still running, returns status running with a job_id
     to pass to job_status."""
+    if title is not None and (not title.strip() or len(title)>80 or len(title.splitlines())!=1):
+        return {"status":"invalid_title"}
     if not task.strip() or len(task)>12000:
         return {"status":"invalid_task"}
     if write_paths is not None and (not isinstance(write_paths, list) or not 1 <= len(write_paths) <= 64
@@ -219,7 +236,7 @@ async def run_workspace_task(task: str, steps: int = 3, wait_seconds: int = 200,
     except (OSError,ValueError,KeyError):
         return {"status":"workspace_not_configured"}
     return await execute(str(uuid.uuid4()),workspace,sessions,steps,wait_seconds,task,review_parent=review_parent,
-                         write_paths=write_paths)
+                         write_paths=write_paths,title=title)
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=False,destructiveHint=False,openWorldHint=True))
@@ -325,7 +342,7 @@ async def task_stop(task_id: str, reason: str, mode: str = "checkpoint") -> dict
         if mode not in tasks.STOP_MODES or not reason.strip() or len(reason)>600:
             return {"status":"invalid_stop_request"}
         return {"status":"invalid_task_id_or_workspace"}
-    return tasks.stop_task(sessions,task_id,mode,reason,"claude")
+    return tasks.stop_task(sessions,task_id,mode,reason,"mcp")
 
 
 @server.tool(annotations=ToolAnnotations(readOnlyHint=True,destructiveHint=False,openWorldHint=False))
@@ -333,6 +350,8 @@ async def workspace_task_status(task_id: str) -> dict[str, Any]:
     """Read the last saved checkpoint without running Qwen. A saved verdict can become stale after edits."""
     try:
         _,sessions,state=task_files(task_id)
+        if not state.exists() and (busy:=running_job(state.parent)):
+            return {"status":"running", "task_id":task_id, "running_job_id":busy["job_id"]}
         summary=checkpoint_summary(state,task_id)
         saved=json.loads(state.read_bytes())
         if "flow" in saved:

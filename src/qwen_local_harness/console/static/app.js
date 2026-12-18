@@ -90,8 +90,10 @@ function band(status) {
   } else if (status.lifecycle === "starting") $("band-server").textContent = "起動中…";
   else if (status.lifecycle === "start_failed") $("band-server").textContent = "起動失敗 · モデル設定を確認";
   $("band-server").className = "pill " + (up ? "ok" : "bad");
-  $("band-owner").textContent = `GPU の使用者：${server.gpu_owner || "（不明）"}`;
-  $("band-jobs").textContent = `実行中のジョブ：${status.running.length}`;
+  $("band-owner").textContent = `GPU 利用元：${status.inference_source || "不明"}`;
+  $("band-owner").title = "モデルへのリクエストを表示。外部アプリなど識別できない利用は不明です。GPU 割当先　" + (server.gpu_owner || "不明");
+  const queued = status.running.filter(t=>t.running_job.status==="queued").length;
+  $("band-jobs").textContent = `実行中 ${status.running.length-queued} 件 · 待機 ${queued} 件`;
   $("band-jobs").className = "pill" + (status.running.length ? " warn" : "");
   $("band-attention").textContent = `注意：${status.attention.length}`;
   $("band-attention").className = "pill" + (status.attention.length ? " bad" : " ok");
@@ -178,25 +180,48 @@ views.server = async () => {
   return [...top, ...await views.system(), ...blocks];
 };
 
-const stage = t => t.running_job ? "実行中" : t.review_stage ?
+const done = t => ["completed","operator_accepted","ready_for_pr"].includes(t.status);
+const queued = t => t.running_job?.status==="queued";
+const stage = t => queued(t) ? "順番待ち · "+t.running_job.queue_position+" 番目" :
+  t.running_job ? "実行中" : t.review_stage ?
   ({plan:"計画",implementation:"実装",result:"結果"})[t.review_stage] + " " + t.review_state : ({
-  stale_approval:"承認後に変更あり",
-  halted:"停止", interrupted_write:"書き込み中断", unavailable_task:"取得不可",
+  stale_approval:"承認後に変更あり", halted:"停止", interrupted_write:"書き込み中断", unavailable_task:"取得不可",
+  cancelled:"取消済み", queue_timeout:"待機時間切れ", queue_inputs_changed:"待機中に変更あり",
+  worker_error:"実行失敗", orphaned:"実行中断", model_busy:"競合で未実行",
   paused:"一時停止", ready_for_pr:"PR 作成可能", completed:"完了", operator_accepted:"採用済み"
-})[t.status] || "未記録";
+})[t.status] || t.status;
 const link = (label, onclick) => el("button", {onclick, type:"button"}, label);
-const titleOf = t => t.title || "目的未記録 · " + t.task_id.slice(0,8);
-const development = rows => table([
-  ["プロジェクト / 依頼", t => el("strong", {}, t.project, "  /  ", titleOf(t))],
-  ["工程", t => tag(stage(t))], ["次の担当", t => t.next_actor || "未記録"], ["次の作業", t => t.plan_next || "未記録"],
-  ["停止理由", t => t.running_job ? null : ({needs_guidance:"指示待ち",step_limit:"ステップ上限"})[t.pause_reason] || t.pause_reason], ["更新", t => when(t.updated_at)]
-], rows, t => openTask(t.task_id));
+const titleOf = t => t.title || t.objective || "目的未記録 · " + t.task_id.slice(0,8);
+const sourceName = c => !c ? "記録なし" : /codex/i.test(c) ? "Codex" : /claude/i.test(c) ? "Claude Code" : c;
+function nextStep(t) {
+  if (queued(t)) return ["ハーネス","空き次第、変更の有無を確認して開始"];
+  if (t.running_job) return [t.running_job.kind==="gate"?"テスト":"Qwen","実行結果を待つ"];
+  if (done(t)) return ["対応不要",t.status==="ready_for_pr"?"PR を作成可能":"作業終了"];
+  if (t.review_stage) return [sourceName(t.next_actor),"差分とレビュー対象の版を確認"];
+  if (t.status==="cancelled") return ["対応不要","実行前にキャンセル"];
+  if (t.job_reason==="queue_inputs_changed") return ["依頼者","対象ファイルと設定を再確認"];
+  const reason = {operator_review_required:"変更をテストして採否を判断",gate_requested:"テストとレビューを実施",
+    repeated_identical_tool_result:"同じ操作が続いたため、依頼内容を見直す",needs_guidance:"追加の指示が必要",
+    stopped_by_request:"停止依頼あり。再開の要否を確認",step_budget:"手数の区切り。続行の要否を確認",
+    time_budget:"制限時間に到達。続行の要否を確認",step_limit:"手数上限。作業内容を確認"};
+  return [t.pause_reason==="operator_review_required"?"操作者":"依頼者",reason[t.pause_reason] || "状態と記録を確認"];
+}
+function development(rows) {
+  const node=table([
+    ["依頼", t => el("div",{},el("small",{},t.project,"　/　依頼元 ",sourceName(t.client)),
+      el("div",{class:"objective"},titleOf(t)))],
+    ["状態", t => tag(stage(t))], ["次の担当・作業", t => el("div",{},el("strong",{},nextStep(t)[0]),el("div",{},nextStep(t)[1]))],
+    ["更新", t => when(t.updated_at)]
+  ], rows, t => openTask(t.task_id));
+  node.className="development";
+  return node;
+}
 
 views.overview = async () => {
   const {attention, counts, running, server} = state.status || await api("/api/status");
   const {tasks} = await api("/api/tasks");
   const queue = state.status?.service ? await control("queue") : null;
-  const active = tasks.filter(t => t.running_job || !["completed","ready_for_pr","operator_accepted"].includes(t.status));
+  const active = tasks.filter(t => t.running_job || (!t.archived && !done(t) && t.status!=="cancelled"));
   return [el("small", {}, "ホーム　 /　 すべてのプロジェクト"),
     el("h1", {}, attention.length ? "あなたの確認が " + attention.length + " 件あります" : "確認事項なし"),
     ...attention.map(n => el("section", {class:"notice"}, tag("要確認"),
@@ -225,10 +250,14 @@ views.tasks = async () => {
   const result = el("div");
   search.oninput = () => {
     state.filter = search.value;
-    result.replaceChildren(development(tasks.filter(t => (t.project + titleOf(t) + t.task_id).includes(state.filter))));
+    result.replaceChildren(development(tasks.filter(t => Boolean(t.archived && !t.running_job)===!!state.archive &&
+      [t.project,titleOf(t),t.objective,t.task_id,sourceName(t.client)].join(" ").toLowerCase().includes(state.filter.toLowerCase()))));
   };
   search.oninput();
-  return [el("h1", {}, "開発"), card("依頼一覧", search, result)];
+  return [el("h1", {}, "開発"), card(state.archive?"アーカイブ":"依頼一覧",
+    el("div",{class:"toolbar"},search,link(state.archive?"依頼一覧に戻る":"アーカイブ（"+tasks.filter(t=>t.archived).length+"）",
+      ()=>{state.archive=!state.archive;render();})),
+    el("p",{class:"muted small"},"依頼を選ぶと全文と履歴を確認できます。担当は状態に応じた目安です。開くだけでは再開しません。"), result)];
 };
 
 function planView(plan) {
@@ -254,7 +283,7 @@ async function taskDetail(taskId) {
   }));
   const stop = mode => async()=>{
     const reason=prompt(mode==="now"?"強制停止します。書き込み中断の危険があります。理由を入力":"安全停止の理由を入力");
-    if(reason) feedback.textContent=(await control("stop_task",{task_id:taskId,mode,reason})).status;
+    if(reason) feedback.textContent=(await control("stop_task",{task_id:taskId,job_id:s.running_job.job_id,mode,reason})).status;
   };
   const f = state.auditFilter;
   const query = new URLSearchParams({ n: f.n || "100", names: f.names, actors: f.actors });
@@ -264,14 +293,30 @@ async function taskDetail(taskId) {
   const input = (key, placeholder, size) => el("input", { value: f[key], placeholder, size,
     onchange: (event) => { f[key] = event.target.value.trim(); render(); } });
   return [
-    card((t.objective || "目的未記録").slice(0,60), el("code", {}, t.task_id), handoff,
-      state.status?.service && el("div",{},action("安全停止",feedback,stop("checkpoint")),
-        action("再開",feedback,async()=>{feedback.textContent=(await control("resume_task",{task_id:taskId})).status;}),
-        el("details",{},el("summary",{},"緊急操作"),action("強制停止",feedback,stop("now")))),feedback, kv([["プロジェクト", t.project], ["状態", tag(stage(s))], ["親の最終確認",when(s.last_received)], ["自律", s.autonomy],
+    card(s.title || "依頼の詳細", el("code", {}, t.task_id),
+      el("p",{class:"objective"},t.objective || "目的未記録"),
+      el("p",{},tag(stage(s)),"　",nextStep(s).join(" · ")),
+      state.status?.service && el("div",{class:"toolbar"},
+        queued(s) ? action("待機をキャンセル",feedback,async()=>{
+          const reply=await control("stop_task",{task_id:taskId,job_id:s.running_job.job_id,mode:"checkpoint",reason:"画面で待機をキャンセル"});
+          feedback.textContent=reply.status==="stop_requested"?"キャンセルを依頼しました":"待機は終了しています";
+          setTimeout(()=>{if(state.view==="tasks" && state.task===taskId)render();},600);
+        }) : s.running_job && el("div",{},action("安全停止",feedback,stop("checkpoint")),
+          el("details",{},el("summary",{},"緊急操作"),action("強制停止",feedback,stop("now")))),
+        s.can_resume && action("確認して再開",feedback,async()=>{
+          if(confirm(t.project+" で最大 3 手を実行します。ファイルが編集される場合があります。依頼元と調整し、差分を確認しましたか？")){
+            await control("resume_task",{task_id:taskId,revision:t.revision});await render();
+          }
+        }),
+        !s.running_job && (s.archived || done(s) || !t.revision) && action(s.archived?"一覧に戻す":"アーカイブ",feedback,async()=>{
+          await control("archive_task",{task_id:taskId,archive:!s.archived});
+          state.archive=false;
+          openTask(null);
+        })),feedback, handoff, kv([["プロジェクト", t.project],["依頼元（自己申告）",sourceName(s.client)],
+      ["計画の次の作業",t.plan?.next], ["親の最終確認",when(s.last_received)], ["進め方", ({manual:"手動確認","auto-until-pr":"PR の準備まで自動","full-auto":"自動進行"})[s.autonomy]],
       ["ステップ", s.steps], ["段", t.tier ? `${t.tier}${t.tier_fixed ? "（固定）" : ""}` : null], ["思考を使った回数", t.think_used],
       ["止まった理由", s.pause_reason], ["halted", s.halted], ["却下した応答（連続）", t.invalid_replies],
-      ["書けるパス", t.write_paths], ["作業フォルダー", t.workspace], ["記録のフォルダー", t.run_dir]]),
-      el("h3", {}, "目的"), el("pre", {}, text(t.objective))),
+      ["書けるパス", t.write_paths], ["作業フォルダー", t.workspace], ["記録のフォルダー", t.run_dir]])),
     card(`計画（更新 ${t.plan_updates || 0} 回）`, planView(t.plan)),
     card("変更差分",el("pre",{}, t.diff ?? "未記録"), t.diff_truncated && "差分の一部を表示しています"),
     card("ゲートとレビュー",
@@ -443,6 +488,74 @@ function scopeEditor(m,x,index) {
   return form;
 }
 
+function projectEditor(m,x,index,out) {
+  const readers = [];
+  function setting(section,key,label,initial,tip,choices) {
+    const value = x[section]?.[key] ?? initial;
+    const input = Array.isArray(initial) ? el("textarea",{"aria-label":label,rows:4},value.join("\n")) :
+      choices && typeof initial==="number" ? numeric(label,value,choices) :
+      choices ? select(label,choices,value) : el("input",{"aria-label":label,value});
+    const before=input.value;
+    readers.push(changes=>{
+      if(input.value===before && !input.validity.badInput)return;
+      const next=typeof initial==="number"?integer(input):Array.isArray(initial)?
+        (input.value.trim()?input.value.split("\n"):null):input.value || null;
+      (changes[section]??={})[key]=next;
+    });
+    return field(label,input,tip);
+  }
+  const autonomy=select("進め方",[["manual","手動確認"],["auto-until-pr","PR の準備まで自動"],["full-auto","自動進行"]],x.autonomy);
+  const profiles=x.runtime?.allowed_profiles || [];
+  const names=[...new Set([...Object.keys(m.profiles||{}),...profiles])];
+  const checks=names.map(name=>el("input",{type:"checkbox",value:name,checked:profiles.includes(name)}));
+  const bounds={};
+  const form=el("div",{},el("h3",{},"進め方とテスト"),
+    el("div",{class:"manage"},
+      field("進め方",autonomy,"自動進行には信頼できるテストコマンドが必要です。手動確認では操作者が検証します。"),
+      setting("agent","mode","作業モード","auto","軽量と慎重を自動で切り替えるか固定します。",[["auto","自動"],["light","軽量"],["deliberate","慎重"]]),
+      setting("agent","think_steps","思考を許す手数",0,"計画の見直しに思考を使える手数。0 で無効です。",[0,12]),
+      setting("agent","instructions_file","共通指示ファイル","","作業先の外にある UTF-8 ファイル。相対パスは設定ファイルが基準です。"),
+      setting("gate","command","テストコマンド",[],"実行ファイル名と引数を 1 行に 1 つずつ入力します。例　1 行目 {python}、2 行目 -m、3 行目 unittest。"),
+      setting("gate","result","結果の判定","exit_code","終了コードのみ、またはテストの実行結果も解析します。",[["exit_code","終了コード"],"unittest","pytest"]),
+      setting("gate","timeout_seconds","テスト制限（秒）",120,"テスト 1 回の制限時間です。",[1,3600]),
+      setting("gate","max_runs","検証回数",3,"候補の検証を依頼できる上限です。",[1,8]),
+      setting("review","max_rejects","差し戻し上限",2,"レビューでの差し戻し回数を制限します。",[0,8])),
+    el("h3",{},"作業の上限"),el("div",{class:"manage"},
+      setting("limits","max_steps","タスクの手数",80,"再開を含むタスク全体の手数です。",[1,400]),
+      setting("limits","max_job_minutes","ジョブ（分）",10,"1 回の実行に使える時間です。順番待ちは含みません。",[1,120]),
+      setting("limits","max_task_minutes","タスク（分）",120,"作業開始からの通算時間です。",[1,1440]),
+      setting("limits","no_progress_steps","進展なしの手数",12,"新しいファイルの読み取りや変更がないと停止します。",[4,60]),
+      setting("limits","self_test_runs","自主テスト回数",6,"Qwen が自分で試せる回数。0 で無効です。",[0,20]),
+      setting("limits","self_test_timeout_seconds","自主テスト（秒）",Math.min(120,x.gate?.timeout_seconds??120),"テスト制限時間を超える場合は短い方を使います。",[1,3600])),
+    el("h3",{},"モデルの起動許可（runtime）"),
+    el("p",{},"このプロジェクトの MCP 専用です。未選択なら起動を許可しません。上下限が両方空欄の項目は上書きできません。"),
+    el("div",{class:"choices"},checks.length?checks.map(c=>el("label",{},c,c.value)):"モデル設定にプロファイルがありません"),
+    el("div",{class:"manage"},PARAMS.slice(1).map(([label,key])=>{
+      const [lo,hi]=x.runtime?.ranges?.[key] || ["",""];
+      const low=numeric(key+" 下限",lo,[0,Number.MAX_SAFE_INTEGER]),high=numeric(key+" 上限",hi,[0,Number.MAX_SAFE_INTEGER]);
+      bounds[key]=[low,high];
+      return el("div",{},caption(label,hints[key]),el("label",{},"下限",low),el("label",{},"上限",high));
+    })),
+    action("設定を保存",out,async()=>{
+      const changes={};
+      if(autonomy.value!==x.autonomy)changes.autonomy=autonomy.value;
+      readers.forEach(read=>read(changes));
+      const allowed_profiles=checks.filter(c=>c.checked).map(c=>c.value);
+      const ranges={};
+      for(const [key,pair] of Object.entries(bounds)){
+        if(pair.some(i=>i.value || i.validity.badInput))ranges[key]=pair.map(integer);
+      }
+      if(checks.some(c=>c.checked!==profiles.includes(c.value)) ||
+         Object.keys(bounds).some(k=>String(ranges[k])!==String(x.runtime?.ranges?.[k])))changes.runtime={allowed_profiles,ranges};
+      if(!Object.keys(changes).length){out.textContent="変更はありません";return;}
+      const request={index,config:x.config,revision:x.config_revision};
+      const {content}=await manage({...request,action:"fields",changes});
+      if(!confirm("新規タスクに反映します。開始済みタスクは設定変更により停止する場合があります。保存しますか？"))return;
+      await manage({...request,content},"/api/project-config"); await render();
+    }),el("details",{},el("summary",{},"保存済みの TOML（読み取り専用）"),el("pre",{},x.config_content)));
+  return form;
+}
+
 views.projects = async () => {
   const p=await api("/api/projects");
   if(p.error)return [card("登録簿を読めません",p.error)];
@@ -453,20 +566,16 @@ views.projects = async () => {
   const list=card("プロジェクト（"+p.projects.length+"）",p.projects.map((v,i)=>el("button",{class:"conversation"+(i===index?" active":""),
     onclick:()=>{state.projectName=v.name;render();}},(v.error||v.issues?.length?"△ ":"")+v.name)));
   const out=el("p",{role:"status"});
-  const editor=x?.config_content!==undefined && el("textarea",{rows:18,"aria-label":x.name+" のプロジェクト設定",class:"wide"},x.config_content);
+  const editor=x?.config_content!==undefined;
   const detail=x?card(x.name,
     el("p",{class:"bad"},[x.error,x.config_error,...(x.issues||[])].filter(Boolean).join("　")),
     kv([["形式",caption(labels[x.layout],"共通登録簿は作業先から設定を自動選択します。MCP 設定参照は旧 .mcp.json の値、準備済み環境は隔離したコピーを使います。")],["MCP 設定",x.managed?"共通登録簿（接続時に照合）":"Claude Code "+(x.claude?"あり":"未確認")+" / Codex "+(x.codex?"あり":"未確認")],
-      ["作業フォルダー",x.workspace],["プロジェクトの設定",x.config],["書き込み許可",x.write || x.legacy_write_paths || (x.config?"確認できません":"読み取り専用")],
-      ["テスト設定",x.gate],["自律",x.autonomy],["起動許可",x.runtime],["タスク",x.tasks],["記録先",x.sessions],["親フォルダー",x.parent],["基準",x.criteria],["サーバー",x.base_url]]),
+      ["作業フォルダー",x.workspace],["プロジェクトの設定",x.config],["書き込み許可",x.write?[...(x.write.paths||[]),...(x.write.patterns||[])].join("、"):x.legacy_write_paths || (x.config?"確認できません":"読み取り専用")],
+      ["テスト設定",x.gate?.command?.join(" ") || "手動確認"],["自律",({manual:"手動確認","auto-until-pr":"PR の準備まで自動","full-auto":"自動進行"})[x.autonomy]],["起動許可",x.runtime?.allowed_profiles?.join("、") || "許可なし"],["タスク",x.tasks],["記録先",x.sessions],["親フォルダー",x.parent],["基準",x.criteria],["サーバー",x.base_url]]),
     editor && el("p",{},"変更は新規タスクに適用されます。開始済みタスクは設定変更で停止します。準備済み環境は再準備が必要です。"),
     editor && el("details",{},el("summary",{},"書き込み許可を編集"),scopeEditor(m,x,index)),
     editor && el("details",{},el("summary",{},"プロジェクト設定を編集"),
-      el("p",{},caption("autonomy","manual は手動確認、auto-until-pr は PR 準備まで、full-auto は自動進行です。自動設定にはテストが必要です。"),
-        caption("gate","command は検証コマンドの配列、timeout_seconds は制限秒数、max_runs は試行上限です。信頼できるコマンドだけを登録します。"),
-        caption("limits","max_steps は最大手数、max_job_minutes と max_task_minutes はジョブとタスクの制限時間です。"),
-        caption("runtime","このプロジェクトの MCP が利用するプロファイルと数値の許可範囲です。操作画面・管理 API の許可とは独立しています。")),editor,
-      action("設定を保存",out,async()=>{await manage({index,config:x.config,revision:x.config_revision,content:editor.value},"/api/project-config");await render();})),
+      projectEditor(m,x,index,out)),
     x.managed && el("details",{},el("summary",{},"この作業先に MCP 接続設定を作成"),
       el("p",{},"端末固有のパスを含むため Git に含めないでください。既存ファイルは上書きしません。"),
       [["codex","Codex",".codex/config.toml"],["claude","Claude Code",".mcp.json"]].map(([client,label,path])=>
@@ -596,6 +705,7 @@ const ERRORS = {
   invalid_image: "画像を読み込めません。PNG・JPEG・WebP・静止GIFの4 MiB以内の画像を選んでください。",
   busy: "実行中の処理があります",
   check_runtime: "モデルの状態を確認してください",
+  archive_refused:"実行中や確認待ちのタスクはアーカイブできません",
   resume_refused: "再開できない状態です",
   unknown_task: "タスクが見つかりません",
   conflict: "同じ要求を別の内容で送っています",
