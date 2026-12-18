@@ -92,6 +92,29 @@ class ConsoleCase(unittest.TestCase):
         return response.json()["csrf"]
 
 
+class ProjectConfigEditingTests(ConsoleCase):
+    def test_save_validated_config_and_reject_stale_or_invalid(self):
+        parent = self.home / "example"
+        (parent / "repo").mkdir(parents=True)
+        config = parent / "qwen-project.toml"
+        config.write_text('[write]\npaths = ["a.txt"]\n', encoding="utf-8")
+        registry = self.home / "console" / "projects.toml"
+        registry.parent.mkdir(parents=True)
+        registry.write_text('[[project]]\nname = "example"\nparent = "../example"\n', encoding="utf-8")
+        csrf = self.login()
+        headers = {**JSON, "X-Qwen-Console": csrf}
+        row = self.client.get("/api/projects").json()["projects"][0]
+        payload = {"index": 0, "config": row["config"], "revision": row["config_revision"],
+                   "content": '[write]\npaths = ["b.txt"]\n'}
+        self.assertEqual(self.client.post("/api/project-config", json=payload, headers=headers).status_code, 200)
+        self.assertIn("b.txt", config.read_text(encoding="utf-8"))
+        self.assertEqual(self.client.post("/api/project-config", json=payload, headers=headers).status_code, 409)
+        row = self.client.get("/api/projects").json()["projects"][0]
+        payload.update(revision=row["config_revision"], content="invalid toml = [")
+        self.assertEqual(self.client.post("/api/project-config", json=payload, headers=headers).status_code, 400)
+        self.assertIn("b.txt", config.read_text(encoding="utf-8"))
+
+
 class ProtectionTests(ConsoleCase):
     def test_host_must_be_the_console_itself(self):
         for host in ("evil.example:8090", "127.0.0.1:8091", "127.0.0.1", "[::1]:8090"):
@@ -164,9 +187,9 @@ class ProtectionTests(ConsoleCase):
         for method in ("PUT", "DELETE", "PATCH", "OPTIONS"):
             self.assertEqual(self.client.request(method, "/api/status").status_code, 405)
 
-    def test_c1_has_no_write_routes(self):
+    def test_config_editor_is_the_only_project_write_route(self):
         posts = sorted(route.path for route in console_app.ROUTES if "POST" in (getattr(route, "methods", None) or ()))
-        self.assertEqual(posts, ["/api/heartbeat", "/login", "/reopen"])
+        self.assertEqual(posts, ["/api/heartbeat", "/api/project-config", "/login", "/reopen"])
         others = {method for route in console_app.ROUTES for method in (getattr(route, "methods", None) or ())}
         self.assertEqual(others - {"GET", "HEAD", "POST"}, set())
 

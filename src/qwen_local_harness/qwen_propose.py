@@ -21,7 +21,7 @@ def base_url():
     return url
 HTTP = build_opener(ProxyHandler({}))
 FIELDS = ("summary", "proposal")
-LIMITS = {"summary": 240, "proposal": 1000}
+LIMITS = {"summary": 240, "proposal": 12000}
 SCHEMA = {
     "type": "object",
     "properties": {key: {"type": "string", "maxLength": LIMITS[key]} for key in FIELDS},
@@ -75,7 +75,8 @@ def infer(messages, model, context, effort, budget, timeout, *, seed=42, tempera
     })["tokens"])
     # Reserve a small margin for differences between the helper and generation routes.
     if token_count + budget + 16 > context:
-        return {"status": "context_budget", "estimated_input": token_count}
+        return {"status": "context_budget", "estimated_input": token_count, "context": context,
+                "max_tokens": budget, "hint": "Shorten the input or select a larger context."}
 
     payload = {
         **conversation, "model": model, "stream": True, "seed": seed, "max_tokens": budget,
@@ -114,6 +115,8 @@ def infer(messages, model, context, effort, budget, timeout, *, seed=42, tempera
         "first_delta_s": first, "seconds": round(time.monotonic() - started, 3),
         "finish": finish, "content_chars": sum(map(len, content)),
     }
+    if token_count + budget + 16 > context * 0.8:
+        result["context_warning"] = "Input and output budget exceed 80% of the context; consider a larger context."
     if not completed_stream:
         return {**result, "status": "incomplete_stream"}
     text = "".join(content)
@@ -154,7 +157,7 @@ def run(args):
     messages = [{"role": "user", "content": (
         "Propose a concise solution to the following synthetic development task. "
         "Return exactly one JSON object with summary and proposal strings. "
-        "Use one sentence for summary and at most eight lines for proposal. "
+        "Use one sentence for summary and give a complete proposal. "
         "When giving code, omit Markdown fences.\n\n" + task
     )}]
     params = (messages, props["model_alias"], props["default_generation_settings"]["n_ctx"])
@@ -168,7 +171,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("task", help="UTF-8 task file, or - for stdin")
     parser.add_argument("--effort", choices=("off", "low", "high"), default="off")
-    parser.add_argument("--max-tokens", type=int, choices=range(1, 8193), metavar="1..8192", default=512)
+    parser.add_argument("--max-tokens", type=int, choices=range(1, 8193), metavar="1..8192", default=2048)
     parser.add_argument("--read-timeout", type=float, default=180, help="socket inactivity timeout in seconds")
     args = parser.parse_args()
     if not 0 < args.read_timeout <= 600:
