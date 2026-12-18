@@ -91,6 +91,10 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         assert page.locator("input").first.input_value() == "月別"
         page.set_viewport_size({"width": 1200, "height": 850})
         page.get_by_text("モデル設定", exact=True).click()
+        page.get_by_text("起動の許可と上書き範囲", exact=True).click()
+        page.get_by_label("batch 下限", exact=True).fill("128")
+        page.get_by_text("起動ポリシーを保存", exact=True).click()
+        page.get_by_text("起動の許可と上書き範囲", exact=True).locator("..").locator("input[aria-label='batch 下限'][value='128']").wait_for(state="attached")
         page.get_by_role("radio", name="long").click()
         page.get_by_text("詳細を編集（今回だけの上書き）").click()
         page.get_by_label("batch", exact=True).fill("512")
@@ -113,7 +117,32 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
                 break
             page.wait_for_timeout(300)
         assert runtime.health(cfg)
+        page.get_by_role("button", name="プロジェクト", exact=True).click()
+        page.get_by_text("＋ プロジェクトを追加", exact=True).click()
+        with tempfile.TemporaryDirectory() as scratch:
+            Path(scratch, "example.py").write_text("pass")
+            page.get_by_label("プロジェクト名", exact=True).fill("共同作業")
+            page.get_by_label("作業先の絶対パス").fill(scratch)
+            page.get_by_label("許可パターン", exact=True).first.fill("*.py")
+            page.get_by_text("書き込み範囲を確認", exact=True).first.click()
+            page.get_by_text("example.py", exact=True).wait_for()
+            page.get_by_text("共通登録簿に追加", exact=True).click()
+            page.get_by_role("heading", name="共同作業", exact=True).wait_for()
+            page.get_by_text("書き込み許可を編集", exact=True).click()
+            page.get_by_label("許可ファイル", exact=True).last.fill("note.md")
+            page.get_by_text("書き込み範囲を確認", exact=True).last.click()
+            page.get_by_text("許可を保存", exact=True).click()
+            page.locator("dd", has_text="note.md").wait_for()
+            page.get_by_text("登録を解除", exact=True).click()
+            page.get_by_role("heading", name="共同作業", exact=True).wait_for(state="detached")
+            assert Path(scratch, "example.py").exists()
         page.get_by_role("button", name="チャット", exact=True).click()
+        assert page.get_by_label("回答言語").input_value() == "ja"
+        page.get_by_text("生成設定", exact=False).first.click()
+        page.get_by_label("回答スタイル").select_option("short")
+        page.set_viewport_size({"width": 2560, "height": 1440})
+        assert page.locator("main").bounding_box()["width"] > 1900
+        page.set_viewport_size({"width": 1200, "height": 850})
         # Render untrusted model text without executing HTML or activating unsafe links.
         result = page.evaluate("""async () => {
           const {renderMarkdown} = await import('/static/markdown.js');
@@ -134,10 +163,13 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         page.get_by_text("✓ 採用").wait_for()
         assert page.get_by_text("残りの生成を中止").count() == 1
         page.get_by_text("5 / 5 案を生成済み").wait_for()
+        assert page.locator(".answer.chosen").count() == 1
         page.get_by_label("生成数").select_option("1")
         page.get_by_placeholder("メッセージを入力").fill("続き")
         page.locator("#chat-send").click()
-        page.get_by_text("sample 3", exact=True).wait_for()
+        # System preference + previous pair + prompt.
+        page.get_by_text("sample 4", exact=True).wait_for()
+        assert page.locator(".answer.single").last.evaluate("n => getComputedStyle(n).borderTopWidth") == "0px"
         page.get_by_label("回答の表示").select_option("plain")
         assert page.locator(".answer .text").count() > 0
         page.get_by_label("回答の表示").select_option("markdown")

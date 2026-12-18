@@ -139,6 +139,8 @@ class Service:
         self.lifecycle = None
         self.url = f"http://127.0.0.1:{port}"
         protected = [sources.home, getattr(sources, "runtime_config", None) and sources.runtime_config.parent]
+        if getattr(sources, "projects_file", None):
+            protected.append(sources.projects_file.parent)
         if policy:
             protected.append(Path(policy).parent)
         self.tools = chat_tools.Tools(self.db, protected)

@@ -64,7 +64,7 @@ header#band a,header#band .muted {color:#415779}
 header .warn {color:#864713}
 .brand {display:none}
 .pill {color:white}
-main { margin:auto; max-width:1180px; padding:34px 4% }
+main { margin:auto; max-width:none; padding:24px clamp(16px, 2vw, 56px) }
 h1 {font-size:26px; margin:22px 0}
 section.card,.notice {border-radius:13px; padding:20px; margin:16px 0; overflow:auto}
 .notice {background:#fff8ee; border:1px solid #f6d59d}
@@ -90,7 +90,17 @@ textarea,select {font:inherit;padding:10px;border:1px solid #bdcbe1;border-radiu
 textarea {width:98%;resize:vertical}
 .answers {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(290px,100%),1fr));gap:14px}
 .answers section {padding:14px;border:1px solid var(--line);border-radius:10px}
-.answers .chosen {border:2px solid var(--accent);background:#f2f5ff}
+.answers section.single {padding:0;border:0}
+.answer header:empty {display:none}
+.answer .markdown > :is(p,ul,ol,blockquote),.answer .text {max-width:76em}
+.answers:has(.answer:nth-child(2)) {grid-template-columns:repeat(auto-fit,minmax(min(410px,100%),1fr))}
+.manage {display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(260px,100%),1fr))}
+textarea.wide,.manage textarea,.manage input:not([type=checkbox]) {width:100%}
+.manage label {display:block}
+.manage small {display:block;letter-spacing:0}
+.project-layout {display:grid;grid-template-columns:minmax(260px,24%) minmax(0,1fr);gap:20px}
+@media(max-width:1000px){.project-layout{grid-template-columns:1fr}}
+.project-layout button.conversation {white-space:normal;overflow-wrap:anywhere}
 .answers pre {white-space:pre-wrap;font:inherit}
 /* model settings */
 .note.ok {background:var(--okbg);color:var(--ok)} .note.warn {background:var(--warnbg);color:var(--warn)}

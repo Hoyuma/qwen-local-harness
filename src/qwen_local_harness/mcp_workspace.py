@@ -14,7 +14,7 @@ from typing import Any
 
 import anyio
 from mcp.types import ToolAnnotations
-from . import jobs, project, runtime, tasks
+from . import jobs, project, runtime, tasks, registry
 from . import project_prepare as preparation
 from .tasks import checkpoint_summary, last_action, progress, running_job  # noqa: F401 (moved)
 from .qwen_mcp import server
@@ -56,7 +56,22 @@ async def consult(question: str, paths: list[str]) -> dict[str, Any]:
         return {"status": "invalid_workspace_or_file", "error": str(error)}
 
 
+@server.tool(annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False, openWorldHint=False))
+async def project_context() -> dict[str, Any]:
+    """Check the selected folder and operator scope before delegation. Never create missing projects."""
+    try:
+        workspace, _ = settings()
+        config = os.getenv("QWEN_PROJECT_CONFIG")
+        policy = project.load(config, workspace) if config else {}
+        return {"workspace": str(workspace), "config": config, "sha256": policy.get("sha256"),
+                "write": policy["write_paths"] if config else json.loads(os.getenv("QWEN_AGENT_WRITE_PATHS", "[]")),
+                "patterns": policy.get("write_patterns", []), "protected": policy.get("protected", [])}
+    except (KeyError, OSError, ValueError) as exc:
+        return {"status": "project_unavailable", "error": str(exc)}
+
+
 def settings():
+    registry.check_binding()
     workspace=Path(os.environ["QWEN_AGENT_WORKSPACE"]).resolve(strict=True)
     sessions=Path(os.environ["QWEN_AGENT_SESSIONS"]).resolve(strict=True)
     if not workspace.is_dir() or not sessions.is_dir() or sessions.is_relative_to(workspace):
@@ -379,6 +394,12 @@ async def project_prepare(parent: str, source: str | None = None, base: str | No
     Waits up to wait_seconds (0-230); otherwise returns a job_id for job_status."""
     if not 0<=wait_seconds<=MAX_WAIT:
         return {"status":"invalid_wait_seconds","max":MAX_WAIT}
+    if os.getenv("QWEN_PROJECT_REGISTRY"):
+        workspace, _ = settings()
+        if (source or base or name or include_working_changes or untracked_paths or
+                workspace.name != "repo" or Path(parent).resolve() != workspace.parent or
+                not (workspace.parent / "prepare.json").is_file()):
+            return {"status":"operator_registration_required"}
     argv=["--parent",parent,"--actor","claude"]
     if include_working_changes:
         argv.append("--include-working-changes")
@@ -435,6 +456,7 @@ async def inspect_workspace_image(path: str, question: str) -> dict[str, Any]:
 
 
 def runtime_config():
+    registry.check_binding()
     return runtime.load(os.environ["QWEN_RUNTIME_CONFIG"])
 
 
@@ -523,4 +545,9 @@ async def runtime_reconfigure(reason: str, profile: str | None = None, overrides
 
 
 if __name__=="__main__":
+    if path := os.getenv("QWEN_PROJECT_REGISTRY"):
+        for key in list(os.environ):
+            if key.startswith("QWEN_AGENT_") or key == "QWEN_PROJECT_CONFIG":
+                del os.environ[key]
+        os.environ.update(registry.binding(path, Path.cwd()))
     server.run(transport="stdio")

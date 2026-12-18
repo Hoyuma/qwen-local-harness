@@ -32,7 +32,7 @@ from starlette.staticfiles import StaticFiles
 
 from .. import tasks, project
 from ..workspace import atomic_write
-from . import data
+from . import data, manage
 
 STATIC = Path(__file__).with_name("static")
 COOKIE = "qwen_console"
@@ -336,6 +336,7 @@ ROUTES = [
     Route("/api/tasks/{task_id}/audit", api_task_audit),
     Route("/api/records", api_records),
     Route("/api/projects", api_projects),
+    Route("/api/manage", manage.endpoint, methods=["GET", "POST"]),
     Route("/api/project-config", api_project_config, methods=["POST"]),
     Route("/api/speed", api_speed),
     Mount("/static", StaticFiles(directory=STATIC)),

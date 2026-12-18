@@ -357,9 +357,9 @@ $root = "$env:USERPROFILE\Documents\Codex\QwenLocalRuntime"
 - 二重起動はしません：`console\console.lock` があり、その画面が動いていれば、2 回目の起動は窓を開き直すだけです。
 - 窓を閉じて 15 分たつと終わります（`--idle-minutes` で変えられます）。
 
-### プロジェクトの登録簿（人が書く）
+### プロジェクトの登録簿
 
-C1 では、画面から登録簿を変えられません。`<runtime>\console\projects.toml` を人が書きます。
+操作画面で登録・解除できます。[共通登録簿の使い方](CONSOLE.md#共通登録簿) を参照してください。既存の手書き登録も読み取れます。
 
 ```toml
 [[project]]
@@ -367,7 +367,7 @@ name = "inventory"
 parent = "C:/work/qwen/inventory"
 ```
 
-`parent` は次のどちらかとして読みます。
+共通登録では `managed_workspace` が作業先、`parent` が設定と記録の保存先です。従来の `parent` は次のどちらかとして読みます。
 - **project_prepare の親フォルダー**：`sessions\`、`qwen-project.toml`、`repo\`、`prepared.json`。
 - **旧式**：フォルダーの `.mcp.json` の env に `QWEN_AGENT_SESSIONS` があれば、そこに書かれたパス（`QWEN_AGENT_WORKSPACE`、`QWEN_PROJECT_CONFIG` なども）を使います。
 
