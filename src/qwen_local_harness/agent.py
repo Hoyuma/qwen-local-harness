@@ -742,8 +742,11 @@ def dispatch(name, args, files, research, state, checkpoint=None, finalizing=Fal
         path=args["path"]
         if name=="make_directory" and path in allowed_paths:
             raise ValueError("A declared file cannot be a directory")
-        if name=="make_directory" and state.get("narrowed"):
-            if scope.is_protected(path,protected) or not any(p.startswith(path+"/") for p in allowed_paths):
+        # Parents of listed files may be created whether the task narrowed the scope or kept the
+        # project's own write.paths; otherwise a listed new file in a missing folder is unreachable.
+        listed_parent=any(p.startswith(path+"/") for p in allowed_paths)
+        if name=="make_directory" and (state.get("narrowed") or listed_parent):
+            if scope.is_protected(path,protected) or not listed_parent:
                 raise ValueError("Only parent directories of requested files may be created")
         elif path not in allowed_paths:
             if not patterns or not (scope.could_contain(path,patterns,protected) if name=="make_directory"

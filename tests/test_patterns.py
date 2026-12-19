@@ -187,6 +187,19 @@ class LoopTests(ReplyHarness):
         self.assertEqual(autogate.guard(files,state)["reason"],"baseline_unavailable")
         self.assertEqual(patch_export.export(files.root,self.state)["status"],"baseline_unavailable")
 
+    def test_project_listed_new_file_gets_its_parent_without_requested_paths(self):
+        # No write_paths in the request and no patterns: the project's own listed file is the scope.
+        new = "nested/new.json"
+        turns = [("make_directory", {"path":"other"}), ("make_directory", {"path":"nested"}),
+                 create(new), ("request_behavior", {})]
+        self.start(turns, steps=len(turns), setup=self.setup_config(paths=f'["{new}"]', patterns="[]"))
+        results = self.results("make_directory")
+        self.assertEqual(results[0], {"error": "Write path is outside the operator's allowlist"})
+        self.assertNotIn("error", results[1])
+        self.assertFalse((self.workspace / "other").exists())
+        self.assertTrue((self.workspace / new).is_file())
+        self.assertNotIn("narrowed", self.saved())
+
     def test_qwen_creates_pattern_files_but_not_protected_ones(self):
         # Reads in between keep the refusals from counting as one repeated error.
         turns = [create("data/new1.json"), create("tests/test_new.py", "x = 1\n"), read(1),
