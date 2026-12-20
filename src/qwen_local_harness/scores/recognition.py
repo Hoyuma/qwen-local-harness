@@ -94,3 +94,108 @@ def supplement(folder, root, coords):
         for i, m in enumerate(part, 1):
             m.set("number", str(i))
     return [i for i, *_ in plan]
+
+
+def lower_whole(im, bar):
+    """A whole head centred on a ledger line below the staff in a discarded end stack."""
+    from .recovery import hollow, staff_pitch
+
+    if bar["key"] != "0" or bar["clef"] not in ("G2", "F4") or bar["transpose"] or bar["expected"] != "4":
+        return None
+
+    def ink(x, y):
+        return im.getpixel((x, y)) < 135
+
+    # Require five continuing staff rules and a closing barline.
+    if not all(
+        sum(any(ink(x, k) for k in range(y - 4, y + 4)) for x in range(im.width)) > 0.88 * im.width
+        for y in range(64, 129, 16)
+    ):
+        return None
+    if not any(sum(ink(x, y) for y in range(65, 126)) > 51 for x in range(im.width - 5, im.width)):
+        return None
+    found = []
+    for y in (144, 160, 176):
+        for x in range(22, im.width - 22):
+            if hollow(im, x, y) and all(any(ink(x + dx, k) for k in range(y - 4, y + 4)) for dx in (-18, 18)):
+                found.append((x, y))
+    if not found or found[-1][1] != found[0][1] or found[-1][0] - found[0][0] > 9:
+        return None
+    x, y = found[len(found) // 2]
+    if x > im.width * 0.55:
+        return None
+    return staff_pitch((y - 96) // 8, bar["clef"])
+
+
+def tails(folder, root, coords, paths, check):
+    """Only fresh imports may extend the map. Existing revisions keep stable indices."""
+    from PIL import Image
+
+    from .recovery import graph_rows, note_for
+
+    books = list(folder.glob("omr/**/*.omr"))
+    if len(books) != 1 or not coords:
+        return []
+    bars = music.inspect(root)
+    plan = []
+    offset = 0
+    with zipfile.ZipFile(adapters.safe(books[0])) as archive:
+        music.members(archive, 256 << 20)
+        for page, path in enumerate(paths, 1):
+            check()
+            boxes = [c["box"] for c in coords if c["page"] == page]
+            name = f"sheet#{page}/sheet#{page}.xml"
+            if name not in archive.namelist() or archive.getinfo(name).file_size > music.LIMIT:
+                return []
+            sheet = music.parse(archive.read(name), geometry=True)
+            omitted = {}
+            try:
+                graph_rows(sheet, boxes, omitted)
+            except music.Problem:
+                offset += len(boxes)
+                continue
+            image = adapters.load(path) if omitted else None
+            for j, box in omitted.items():
+                i = offset + j
+                x, top, right, low = box
+                bar = bars[i]
+                if not bar["events"] or not (
+                    0 <= x < right <= image.width and 0 <= top < low <= image.height
+                ):
+                    continue
+                crop = image.crop(box).resize(
+                    (round(192 * (right - x) / (low - top)), 192), Image.Resampling.LANCZOS
+                )
+                pitch = lower_whole(crop, bar)
+                if pitch:
+                    measure = ET.Element("measure", number=str(i + 2))
+                    measure.append(note_for(pitch, 4, bar))
+                    plan.append((i + 1, measure, {"page": page, "box": box}, crop))
+            offset += len(boxes)
+    if not plan:
+        return []
+    part = root.find("part")
+    # Copy backwards so original crops remain available until read.
+    final = []
+    for j, (index, measure, c, im) in enumerate(plan):
+        final.append(index + j)
+        coords.insert(index + j, c)
+        part.insert(index + j, measure)
+    dest = folder / "source"
+    pending = dict(zip(final, [p[3] for p in plan]))
+    shift = len(plan)
+    for i in reversed(range(len(coords))):
+        if not shift:
+            break
+        check()
+        path = dest / f"bar{i}.png"
+        if i in pending:
+            pending[i].save(path)
+            shift -= 1
+        else:
+            path.write_bytes(adapters.safe(dest / f"bar{i - shift}.png").read_bytes())
+    # Keep imported numbers and rehearsal references stable across system boundaries.
+    for i in final:
+        previous = part[i - 1].get("number", str(i))
+        part[i].set("number", previous + "a")
+    return final

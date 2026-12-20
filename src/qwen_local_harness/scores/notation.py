@@ -322,12 +322,18 @@ def apply(root, bars, index, additions):
 
 def restore_pair(root, bars, index, pitches):
     """Expand one collapsed whole note only when one of the two heads already matches."""
-    bar = bars[index]
+    out = copy.deepcopy(root)
+    expand_pair(out.findall("part/measure")[index], bars[index], pitches)
+    checked = music.inspect(out)
+    require(not checked[index]["issues"] and checked[index]["end"] == "4")
+    require(checked[:index] + checked[index + 1 :] == bars[:index] + bars[index + 1 :])
+    return out
+
+
+def expand_pair(m, bar, pitches):
     require(len(pitches) == 2 and all(re.fullmatch("[A-G]#?[0-8]", p) for p in pitches))
     require(len(bar["events"]) == 1 and bar["events"][0]["pitch"] in pitches)
     require(not bar["complex"] and bar["end"] == bar["expected"] == "4")
-    out = copy.deepcopy(root)
-    m = out.findall("part/measure")[index]
     original = m.find("note")
     require(original.findtext("type") == "whole" and original.find("accidental") is None)
     require(all(n.tag in ("pitch", "duration", "voice", "type", "notations") for n in original))
@@ -350,7 +356,3 @@ def restore_pair(root, bars, index, pitches):
             note.append(original.find("notations"))
         m.insert(n + j, note)
     insert(m, bar, "pair:1:3")
-    checked = music.inspect(out)
-    require(not checked[index]["issues"] and checked[index]["end"] == "4")
-    require(checked[:index] + checked[index + 1 :] == bars[:index] + bars[index + 1 :])
-    return out

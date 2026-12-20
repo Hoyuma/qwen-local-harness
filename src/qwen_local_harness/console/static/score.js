@@ -193,10 +193,21 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
         }
         const panel=el("details",{},el("summary",{},"要確認・小節を比較（"+s.holds.length+"件）"));
         const field=el("input",{type:"number",min:1,max:s.measures,value:(s.holds[0]?.index||0)+1});
+        const jump=index=>link("通し "+(index+1),()=>{
+          field.value=index+1;
+          if (panel.open) inspect(index);
+          else panel.open=true;
+        });
+        const gaps=s.holds.filter(h=>h.gap);
+        if (gaps.length) {
+          const priority=el("details",{},el("summary",{},"音抜け検査の要確認（"+gaps.length+"件）"));
+          for (const h of gaps) priority.append(el("div",{},jump(h.index),"　",h.reason));
+          body.append(priority);
+        }
         if (s.changes?.length) {
-          const changes=el("details",{},el("summary",{},"自動修正した記号・練習番号"));
+          const changes=el("details",{},el("summary",{},"自動補完した音符・記号・練習番号"));
           for (const {index,marks} of s.changes) changes.append(el("div",{},
-            link("通し "+(index+1),()=>{field.value=index+1;if (panel.open) inspect(index);else panel.open=true;}),"　",marks.map(markLabel).join("　")));
+            jump(index),"　",marks.map(markLabel).join("　")));
           body.append(changes);
         }
         panel.append(el("div",{class:"toolbar"},field,link("小節を表示",()=>inspect(Number(field.value)-1))),view);

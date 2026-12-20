@@ -277,6 +277,10 @@ class Scores:
                 {"index": h["index"], "marks": h["proposal"].get("marks", [])}
                 for h in s["history"]
                 if "marks" in h["proposal"]
+            ] + [
+                {"index": int(i), "marks": labels}
+                for h in s["history"]
+                for i, labels in h["proposal"].get("recovered", {}).items()
             ]
         if s["busy"] and s.get("started_at"):
             result["elapsed"] = round(max(s["elapsed"], time.time() - s["started_at"]), 1)
@@ -301,6 +305,7 @@ class Scores:
             pending=[],
             tried=0,
             metadata={},
+            notes_audited=False,
             header_done=False,
             survey_rev=None,
             completed_pages=0,

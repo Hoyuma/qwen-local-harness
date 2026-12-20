@@ -4,6 +4,7 @@ import base64
 import json
 import os
 import time
+import zipfile
 from xml.etree import ElementTree as ET
 
 from . import (
@@ -16,6 +17,7 @@ from . import (
     notation,
     proof,
     reader,
+    recovery,
     review,
 )
 from .music import Problem, require
@@ -117,7 +119,7 @@ class Pipeline:
             issues.append(
                 {
                     "index": i,
-                    "reason": "末尾の全音符を座標と拍子から補完しました。音を確認してください",
+                    "reason": "段末の全音符を補完しました。臨時記号・タイ・トレモロを確認してください",
                 }
             )
         mapped = aligned and len(coords) == len(printed) == len(bars) and len(root.findall("part")) == 1
@@ -151,7 +153,109 @@ class Pipeline:
             result.append((a, b))
         return result
 
+    def recover(self, bars):
+        """Audit even when the model is offline. Commit the checked repair as an undoable revision."""
+        rev = self.s["best"]
+        if not (self.folder / rev / "score.mscz").is_file() or not (self.folder.parent / "segments").is_dir():
+            return bars
+        self.update(stage="原譜の符頭と書き出した音数を照合")
+        root = score(self.folder / rev)
+        holds = [h for h in self.s["holds"] if h.get("deferred") or not h.get("gap")]
+        gaps = {}
+
+        def remaining():
+            seen = {(h["index"], h["reason"]) for h in holds}
+            return holds + [
+                {"index": i, "reason": v, "gap": True} for i, v in gaps.items() if (i, v) not in seen
+            ]
+
+        try:
+
+            def confirm(i):
+                cfg = reader.available(self.service) if self.service else None
+                if not cfg:
+                    return False
+                self.update(stage="Qwen で連符の数字を再確認", target=[i + 1])
+                reviewer = proof.Proof(self, cfg)
+                im = crop(self.source, i)
+                try:
+                    return all(
+                        reviewer.ask(reader.tuplet(view))["count"] == "3" for view in (im, proof.enlarged(im))
+                    )
+                except (proof.Budget, reader.Incomplete):
+                    return False
+
+            changes, gaps = recovery.plan(self.folder, self.s, root, self.check, self.update, confirm)
+            prior = proof.native(self.folder / rev)
+            native_bars = prior.findall("./Score/Staff/Measure")
+            require(len(native_bars) == len(bars), "MSCZ の小節対応を確認できません")
+            for i, (m, bar) in enumerate(zip(native_bars, bars)):
+                count = len(m.findall(".//Note/pitch"))
+                xml = sum(e["pitch"] != "rest" for e in bar["events"])
+                if count < xml:
+                    gaps[i] = f"書き出しで音抜けの疑い　MusicXML {xml} ／ MSCZ {count} 音"
+            tried = self.s.get("tried", 0)
+            if changes and tried < limit("CANDIDATES", float("inf")):
+                self.update(
+                    stage="音符を補完して再描画", tried=tried + 1, target=[i + 1 for i in sorted(changes)]
+                )
+                part = root.find("part")
+                for i, m in changes.items():
+                    part[i] = m
+                updated = music.inspect(root)
+                require(all(u == bars[i] for i, u in enumerate(updated) if i not in changes))
+                require(
+                    all(
+                        not set(updated[i]["issues"]) - set(bars[i]["issues"])
+                        for i in changes
+                        if updated[i]["meter"] == bars[i]["meter"]
+                        or len(updated[i]["events"]) > len(bars[i]["events"])
+                    ),
+                    "音符補完後に拍数が一致しません",
+                )
+                candidate = self.validated_render(root, set(changes))
+                recovery.verify(prior, proof.native(self.folder / candidate), changes)
+                holds = [
+                    h
+                    for h in holds
+                    if h.get("deferred") or h["index"] not in changes or not h.get("structure")
+                ]
+                labels = {}
+                for i in sorted(changes):
+                    added = recovery.additions(bars[i], updated[i])
+                    if added:
+                        if len(updated[i]["events"]) > len(bars[i]["events"]):
+                            gaps.pop(i, None)
+                        labels[i] = added
+                    if updated[i]["issues"]:
+                        holds.append(
+                            {"index": i, "structure": True, "reason": "、".join(updated[i]["issues"])}
+                        )
+                require(labels)
+                self.accept(candidate, min(labels), {"recovered": labels}, False, remaining())
+                checked = [n for n in self.s["checked"] if n - 1 not in changes]
+                self.update(checked=checked, unchecked=len(bars) - len(checked), pending=[])
+                return updated
+        except (
+            ValueError,
+            ArithmeticError,
+            TypeError,
+            OSError,
+            KeyError,
+            IndexError,
+            ET.ParseError,
+            zipfile.BadZipFile,
+        ) as exc:
+            self.check()
+            why = str(exc) if isinstance(exc, Problem) else "音符の照合を完了できません"
+            holds.append({"index": 0, "reason": why, "gap": True})
+        self.update(holds=remaining(), target=[])
+        return bars
+
     def audit(self, bars):
+        if not self.s.get("notes_audited"):
+            bars = self.recover(bars)
+            self.update(notes_audited=True)
         rev = self.s["best"]
         if self.service and (self.folder / rev / "score.mscz").exists():
             cfg = reader.available(self.service)
@@ -295,10 +399,15 @@ class Pipeline:
             ET.tostring(actual) == ET.tostring(new) and len(coords) == len(bars) and self.s["mapped"],
             "対象外の変更または小節対応の不一致",
         )
+        targets = index if isinstance(index, set) else {index}
+        if (self.folder / self.s["best"] / "score.mscz").is_file() and not isinstance(index, set):
+            recovery.guard(
+                proof.native(self.folder / self.s["best"]), proof.native(self.folder / candidate), index
+            )
         old_features = self.features(self.s["best"], bars)
         new_features = self.features(candidate, bars)
         for j, (before, after) in enumerate(zip(old_features, new_features)):
-            if index != j and before[1] is not None:
+            if j not in targets and before[1] is not None:
                 require(after[1] == before[1], "対象外の記号が変化しました")
         return candidate
 
@@ -329,7 +438,11 @@ class Pipeline:
         holds = [
             h
             for h in self.s["holds"]
-            if h["index"] != i or h.get("boundary") or h.get("header") or "補完" in h["reason"]
+            if h["index"] != i
+            or h.get("gap")
+            or h.get("boundary")
+            or h.get("header")
+            or "補完" in h["reason"]
         ]
         self.accept(candidate, i, p, manual, holds)
 
@@ -382,6 +495,8 @@ class Pipeline:
                 tried=0,
                 rejected=[],
             )
+            bars = self.recover(bars)
+            self.update(notes_audited=True)
             proof.Proof(self, cfg).run(bars)
         elif operation == "resume":
             self.audit(music.inspect(score(self.folder / self.s["best"])))
