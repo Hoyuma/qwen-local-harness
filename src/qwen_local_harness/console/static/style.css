@@ -206,7 +206,12 @@ main button.help:hover span,main button.help:focus span {display:block;font-size
 .score-job details {margin:10px 0}
 .score-issue {border-top:1px solid var(--line);padding:10px 0}
 .score-error {color:var(--bad)}
-.score-preview {overflow:auto;max-width:100%}
-.score-preview canvas {display:block;width:100%;cursor:zoom-in}
-.score-preview canvas.zoom {width:1440px;cursor:zoom-out}
+.score-preview {max-width:100%;overflow-wrap:anywhere}
+.score-preview .score-image {overflow:auto;max-height:60vh;margin:6px 0}
+.score-preview canvas {display:block;width:auto;height:auto;max-width:min(100%,960px);max-height:min(52vh,480px);cursor:zoom-in}
+.score-preview canvas.zoom {width:var(--zoom-size);max-width:none;max-height:none;cursor:zoom-out}
 .score-job input[type=number] {width:6em}
+.score-focus {margin:12px 0;padding:12px;border:1px solid var(--line);border-radius:8px;overflow-wrap:anywhere}
+.score-focus p {margin:6px 0}
+.score-focus textarea {display:block;width:100%;margin:8px 0;box-sizing:border-box}
+.score-focus .score-issue strong {color:var(--bad)}

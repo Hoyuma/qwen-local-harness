@@ -5,6 +5,9 @@ sessionStorage.setItem("score-tab", tab);
 const submissions = new WeakSet();
 const latest = new WeakMap();
 const normalized = value => value.normalize("NFKC").replace(/\s/g, "").toLowerCase();
+const pitchRequest = value => /^第?\d{1,4}小節目?(?:の(?:先頭|\d+音目))?は(?:ド|レ|ミ|ファ|ソ|ラ|シ|[a-g])[#♯♭b]?[0-8]?[。!]?$/.test(normalized(value));
+const rangeRequest = value => /\d小節/.test(normalized(value)) &&
+  /直し|修正|見比べ|照合|校正|見直|補[っ正]|確認して|付けて|つけて|訂正|読み直|チェックして/.test(value);
 export const scoreIntent = value => /^(?:この)?(?:楽譜を)?(?:musescoreに)?(?:打ち込|打ちこ|うちこ)んで(?:ください)?[!。?、.]*$/.test(normalized(value));
 
 function markLabel(mark) {
@@ -92,7 +95,7 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
     }
     if (file?.size>4194304) { alert("通常の画像質問は4 MiBまでです。"); return true; }
     const jobs=target.turns.filter(t=>t.score);
-    if (!file && jobs.length && /^第?\d+小節目?(?:の(?:先頭|\d+音目))?は/.test(normalized(target.draft))) {
+    if (!file && jobs.length && (pitchRequest(target.draft) || rangeRequest(target.draft))) {
       if (jobs.length!==1) { alert("対象の楽譜カードの「修正を指定」から入力してください。"); return true; }
       const submit=latest.get(jobs[0]);
       if (submit) submit(target.draft);
@@ -107,7 +110,7 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
     const body=el("div",{}), error=el("p",{role:"alert",class:"score-error"});
     node.append(el("div",{class:"turn-head"},el("strong",{},"楽譜の打ち込み"),el("small",{},job.slice(0,8))),body,error);
     if (!allowed(target)) { body.textContent=permission;return node; }
-    let busy=false;
+    let busy=false, showPlan;
     const live=()=>node.isConnected && current()===target && turn.score===job;
     async function act(action,extra={}) {
       if (!live() || busy) return;
@@ -116,13 +119,17 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
         const data=await request(target,job,action,action==="status"?{compact:true}:extra);
         if (!live()) return;
         error.textContent="";
+        if (action==="focus_plan") { showPlan(data,extra.text);return; }
         if (data.deleted) {
           target.turns.splice(target.turns.indexOf(turn),1);
           if (target.turns.length) await saveChat(target);
           else if (!target.temporary) await control("delete",{id:target.id,answers:[]});
           render();return;
         }
-        if (action==="correct") { if (target.draft===extra.text) target.draft="";render();return; }
+        if (action==="correct" || action==="focus") {
+          if (target.draft===extra.text) target.draft="";
+          render();return;
+        }
         draw(data);
       } catch(e) {
         error.textContent=e.message;
@@ -133,6 +140,7 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
       } finally { busy=false; }
     }
     function draw(s) {
+      latest.delete(turn);
       const version={serial:s.serial,best:s.best};
       const button=(label,op,args={})=>link(label,()=>act(op,{...version,...args}));
       const summary = el("div",{class:"score-summary",role:"status"},
@@ -155,13 +163,30 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
       }
       if (s.best) {
         if (s.mapped && (s.unchecked || ["中断","失敗"].includes(s.stage))) tools.append(button("この版から校正を再開","resume"));
-        if (s.mapped) tools.append(button("全区間を精密再校正","recheck"));
-        tools.append(button("最良版を開く","open"),button("初版を開く","initial"),
-          link("修正を指定",()=>{
-            const text=prompt("例　3小節目の先頭はファ♯");
-            if (text) act("correct",{...version,text});
-          }));
-        latest.set(turn,text=>act("correct",{...version,text}));
+        if (s.mapped && !s.focus) tools.append(button("全区間を精密再校正","recheck"));
+        tools.append(button("最良版を開く","open"),button("初版を開く","initial"));
+        const editor=el("section",{class:"score-focus",hidden:true});
+        const textBox=el("textarea",{rows:2,maxlength:600,"aria-label":"楽譜の修正指示",
+          placeholder:"24〜27小節はトレモロだよ、原譜と見比べて直して"});
+        const selection=el("div",{});
+        textBox.oninput=()=>selection.replaceChildren();
+        function submit(text) {
+          if (s.focus) { error.textContent="表示中の部分校正を採用または終了してから次の指示を入力してください。";return; }
+          if (pitchRequest(text)) return act("correct",{...version,text});
+          editor.hidden=false;
+          textBox.value=text;
+          selection.replaceChildren();
+          editor.scrollIntoView({block:"nearest"});
+          if (text.trim()) act("focus_plan",{...version,text});
+          else textBox.focus();
+        }
+        if (!s.focus) tools.append(link("修正を指定",()=>submit("")));
+        latest.set(turn,submit);
+        editor.append(el("strong",{},"原譜を見ながら部分校正"),
+          el("p",{class:"small"},"原譜の小節番号、または「通し25〜28小節」と修正内容を入力してください。"),
+          textBox,el("div",{class:"toolbar"},link("対象を確認",()=>submit(textBox.value)),
+            link("閉じる",()=>{editor.hidden=true;})),selection);
+        body.append(editor);
         if (s.accepted) tools.append(button("変更を戻す","undo"));
         const labels={title:"曲名",subtitle:"副題",composer:"作曲",arranger:"編曲",orchestrator:"管弦楽法",lyricist:"作詞"};
         if (s.metadata && Object.keys(s.metadata).length) body.append(el("dl",{class:"score-credits"},
@@ -171,10 +196,10 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
           "再度開くと別の編集用コピーを作ります。再校正は保存した最良版が対象です。長休符などで通し番号と原譜の小節番号が異なります。要確認にない区間にも誤りが残ることがあります。"));
         const view=el("div",{class:"score-preview"});
         let generation=0;
-        async function inspect(index) {
+        async function inspect(index,candidate=false) {
           const token=++generation;
           try {
-            const r=await request(target,job,"preview",{...version,index});
+            const r=await request(target,job,"preview",{...version,index,candidate});
             if (!live() || token!==generation) return;
             const b=r.bar;
             view.replaceChildren(el("p",{},b.part," ／ 通し ",index+1,"（XML ",b.number,"） ",
@@ -187,22 +212,78 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
             const canvas=el("canvas",{width:bitmap.width,height:bitmap.height});
             canvas.getContext("2d").drawImage(bitmap,0,0);
             bitmap.close();
-            view.append(el("small",{},(r.stacked?"上　原譜　／　下　最良版":"左　原譜　／　右　最良版")+"　（クリックで拡大）"),canvas);
-            canvas.onclick=()=>canvas.classList.toggle("zoom");
+            const caption=(r.stacked?"上　原譜　／　下　":"左　原譜　／　右　")+(candidate?"修正案":"最良版");
+            const frame=el("div",{class:"score-image"},canvas);
+            const toggle=link("拡大",()=>{
+              const zoomed=canvas.classList.toggle("zoom");
+              toggle.textContent=zoomed?"縮小":"拡大";
+              if (!zoomed) frame.scrollTo(0,0);
+            });
+            canvas.style.setProperty("--zoom-size",Math.min(1800,canvas.width*2)+"px");
+            canvas.onclick=()=>toggle.click();
+            view.append(el("div",{class:"toolbar"},el("small",{},caption),toggle),frame);
           } catch(e) { error.textContent=e.message; }
         }
         const panel=el("details",{},el("summary",{},"要確認・小節を比較（"+s.holds.length+"件）"));
         const field=el("input",{type:"number",min:1,max:s.measures,value:(s.holds[0]?.index||0)+1});
-        const jump=index=>link("通し "+(index+1),()=>{
+        let nextCandidate=false;
+        function show(index,candidate=false) {
           field.value=index+1;
-          if (panel.open) inspect(index);
-          else panel.open=true;
-        });
+          if (!panel.open) {
+            nextCandidate=candidate;panel.open=true;
+          } else inspect(index,candidate);
+          panel.scrollIntoView({block:"nearest"});
+        }
+        const jump=index=>link("通し "+(index+1),()=>show(index));
+        showPlan=(plan,text)=>{
+          if (textBox.value!==text) return;
+          const input=(value,label)=>el("input",{type:"number",min:1,max:s.measures,value,"aria-label":label});
+          const first=input(plan.start,"開始の通し番号"),last=input(plan.end,"終了の通し番号");
+          const status=el("div",{role:"status"});
+          const run=link("この範囲だけQwenで校正",()=>act("focus",{...version,text,
+            start:first.valueAsNumber,end:last.valueAsNumber}));
+          function refresh() {
+            const a=first.valueAsNumber,b=last.valueAsNumber;
+            run.disabled=!(Number.isInteger(a)&&Number.isInteger(b)&&a>0&&a<=b&&b<=s.measures);
+            if (run.disabled) {status.textContent="原譜で位置を確認し、通し番号を指定してください。";return;}
+            status.replaceChildren(el("p",{},"対象 "+(b-a+1)+" 区間　XML "+plan.numbers[a-1]+" 〜 "+plan.numbers[b-1]),
+              el("div",{class:"toolbar"},link("先頭の原譜を確認",()=>show(a-1)),
+                a===b?null:link("末尾の原譜を確認",()=>show(b-1))));
+          }
+          first.oninput=last.oninput=refresh;
+          selection.replaceChildren(el("strong",{},plan.mode+" "+plan.first+" 〜 "+plan.last+" 小節"),
+            el("p",{},"通し番号は推定を含みます。弱起・長休符・練習番号によるずれを確認してください。"),
+            el("small",{},plan.anchors.map(([i,n])=>"練習 "+n+" → 通し "+i).join("　")),
+            el("div",{class:"toolbar"},"通し",first,"〜",last),status,run);
+          refresh();selection.scrollIntoView({block:"nearest"});
+        };
+        if (s.focus) {
+          const result=el("section",{class:"score-focus"},el("strong",{},"部分校正　通し "+s.focus.start+" 〜 "+s.focus.end),
+            el("p",{},"採用するまで最良版は変わりません。括弧内は四分音符を1とした音の長さです。"));
+          for (const row of s.focus.changes) result.append(el("div",{class:"score-issue"},
+            el("div",{class:"toolbar"},jump(row.index),link("原譜と修正案",()=>show(row.index,true)),
+            row.marks.map(markLabel).join("　")),row.removed?el("strong",{},"音数が減ります　"):null,
+            row.before+" → "+row.after));
+          const messages=new Map();
+          for (const {index,reason} of s.focus.messages) {
+            if (!messages.has(reason)) messages.set(reason,[]);
+            messages.get(reason).push(jump(index));
+          }
+          for (const [reason,links] of messages) result.append(el("div",{class:"toolbar"},...links,reason));
+          result.append(el("div",{class:"toolbar"},s.focus.changes.length?button("この修正案を採用","focus_accept"):null,
+            button(s.focus.changes.length?"見送る":"閉じる","focus_discard")));
+          body.append(result);
+        }
         const gaps=s.holds.filter(h=>h.gap);
         if (gaps.length) {
           const priority=el("details",{},el("summary",{},"音抜け検査の要確認（"+gaps.length+"件）"));
           for (const h of gaps) priority.append(el("div",{},jump(h.index),"　",h.reason));
           body.append(priority);
+        }
+        if (s.directed?.length) {
+          const history=el("details",{},el("summary",{},"採用した部分校正"));
+          for (const row of s.directed) history.append(el("div",{},jump(row.index),"　",row.marks.map(markLabel).join("　")));
+          body.append(history);
         }
         if (s.changes?.length) {
           const changes=el("details",{},el("summary",{},"自動補完した音符・記号・練習番号"));
@@ -211,7 +292,7 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
           body.append(changes);
         }
         panel.append(el("div",{class:"toolbar"},field,link("小節を表示",()=>inspect(Number(field.value)-1))),view);
-        panel.ontoggle=()=>{if(panel.open)inspect(Number(field.value)-1);};
+        panel.ontoggle=()=>{if(panel.open)inspect(Number(field.value)-1,nextCandidate);nextCandidate=false;};
         const issues=el("div",{});
         panel.append(issues);
         function showIssues(start) {
