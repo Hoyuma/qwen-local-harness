@@ -199,6 +199,11 @@ main button.help:hover span,main button.help:focus span {display:block;font-size
 .score-job summary {cursor:pointer;font-weight:600}
 .score-summary {background:var(--bg);padding:12px;border-radius:8px;margin:8px 0}
 .score-summary p {margin:6px 0}
+.score-credits {display:flex;flex-wrap:wrap;gap:8px 24px;margin:14px 0}
+.score-credits div {min-width:0}
+.score-credits dt {font-size:.85em;color:var(--muted)}
+.score-credits dd {margin:2px 0;overflow-wrap:anywhere}
+.score-job details {margin:10px 0}
 .score-issue {border-top:1px solid var(--line);padding:10px 0}
 .score-error {color:var(--bad)}
 .score-preview {overflow:auto;max-width:100%}

@@ -22,7 +22,8 @@ def intent(value):
     text = re.sub(r"\s", "", unicodedata.normalize("NFKC", value)).lower()
     return bool(
         re.fullmatch(
-            r"(?:この)?(?:楽譜を)?(?:musescoreに)?(?:打ち込|打ちこ|うちこ)んで(?:ください)?[!。?、.]*", text
+            r"(?:この)?(?:楽譜を)?(?:musescoreに)?(?:打ち込|打ちこ|うちこ)んで(?:ください)?[!。?、.]*",
+            text,
         )
     )
 
@@ -48,7 +49,10 @@ def upload(data):
         )
     else:
         url = data.get("url")
-        require(isinstance(url, str) and len(url) < 25 << 20, "楽譜を1点添付してください（18 MiB まで）")
+        require(
+            isinstance(url, str) and len(url) < 25 << 20,
+            "楽譜を1点添付してください（18 MiB まで）",
+        )
         match = re.match("data:(?:image/(png|jpeg)|application/(pdf));base64,", url)
         require(match, "PDF・PNG・JPEG を添付してください")
         raw = base64.b64decode(url[match.end() :], validate=True)
@@ -87,7 +91,11 @@ class Scores:
         s = pipeline.read_json(path)
         require(s["job"] == job)
         if s["busy"] and job not in self.active:
-            s.update(busy=False, stage="中断", reason="前回のサービスが停止しました。自動再実行はしません")
+            s.update(
+                busy=False,
+                stage="中断",
+                reason="前回のサービスが停止しました。自動再実行はしません",
+            )
             self.save(s)
         return s
 
@@ -179,18 +187,29 @@ class Scores:
                 )
             ):
                 saved = self.service.sql(
-                    "SELECT body FROM chats WHERE id IN (?,?)", data["chat"], str(uuid.UUID(data["chat"]))
+                    "SELECT body FROM chats WHERE id IN (?,?)",
+                    data["chat"],
+                    str(uuid.UUID(data["chat"])),
                 )
                 require(saved and any(t.get("score") == job for t in json.loads(saved[0]["body"])["turns"]))
                 s.update(owner=owner, epoch=self.epoch, session=digest(session.encode()))
                 self.save(s)
                 return self.public(s)
-            require(s["owner"] == owner and s["epoch"] == self.epoch, "このタブでは操作できません")
+            require(
+                s["owner"] == owner and s["epoch"] == self.epoch,
+                "このタブでは操作できません",
+            )
             folder = adapters.safe(base / str(s["attempt"]))
             if op == "start":
-                require(s["fingerprint"] == fingerprint, "同じ送信 ID に異なる添付または範囲があります")
+                require(
+                    s["fingerprint"] == fingerprint,
+                    "同じ送信 ID に異なる添付または範囲があります",
+                )
             elif op == "cancel":
-                require(s["stage"] not in ("起動要求済み", "完了", "確認待ち"), "起動要求後は取り消せません")
+                require(
+                    s["stage"] not in ("起動要求済み", "完了", "確認待ち"),
+                    "起動要求後は取り消せません",
+                )
                 require(
                     s["busy"]
                     and data.get("attempt") == s["attempt"]
@@ -210,7 +229,10 @@ class Scores:
                     require(s["stage"] in ("失敗", "中断") and not s["best"] and not self.active)
                     with adapters.safe(base / "original").open("rb") as saved:
                         value = hashlib.file_digest(saved, lambda: signature(s["kind"], s["pages"]))
-                    require(value.hexdigest() == s["fingerprint"], "保存された原譜が変わっています")
+                    require(
+                        value.hexdigest() == s["fingerprint"],
+                        "保存された原譜が変わっています",
+                    )
                     return self.start(s, base)
                 require(s["best"], "利用できる版がありません")
                 if op == "preview":
@@ -234,7 +256,9 @@ class Scores:
                         item["deferred"] = True
                     s["stage"] = "確認待ち" if s["holds"] else "完了"
                     self.save(s)
-                elif op in ("undo", "open", "initial", "resume"):
+                elif op in ("undo", "open", "initial", "resume", "recheck"):
+                    if op == "recheck":
+                        require(s["mapped"], "原譜との位置対応を確認できません")
                     if op == "resume":
                         require(s["mapped"] and (s["unchecked"] or s["stage"] in ("失敗", "中断")))
                     require(op != "undo" or s["history"])
@@ -246,6 +270,14 @@ class Scores:
     def public(self, s, *, compact=False):
         keys = "completed_pages span elapsed job busy serial stage reason best initial opened page measures target vision calls checked unchecked holds rejected attempt operation mapped"
         result = {key: s.get(key) for key in keys.split()}
+        result["metadata"] = s.get("metadata", {})
+        result["review_measures"] = len({h["index"] for h in s["holds"] if "index" in h})
+        if not s["busy"]:
+            result["changes"] = [
+                {"index": h["index"], "marks": h["proposal"].get("marks", [])}
+                for h in s["history"]
+                if "marks" in h["proposal"]
+            ]
         if s["busy"] and s.get("started_at"):
             result["elapsed"] = round(max(s["elapsed"], time.time() - s["started_at"]), 1)
         if compact and s["busy"]:
@@ -267,6 +299,9 @@ class Scores:
             holds=[],
             rejected=[],
             pending=[],
+            tried=0,
+            metadata={},
+            header_done=False,
             survey_rev=None,
             completed_pages=0,
             span=[],
@@ -289,7 +324,7 @@ class Scores:
         job = s["job"]
         require(self.service.lifecycle != "stopping", "サービスを停止中です")
         cancelled = threading.Event()
-        timed = op in ("start", "resume")
+        timed = op in ("start", "resume", "recheck")
         previous = s["elapsed"]
         s.update(
             started_at=time.time() - previous if timed else None,

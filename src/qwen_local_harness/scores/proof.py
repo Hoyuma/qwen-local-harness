@@ -1,0 +1,371 @@
+"""Revision-bound single-measure review with source-only reads and post-render checks."""
+
+import re
+import zipfile
+from fractions import Fraction
+from xml.etree import ElementTree as ET
+
+from PIL import ImageOps
+
+from . import adapters, compare, detail, music, notation, reader, review
+from .music import Problem, require
+
+
+class Budget(Exception):
+    """Stop between calls without marking the current measure evaluated."""
+
+
+def native(folder):
+    with zipfile.ZipFile(adapters.safe(folder / "score.mscz")) as archive:
+        names = music.members(archive)
+        paths = [p for p in names if p.endswith(".mscx") and "/" not in p]
+        require(len(paths) == 1)
+        return music.parse(archive.read(paths[0]), geometry=True, assembled=True)
+
+
+def enlarged(image):
+    im = image.copy()
+    im.thumbnail((1000, 500))
+    return ImageOps.expand(im.resize((im.width * 2, im.height * 2)), 12, fill=255)
+
+
+def valid(items):
+    result = []
+    for raw in items:
+        try:
+            mark = notation.normalize(raw)
+        except Problem:
+            continue
+        if mark not in result:
+            result.append(mark)
+    return result
+
+
+def note_delta(bar, rev, value):
+    m = re.fullmatch(r"n([1-9]\d{0,2})=([A-G][#b]?[0-8]|\d{1,2}(?:/\d{1,2})?)", value)
+    if not m or int(m[1]) > len(bar["events"]):
+        return None
+    event = bar["events"][int(m[1]) - 1]
+    field = "pitch" if m[2][0].isalpha() else "duration"
+    if event[field] == m[2] or bar["complex"]:
+        return None
+    return review.propose(bar, rev, event, "set_" + field, event[field], m[2], "Qwen 画像照合")
+
+
+def full_group(bar, count):
+    """A printed number over one uniform group must also fill exactly the known meter."""
+    events = bar["events"]
+    if (
+        not events
+        or str(len(events)) != count
+        or bar["end"] == bar["expected"]
+        or len({e["duration"] for e in events}) != 1
+        or not Fraction(events[0]["duration"])
+    ):
+        return []
+    normal = Fraction(bar["expected"]) / Fraction(events[0]["duration"])
+    return valid([f"tuplet:1:{count}:{normal}"])
+
+
+class Proof:
+    def __init__(self, pipeline, cfg):
+        self.p = pipeline
+        self.s, self.cfg = pipeline.s, cfg
+        self.views = detail.Views(pipeline.folder)
+        self.update = pipeline.update
+
+    def ask(self, spec):
+        from .pipeline import limit
+
+        if self.s["calls"] >= limit("INFERENCES", float("inf")):
+            raise Budget("推論回数上限")
+        self.p.check()
+        self.update(calls=self.s["calls"] + 1)
+        return reader.ask(self.p.service, self.cfg, self.p.check, *spec)
+
+    def candidate(self):
+        from .pipeline import limit
+
+        count = self.s.get("tried", 0)
+        if count >= limit("CANDIDATES", float("inf")):
+            raise Budget("候補数上限")
+        self.update(tried=count + 1)
+
+    def hold(self, i, reason, **extra):
+        row = {"index": i, "reason": reason, "proof": True, **extra}
+        if row not in self.s["holds"]:
+            self.update(holds=self.s["holds"] + [row])
+
+    def credits(self, root):
+        path = adapters.safe(self.p.source / "header.png")
+        if not path.is_file() or self.s.get("header_done"):
+            return
+        self.update(stage="表題・作編曲者を照合")
+        image = adapters.load(path)
+        a = self.ask(reader.credits(image))
+        image.thumbnail((1350, 650))
+        b = self.ask(reader.credits(ImageOps.expand(image, 16, fill=255)))
+        old = notation.metadata(root)
+        additions = {}
+        for k in a:
+            if not a[k] and not b[k]:
+                continue
+            if a[k] and a[k] == b[k] and k not in old:
+                additions[k] = notation.clean(a[k])
+            elif a[k] != b[k] or old.get(k) != a[k]:
+                self.hold(0, "楽曲情報の読み取り不一致 " + k, header=True)
+        if additions:
+            self.candidate()
+            new = notation.add_metadata(root, additions)
+            rev = self.p.validated_render(new, None)
+            score = native(self.p.folder / rev)
+            visible = " ".join(score.itertext())
+            require(
+                all(v in visible for v in additions.values()),
+                "楽曲情報を再読込できません",
+            )
+            self.p.accept(rev, None, {"credits": additions}, False, self.s["holds"])
+        self.update(header_done=True)
+
+    def heading(self, i):
+        path = adapters.safe(self.p.source / f"heading{i}.png")
+        framed = path.is_file()
+        if not framed and i == 0:
+            path = adapters.safe(self.p.source / "opening.png")
+        if not path.is_file():
+            return []
+        image = adapters.load(path)
+        a = self.ask(reader.heading(image, framed))
+        b = self.ask(reader.heading(enlarged(image), framed))
+        if framed and (not a["rehearsal"] or a["rehearsal"] != b["rehearsal"]):
+            self.hold(i, "枠付き練習記号の読み取り不一致")
+            return []
+        if a["tempo"] != b["tempo"] or a["words"] != b["words"]:
+            self.hold(i, "速度・演奏指示の読み取り不一致")
+        return valid([k + ":" + v for k, v in a.items() if v and v == b[k] and (framed or k != "rehearsal")])
+
+    def verify(self, rev, i, additions, pitches):
+        root = native(self.p.folder / rev)
+        measures = root.findall("./Score/Staff/Measure")
+        require(len(measures) == self.s["measures"], "再読込後の小節数が一致しません")
+        m = measures[i]
+        if pitches:
+            require(
+                m.findtext(".//TremoloTwoChord/subtype") == "c32",
+                "二音トレモロを再読込できません",
+            )
+            expected = [12 * (int(p[-1]) + 1) + "C D EF G A B".index(p[0]) + int("#" in p) for p in pitches]
+            require(
+                [int(n.text) for n in m.findall(".//Note/pitch")] == expected,
+                "トレモロの音高が不一致",
+            )
+            return
+        for mark in additions:
+            kind, _, value = mark.partition(":")
+            if kind in ("words", "rehearsal"):
+                tags = (
+                    ("RehearsalMark",) if kind == "rehearsal" else ("StaffText", "Expression", "SystemText")
+                )
+                require(
+                    any(
+                        value == "".join(t.itertext()).strip()
+                        for tag in tags
+                        for t in m.findall(".//" + tag + "/text")
+                    ),
+                    "文字を再読込できません",
+                )
+            elif kind == "tempo":
+                unit, number = value.split("=")
+                bpm = int(number) * music.TYPES[unit.rstrip(".")] * (1.5 if unit.endswith(".") else 1)
+                require(
+                    any(
+                        abs(float(t.findtext("tempo", "0")) * 60 - bpm) < 0.001 for t in m.findall(".//Tempo")
+                    ),
+                    "速度を再読込できません",
+                )
+            elif kind == "tuplet":
+                _, actual, normal = value.split(":")
+                require(
+                    any(
+                        t.findtext("normalNotes") == normal and t.findtext("actualNotes") == actual
+                        for t in m.findall(".//Tuplet")
+                    ),
+                    "連符比を再読込できません",
+                )
+            elif kind in ("pair", "tremolo"):
+                tag = "TremoloTwoChord" if kind == "pair" else "TremoloSingleChord"
+                subtype = ("c" if kind == "pair" else "r") + str(4 << int(value.split(":")[1]))
+                require(
+                    any(t.text == subtype for t in m.findall(".//" + tag + "/subtype")),
+                    "トレモロの線数を確認",
+                )
+            elif kind == "trill":
+                require(
+                    any("trill" in (n.text or "").lower() for n in m.findall(".//subtype")),
+                    "トリルを確認",
+                )
+            elif kind in ("segno", "coda"):
+                require(
+                    any(e.text == kind for e in m.findall(".//text/sym") + m.findall(".//Marker/label")),
+                    "反復記号を再読込できません",
+                )
+            else:
+                require(kind == "repeat")
+                tag = "startRepeat" if value == "forward" else "endRepeat"
+                require(m.find(".//" + tag) is not None, "記号を再読込できません")
+        before, after = self.views.render(self.s["best"], i), self.views.render(rev, i)
+        require(detail.png(before) != detail.png(after), "再描画で変化を確認できません")
+
+    def symbols(self, i, bars, items, pitches=None):
+        from .pipeline import score
+
+        self.candidate()
+        self.update(stage="記号を再描画して照合", target=[i + 1])
+        root = score(self.p.folder / self.s["best"])
+        new = (
+            notation.restore_pair(root, bars, i, pitches) if pitches else notation.apply(root, bars, i, items)
+        )
+        rev = self.p.validated_render(new, i)
+        self.verify(rev, i, items, pitches)
+        self.p.accept(rev, i, {"marks": items, "pitches": pitches}, False, self.s["holds"])
+        if pitches:
+            self.hold(i, "二音トレモロを補完。音高・強弱・スラーを確認")
+        return music.inspect(new)
+
+    def measure(self, i, bars):
+        from .pipeline import crop, limit
+
+        source = self.views.source(i)
+        small = crop(self.p.source, i)
+        headings = self.heading(i)
+        for turn in range(1, min(10, limit("PASSES", 3)) + 1):
+            rev = self.s["best"]
+            self.update(stage=f"Qwen 精密校正 {turn}巡目", target=[i + 1])
+            bar = bars[i]
+            answer = self.ask(reader.survey(source, self.views.render(rev, i), bar))
+            finding = answer["finding"]
+            marks = bar["marks"]
+            pair = compare.ledger_pair(small, bar)
+            if pair and not marks and bar["events"][0]["pitch"] in pair:
+                bars = self.symbols(i, bars, ["pair:1:3"], pair)
+                continue
+            if compare.tremolo_strokes(small) and "pair:1:3" not in marks:
+                self.hold(i, "二音トレモロの音符・拍数を確認")
+                return bars
+            missing = [
+                m for m in valid(answer["missing"]) if m not in marks and not m.startswith("rehearsal:")
+            ]
+            additions = [m for m in headings if m not in marks]
+            if bar["end"] != bar["expected"] and len(bar["events"]) >= 3:
+                count = self.ask(reader.tuplet(source))["count"]
+                group = full_group(bar, count)
+                if group and group[0] not in marks:
+                    additions.extend(group)
+            if missing and not additions:
+                reread = valid(self.ask(reader.read(source))["marks"])
+                for m in reread:
+                    if m in marks or m in additions or m.startswith("rehearsal:"):
+                        continue
+                    if headings and m.startswith(("tempo:", "words:")):
+                        continue
+                    if m.startswith("repeat:") and not compare.repeat_dots(small, m.split(":")[1]):
+                        continue
+                    if m in missing:
+                        additions.append(m)
+            if additions:
+                bars = self.symbols(i, bars, additions)
+                continue
+            a = compare.feature(small, bar)
+            b = compare.feature(crop(self.p.folder / rev, i), bar)
+            evidence = next(compare.evidence(bar, a, b), None)
+            if evidence:
+                n, action, before, after, why = evidence
+                proposal = review.propose(bar, rev, bar["events"][n], action, before, after, why)
+            else:
+                proposal = note_delta(bar, rev, answer["correction"])
+            if proposal:
+                self.candidate()
+                self.p.change(i, proposal, False)
+                if self.s["best"] != rev:
+                    from .pipeline import score
+
+                    bars = music.inspect(score(self.p.folder / self.s["best"]))
+                    continue
+                return bars
+            if finding != "match" or answer["missing"] or answer["correction"]:
+                label = reader.FINDINGS[finding] if finding != "match" else "記号・音符の対応"
+                self.hold(
+                    i,
+                    "原譜と照合 " + label + ("　" + "、".join(missing) if missing else ""),
+                )
+            elif a and b and a != b:
+                self.hold(i, "原譜と描画で記号の位置または形が異なります")
+            return bars
+        self.hold(i, "修正後の再照合が巡回上限に達しました")
+        return bars
+
+    def run(self, bars):
+        from .pipeline import score
+
+        self.update(stage="原譜の欄外を含めて画像化", vision="精密校正中")
+        detail.source_views(self.p.folder, self.s, self.p.check)
+        checked = set(self.s["checked"])
+        reason = "精密校正終了"
+        try:
+            try:
+                self.credits(score(self.p.folder / self.s["best"]))
+            except (ValueError, OSError, KeyError, ET.ParseError, zipfile.BadZipFile):
+                self.p.check()
+                self.hold(0, "表題・作編曲者の照合を完了できません", header=True)
+            for i in range(len(bars)):
+                if i + 1 in checked:
+                    continue
+                self.p.check()
+                self.update(target=[i + 1])
+                before = self.s["best"]
+                try:
+                    bars = self.measure(i, bars)
+                except (
+                    ValueError,
+                    OSError,
+                    KeyError,
+                    ET.ParseError,
+                    zipfile.BadZipFile,
+                ) as exc:
+                    self.p.check()
+                    if self.s["best"] != before:
+                        bars = music.inspect(score(self.p.folder / self.s["best"]))
+                    why = str(exc) if isinstance(exc, (Problem, reader.Incomplete)) else "照合結果が不明です"
+                    incomplete = isinstance(exc, reader.Incomplete)
+                    self.hold(i, why, retry=incomplete)
+                    self.update(rejected=self.s["rejected"] + [{"index": i, "reason": why}])
+                    if incomplete:
+                        reason = "画像校正に未評価の区間があります"
+                        if not reader.available(self.p.service):
+                            reason = "画像モデル未接続"
+                            break
+                        continue
+                checked.add(i + 1)
+                holds = [
+                    h
+                    for h in self.s["holds"]
+                    if h["index"] != i
+                    or h.get("deferred")
+                    or not (h.get("structure") or h.get("retry") or h.get("fallback"))
+                ]
+                if bars[i]["issues"]:
+                    holds.append(
+                        {
+                            "index": i,
+                            "reason": "、".join(bars[i]["issues"]),
+                            "structure": True,
+                        }
+                    )
+                self.update(
+                    checked=sorted(checked),
+                    unchecked=len(bars) - len(checked),
+                    holds=holds,
+                )
+        except Budget as stop:
+            reason = str(stop)
+        self.update(vision=f"Qwen 精密校正 {len(checked)}区間", target=[], reason=reason)

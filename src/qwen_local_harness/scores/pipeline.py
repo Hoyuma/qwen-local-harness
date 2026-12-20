@@ -6,7 +6,18 @@ import os
 import time
 from xml.etree import ElementTree as ET
 
-from . import adapters, batches, compare, geometry, music, review
+from . import (
+    adapters,
+    batches,
+    compare,
+    detail,
+    geometry,
+    music,
+    notation,
+    proof,
+    reader,
+    review,
+)
 from .music import Problem, require
 
 
@@ -40,7 +51,15 @@ def preview(folder, rev, index, mapped=True):
         len(read_json(folder / "source/map.json")) == len(bars) == len(read_json(folder / rev / "map.json"))
     )
     image = compare.pair_image([(index, left, right)]) if mapped and matched and left and right else b""
-    return {"bar": bars[index], "image": base64.b64encode(image).decode()}
+    stacked = bool(image) and (folder / "source/details.ready").exists()
+    if stacked:
+        views = detail.Views(folder)
+        image = detail.pair(views.source(index), views.render(rev, index))
+    return {
+        "bar": bars[index],
+        "image": base64.b64encode(image).decode(),
+        "stacked": stacked,
+    }
 
 
 class Pipeline:
@@ -71,7 +90,8 @@ class Pipeline:
         total = len(root.findall("part/measure"))
         if len(coords) != total and len(root.findall("part")) == 1:
             paths = sorted(
-                directory.glob("print*.png"), key=lambda p: int(p.stem.split("-")[-1]) if "-" in p.stem else 1
+                directory.glob("print*.png"),
+                key=lambda p: int(p.stem.split("-")[-1]) if "-" in p.stem else 1,
             )
             if paths and adapters.print_positions(directory, self.choices, self.check):
                 coords = geometry.remap(directory, directory, paths, total, check=self.check) or coords
@@ -88,10 +108,17 @@ class Pipeline:
         bars = music.inspect(root)
         self.update(stage="MuseScore で初版を描画", measures=len(bars))
         rev, printed = self.draw(root)
-        issues += [{"index": i, "reason": "、".join(b["issues"])} for i, b in enumerate(bars) if b["issues"]]
+        issues += [
+            {"index": i, "reason": "、".join(b["issues"]), "structure": True}
+            for i, b in enumerate(bars)
+            if b["issues"]
+        ]
         for i in supplements:
             issues.append(
-                {"index": i, "reason": "末尾の全音符を座標と拍子から補完しました。音を確認してください"}
+                {
+                    "index": i,
+                    "reason": "末尾の全音符を座標と拍子から補完しました。音を確認してください",
+                }
             )
         mapped = aligned and len(coords) == len(printed) == len(bars) and len(root.findall("part")) == 1
         if not mapped:
@@ -102,7 +129,13 @@ class Pipeline:
                 }
             )
         self.update(
-            best=rev, initial=rev, holds=issues, mapped=mapped, vision="画像校正は未実施", unchecked=len(bars)
+            best=rev,
+            initial=rev,
+            holds=issues,
+            mapped=mapped,
+            vision="画像校正は未実施",
+            unchecked=len(bars),
+            metadata=notation.metadata(root),
         )
         if mapped:
             self.audit(bars)
@@ -120,16 +153,22 @@ class Pipeline:
 
     def audit(self, bars):
         rev = self.s["best"]
+        if self.service and (self.folder / rev / "score.mscz").exists():
+            cfg = reader.available(self.service)
+            if cfg:
+                proof.Proof(self, cfg).run(bars)
+                return
         features = self.features(rev, bars)
         order = sorted(
-            range(len(bars)), key=lambda i: not (bars[i]["issues"] or features[i][0] != features[i][1])
+            range(len(bars)),
+            key=lambda i: not (bars[i]["issues"] or features[i][0] != features[i][1]),
         )
         proposals = {}
         holds = list(self.s["holds"])
         for i in order:
             original, drawn = features[i]
             if (not original or not drawn) and not bars[i]["issues"]:
-                holds.append({"index": i, "reason": "記号の対応を確定できません"})
+                holds.append({"index": i, "reason": "記号の対応を確定できません", "fallback": True})
             elif original and drawn and original != drawn:
                 holds.append({"index": i, "reason": "原譜と描画で記号の位置または形が異なります"})
             for n, action, before, after, why in compare.evidence(bars[i], original, drawn):
@@ -149,7 +188,9 @@ class Pipeline:
             [j for j in range(i, min(i + 4, len(bars))) if j in remaining] for i in range(0, len(bars), 4)
         ]
         groups = sorted(
-            filter(bool, groups), key=lambda group: min(priorities[i] for i in group), reverse=True
+            filter(bool, groups),
+            key=lambda group: min(priorities[i] for i in group),
+            reverse=True,
         )
         unavailable = False
         while groups:
@@ -197,7 +238,8 @@ class Pipeline:
             )
         label = "Qwen 画像校正 " + str(len(evaluated)) + "件" if evaluated else "画像校正は未実施"
         self.update(
-            vision=label + ("（" + "、".join(sorted(set(errors))) + "）" if errors else ""), target=[]
+            vision=label + ("（" + "、".join(sorted(set(errors))) + "）" if errors else ""),
+            target=[],
         )
         # A model suggestion for an old revision must never be replayed on a changed bar.
         for i, p in list(proposals.items())[: limit("CANDIDATES", len(proposals))]:
@@ -216,7 +258,12 @@ class Pipeline:
                 if not matches:
                     self.update(
                         holds=self.s["holds"]
-                        + [{"index": i, "reason": "別の版での提案です。再確認してください"}]
+                        + [
+                            {
+                                "index": i,
+                                "reason": "別の版での提案です。再確認してください",
+                            }
+                        ]
                     )
                     continue
                 p = dict(p, revision=self.s["best"])
@@ -224,7 +271,11 @@ class Pipeline:
                 self.change(i, p, False)
             except (Problem, OSError, ValueError) as exc:
                 self.check()
-                self.reject(i, p, str(exc) if isinstance(exc, Problem) else "候補を描画できません")
+                self.reject(
+                    i,
+                    p,
+                    str(exc) if isinstance(exc, Problem) else "候補を描画できません",
+                )
         self.update(
             pending=[],
             reason="候補数上限" if len(proposals) > limit("CANDIDATES", len(proposals)) else "照合終了",
@@ -236,6 +287,21 @@ class Pipeline:
             holds=self.s["holds"] + [{"index": i, "reason": reason, "proposal": p}],
         )
 
+    def validated_render(self, new, index):
+        candidate, coords = self.draw(new)
+        actual = score(self.folder / candidate)
+        bars = music.inspect(new)
+        require(
+            ET.tostring(actual) == ET.tostring(new) and len(coords) == len(bars) and self.s["mapped"],
+            "対象外の変更または小節対応の不一致",
+        )
+        old_features = self.features(self.s["best"], bars)
+        new_features = self.features(candidate, bars)
+        for j, (before, after) in enumerate(zip(old_features, new_features)):
+            if index != j and before[1] is not None:
+                require(after[1] == before[1], "対象外の記号が変化しました")
+        return candidate
+
     def change(self, i, p, manual):
         rev = self.s["best"]
         require(p["revision"] == rev, "古い版の提案です")
@@ -244,18 +310,11 @@ class Pipeline:
         bar = bars[i]
         new = music.apply(root, bars, i, p)
         self.update(stage="候補を再描画", target=[i + 1])
-        candidate, coords = self.draw(new)
-        actual = music.inspect(score(self.folder / candidate))
-        require(
-            actual == music.inspect(new) and len(coords) == len(bars) and self.s["mapped"],
-            "対象外の変更または小節対応の不一致",
-        )
-        old_features = self.features(rev, bars)
-        new_features = self.features(candidate, actual)
-        for j, (before, after) in enumerate(zip(old_features, new_features)):
-            if i != j and before[1] is not None:
-                require(after[1] == before[1], "対象外の記号が変化しました")
-        source, drawn = old_features[i]
+        candidate = self.validated_render(new, i)
+        actual = music.inspect(new)
+        source = compare.feature(crop(self.source, i), bar)
+        drawn = compare.feature(crop(self.folder / rev, i), bar)
+        changed = compare.feature(crop(self.folder / candidate, i), actual[i])
         verified = any(
             bar["events"][n]["event_id"] == p["event_id"]
             and p["action"] == action
@@ -263,21 +322,67 @@ class Pipeline:
             for n, action, _, after, _ in compare.evidence(bar, source, drawn)
         )
         if not manual and not (
-            verified and source == new_features[i][1] and source != drawn and not actual[i]["issues"]
+            verified and source == changed and source != drawn and not actual[i]["issues"]
         ):
             self.reject(i, p, "独立した画像根拠または改善を確認できません")
             return
-        self.check()
-        history = self.s["history"] + [
-            {"rev": rev, "holds": self.s["holds"], "index": i, "proposal": p, "manual": manual}
+        holds = [
+            h
+            for h in self.s["holds"]
+            if h["index"] != i or h.get("boundary") or h.get("header") or "補完" in h["reason"]
         ]
-        holds = [h for h in self.s["holds"] if h["index"] != i or h.get("boundary") or "補完" in h["reason"]]
-        self.update(best=candidate, history=history, holds=holds, target=[], stage="変更を採用")
+        self.accept(candidate, i, p, manual, holds)
+
+    def accept(self, candidate, i, p, manual, holds):
+        self.check()
+        rev = self.s["best"]
+        history = self.s["history"] + [
+            {
+                "rev": rev,
+                "holds": self.s["holds"],
+                "index": i,
+                "proposal": p,
+                "manual": manual,
+            }
+        ]
+        self.update(
+            best=candidate,
+            history=history,
+            holds=holds,
+            target=[],
+            stage="変更を採用",
+            metadata=notation.metadata(score(self.folder / candidate)),
+        )
 
     def work(self, operation, item=None):
         self.check()
         if operation == "start":
             self.prepare()
+        elif operation == "recheck":
+            cfg = reader.available(self.service)
+            require(cfg, "画像対応のローカルモデルを起動してください")
+            bars = music.inspect(score(self.folder / self.s["best"]))
+            holds = [
+                h
+                for h in self.s["holds"]
+                if h.get("boundary") or h.get("deferred") or h.get("proposal") or "補完" in h["reason"]
+            ]
+            holds.extend(
+                {"index": i, "reason": "、".join(b["issues"]), "structure": True}
+                for i, b in enumerate(bars)
+                if b["issues"]
+            )
+            self.update(
+                holds=holds,
+                checked=[],
+                unchecked=len(bars),
+                pending=[],
+                header_done=False,
+                calls=0,
+                tried=0,
+                rejected=[],
+            )
+            proof.Proof(self, cfg).run(bars)
         elif operation == "resume":
             self.audit(music.inspect(score(self.folder / self.s["best"])))
         elif operation == "apply":
@@ -286,6 +391,11 @@ class Pipeline:
             previous = self.s["history"][-1]
             self.update(
                 best=previous["rev"],
+                metadata=notation.metadata(score(self.folder / previous["rev"])),
+                checked=[],
+                unchecked=self.s["measures"],
+                header_done=False,
+                pending=[],
                 holds=previous["holds"],
                 history=self.s["history"][:-1],
                 reason="前の版に戻しました",

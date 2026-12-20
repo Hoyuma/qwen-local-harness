@@ -137,7 +137,13 @@ def evidence(bar, source, drawn):
             and event["alter"] == "0"
             and sum(e["pitch"][0] == event["pitch"][0] for e in bar["events"]) == 1
         ):
-            yield index, "set_alter", "0", "1", "原譜で音符左のシャープの縦線と横線を検出"
+            yield (
+                index,
+                "set_alter",
+                "0",
+                "1",
+                "原譜で音符左のシャープの縦線と横線を検出",
+            )
         if (
             original[1] == "half"
             and printed[1] == "filled"
@@ -174,3 +180,71 @@ def map_pages(images, directory, check=None):
             crop.save(directory / f"bar{len(coords)}.png")
             coords.append({"page": page + 1, "box": box})
     return coords
+
+
+def tremolo_strokes(crop):
+    """Three broad, equally spaced beams between whole notes above the staff."""
+    if not crop:
+        return None
+    cols = []
+    for x in range(30, crop.width - 30):
+        runs = groups(y for y in range(60) if crop.getpixel((x, y)) < 130)
+        beams = [r for r in runs if 6 <= len(r) <= 11]
+        if len(beams) == 3 and all(11 <= b[0] - a[0] <= 17 for a, b in itertools.pairwise(beams)):
+            cols.append(x)
+    found = [g for g in groups(cols) if 29 <= len(g) <= 48]
+    if len(found) == 1:
+        return found[0][0], found[0][-1]
+
+
+def ledger_pair(crop, bar):
+    """Recover two isolated whole heads only when the beams and ledger geometry agree."""
+    strokes = tremolo_strokes(crop)
+    if not strokes or bar["clef"] != "G2" or bar["key"] != "0" or bar["expected"] != "4":
+        return None
+    if len(bar["events"]) != 1 or bar["events"][0]["duration"] != "4" or bar["complex"]:
+        return None
+    pitches = []
+    for left, right in ((0, strokes[0]), (strokes[1] + 1, crop.width)):
+        cols = [x for x in range(left, right) if sum(crop.getpixel((x, y)) < 130 for y in range(60)) > 10]
+        runs = [g for g in groups([x for g in groups(cols) if len(g) >= 2 for x in g], 10) if len(g) >= 3]
+        if not runs or not 23 <= runs[-1][-1] - runs[-1][0] <= 32:
+            return None
+        mid = (runs[-1][0] + runs[-1][-1]) // 2
+
+        def black(x, y):
+            return crop.getpixel((x, y)) < 130
+
+        centers = [
+            y
+            for y in range(8, 48, 8)
+            if all(sum(black(x, j) for j in range(y - 5, y + 6)) >= 8 for x in (mid - 9, mid + 9))
+            and sum(black(mid, j) for j in range(y - 5, y + 6)) < 6
+            and all(any(black(mid, j + k) for k in (-2, -1, 0, 1, 2)) for j in (y - 7, y + 7))
+        ]
+        if len(centers) != 1:
+            return None
+        acc = groups([x for g in runs[:-1] for x in g if sum(black(x, y) for y in range(60)) >= 21])
+        sharp = len(acc) == 2 and all(2 <= len(g) <= 5 for g in acc) and 6 <= acc[1][0] - acc[0][0] <= 11
+        if len(runs) > 1 and not sharp:
+            return None
+        step = "GFEDCBA"[centers[0] // 8]
+        pitches.append(step + ("#" if sharp else "") + ("6" if step in "CDEF" else "5"))
+    return pitches
+
+
+def repeat_dots(crop, direction):
+    """Both dots must be isolated in adjacent staff spaces at the same end of the bar."""
+    if not crop or crop.width < 24:
+        return False
+    if direction == "backward":
+        crop = ImageOps.mirror(crop)
+    for x in range(5, min(crop.width - 5, 38)):
+        if all(
+            sum(crop.getpixel((x + dx, y + dy)) < 130 for dx in range(-2, 3) for dy in range(-2, 3)) >= 16
+            and all(crop.getpixel((x + dx, y)) > 160 for dx in (-5, 5))
+            and all(crop.getpixel((x, y + dy)) > 160 for dy in (-5, 5))
+            for y in (88, 104)
+        ):
+            return True
+    return False
