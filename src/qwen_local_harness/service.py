@@ -19,6 +19,7 @@ from starlette.routing import Route
 
 from . import chat_tools, jobs, runtime, tasks, vision
 from .workspace import atomic_write
+from .scores import Scores, Problem
 from .agent import TOOL_CALL_TEXT, TOOL_MARKUP
 
 
@@ -143,6 +144,7 @@ class Service:
             protected.append(sources.projects_file.parent)
         if policy:
             protected.append(Path(policy).parent)
+        self.scores = Scores(self)
         self.tools = chat_tools.Tools(self.db, protected)
         with closing(sqlite3.connect(self.db)) as db:
             db.executescript("""
@@ -170,7 +172,7 @@ class Service:
 
     def exit_app(self):
         with self.lock:
-            if self.lifecycle in ("starting", "stopping") or self.active or self.queue or any(
+            if self.lifecycle in ("starting", "stopping") or self.scores.active or self.active or self.queue or any(
                 change["status"] in ("waiting", "running") for change in self.changes.values()
             ):
                 return response("busy", 409)
@@ -272,6 +274,12 @@ class Service:
         try:
             data = await read(request)
             op = data.pop("op")
+            if op == "score":
+                try:
+                    session = request.headers.get("x-qwen-console")
+                    return JSONResponse(await anyio.to_thread.run_sync(self.scores.control, session, data))
+                except Problem as error:
+                    return response("refused", 409, message=str(error))
             if op in TOOL_OPS:
                 try:
                     return JSONResponse(await anyio.to_thread.run_sync(self.tool_op, op, data))
@@ -377,7 +385,8 @@ class Service:
             if op == "shutdown":
                 with self.lock:
                     if (
-                        self.active
+                        self.scores.active
+                        or self.active
                         or self.queue
                         or any(c["status"] in ("running", "waiting") for c in self.changes.values())
                     ):
@@ -750,7 +759,7 @@ class Service:
             raise ValueError
         return self.generate(cfg, uid, messages, tokens, temperature, response_format=response_format)
 
-    def generate(self, cfg, uid, messages, tokens, temperature, tools=None, names=(), ticket_id=None, response_format=None):
+    def generate(self, cfg, uid, messages, tokens, temperature, tools=None, names=(), ticket_id=None, response_format=None, check=None):
         if (
             type(tokens) is not int
             or not 1 <= tokens <= MAX_OUTPUT_TOKENS
@@ -776,6 +785,8 @@ class Service:
         try:
             while time.monotonic() < deadline:
                 with self.lock:
+                    if check:
+                        check()
                     if ticket[0] in self.abandoned:
                         self.abandoned.discard(ticket[0])
                         status = "cancelled"
@@ -840,7 +851,8 @@ class Service:
                 body.update(tools=tools, tool_choice="auto", parallel_tool_calls=False)
             if response_format is not None:
                 body["response_format"] = response_format
-            result = runtime.http(cfg, "/v1/chat/completions", body, timeout=GENERATION_TIMEOUT)
+            timeout = min(GENERATION_TIMEOUT, check()) if check else GENERATION_TIMEOUT
+            result = runtime.http(cfg, "/v1/chat/completions", body, timeout=timeout)
             choice = result["choices"][0]
             if tools is not None:
                 message, problems = reply_message(choice, names)

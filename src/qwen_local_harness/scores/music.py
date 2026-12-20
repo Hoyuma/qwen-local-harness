@@ -1,0 +1,305 @@
+"""Read bounded partwise scores. Keep the tree intact and address notes by ordinal, never XPath input."""
+
+import copy
+import json
+import re
+import zipfile
+from fractions import Fraction as Q
+from pathlib import PurePosixPath
+from xml.etree import ElementTree as ET
+
+LIMIT = 12 << 20
+
+
+class Problem(ValueError):
+    """Only these short, operator-facing messages may cross the console boundary."""
+
+
+def require(ok, message="楽譜の形式または容量を確認してください"):
+    if not ok:
+        raise Problem(message)
+
+
+def parse(raw, *, geometry=False):
+    require(0 < len(raw) <= LIMIT)
+    text = raw.decode("utf-8-sig")
+    require("\0" not in text and "<!ENTITY" not in text and "<![" not in text)
+    text = re.sub(
+        r'<!DOCTYPE\s+score-partwise\s+PUBLIC\s+"[^"]+"\s+"https?://www.musicxml.org/dtds/partwise.dtd"\s*>',
+        "",
+        text,
+    )
+    require("<!DOCTYPE" not in text)
+    root = ET.fromstring(text)
+    if geometry:
+        return root
+    for node in root.iter():
+        require(node.tag.split("}")[-1].lower() not in {"script", "image", "credit-image", "link", "include"})
+        require(not any(k.split("}")[-1].lower() in {"href", "source", "src", "base"} for k in node.attrib))
+    return root
+
+
+def members(archive, limit=64 << 20):
+    entries = archive.infolist()
+    require(len(entries) <= 2048 and sum(i.file_size for i in entries) <= limit)
+    names = {i.filename for i in entries}
+    require(len(names) == len(entries))
+    for name in names:
+        require(
+            not name.startswith("/")
+            and "\\" not in name
+            and ":" not in name
+            and ".." not in PurePosixPath(name).parts
+        )
+    return names
+
+
+def read_score(path):
+    require(0 < path.stat().st_size <= LIMIT)
+    if path.suffix.lower() == ".mxl":
+        with zipfile.ZipFile(path) as archive:
+            members(archive)
+            refs = parse(archive.read("META-INF/container.xml")).findall(".//{*}rootfile")
+            require(len(refs) == 1, "MXL の楽譜が一意ではありません")
+            name = refs[0].attrib["full-path"]
+            require(archive.getinfo(name).file_size <= LIMIT)
+            raw = archive.read(name)
+    else:
+        raw = path.read_bytes()
+    root = parse(raw)
+    require(
+        root.tag == "score-partwise" and root.find("part/measure/note") is not None, "有効な楽章がありません"
+    )
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
+TYPES = {
+    "breve": 8,
+    "whole": 4,
+    "half": 2,
+    "quarter": 1,
+    "eighth": Q(1, 2),
+    "16th": Q(1, 4),
+    "32nd": Q(1, 8),
+    "64th": Q(1, 16),
+}
+VALUES = {
+    str(Q(d) * factor): (name, dots)
+    for name, d in TYPES.items()
+    for dots, factor in enumerate([1, Q(3, 2), Q(7, 4)])
+}
+ACC = {"-1": "flat", "0": "natural", "1": "sharp"}
+
+
+def pitch(note):
+    if note.find("rest") is not None:
+        return "rest"
+    step = note.findtext("pitch/step", "?")
+    alt = str(Q(note.findtext("pitch/alter", "0")))
+    return step + {"0": "", "1": "#", "-1": "b"}.get(alt, "?") + note.findtext("pitch/octave", "")
+
+
+def inspect(root):
+    bars = []
+    parts = root.findall("part")
+    require(parts and len({p.get("id") for p in parts}) == len(parts))
+    for part in parts:
+        div, meter, clef, key, transpose, staves = None, None, "", "0", "", 1
+        for index, measure in enumerate(part.findall("measure"), 1):
+            pos = end = last = Q()
+            events, issues = [], []
+            complex_bar = any(
+                n.tag
+                in {
+                    "chord",
+                    "grace",
+                    "cue",
+                    "time-modification",
+                    "tie",
+                    "tied",
+                    "slur",
+                    "multiple-rest",
+                    "repeat",
+                    "ending",
+                    "backup",
+                    "forward",
+                    "unpitched",
+                    "tuplet",
+                    "octave-shift",
+                }
+                for n in measure.iter()
+            )
+            for item in measure:
+                if item.tag == "attributes":
+                    if item.find("divisions") is not None:
+                        div = Q(item.findtext("divisions"))
+                        require(div > 0)
+                    if item.find("time") is not None:
+                        t = item.find("time")
+                        meter = [(b.text, u.text) for b, u in zip(t.findall("beats"), t.findall("beat-type"))]
+                    if item.find("clef") is not None:
+                        clef = item.findtext("clef/sign", "") + item.findtext("clef/line", "")
+                    key = item.findtext("key/fifths", key)
+                    transpose = item.findtext("transpose/chromatic", transpose)
+                    staves = int(item.findtext("staves", str(staves)))
+                    complex_bar |= bool(events)
+                if item.tag not in ("backup", "forward", "note"):
+                    continue
+                require(div is not None, "divisions がありません")
+                grace = item.find("grace") is not None
+                length = Q() if grace else Q(item.findtext("duration", "0")) / div
+                require(grace or length > 0)
+                if item.tag == "backup":
+                    pos -= length
+                    if pos < 0:
+                        issues.append("声部の開始位置")
+                    continue
+                if item.tag == "forward":
+                    pos += length
+                else:
+                    if item.find("chord") is None:
+                        last, pos = pos, pos + length
+                    end = max(end, last + length)
+                    kind = item.findtext("type")
+                    dots = len(item.findall("dot"))
+                    if kind in TYPES and not grace and item.find("rest[@measure='yes']") is None:
+                        scale = Q(item.findtext("time-modification/normal-notes", "1")) / Q(
+                            item.findtext("time-modification/actual-notes", "1")
+                        )
+                        if Q(TYPES[kind]) * (2 - Q(1, 2**dots)) * scale != length:
+                            issues.append("音価と付点")
+                    events.append(
+                        {
+                            "event_id": "n" + str(len(events) + 1),
+                            "original": item.get("id"),
+                            "voice": item.findtext("voice", "1"),
+                            "start": str(last),
+                            "duration": str(length),
+                            "pitch": pitch(item),
+                            "accidental": item.findtext("accidental", ""),
+                            "alter": str(Q(item.findtext("pitch/alter", "0"))),
+                        }
+                    )
+                end = max(end, pos)
+            expected = sum(sum(map(int, b.split("+"))) * Q(4, int(u)) for b, u in meter or [])
+            pickup = measure.get("implicit") == "yes" or (index == 1 and end < expected)
+            if not expected:
+                issues.append("拍子未確定")
+            elif end != expected and not (pickup and end < expected):
+                issues.append("拍数 " + str(end) + " / " + str(expected))
+            complex_bar |= (
+                len(parts) != 1
+                or staves > 1
+                or bool(transpose)
+                or len({e["voice"] for e in events}) > 1
+                or not events
+            )
+            if complex_bar:
+                issues.append("複声・特殊記号などは手動確認")
+            bars.append(
+                {
+                    "part": part.attrib["id"],
+                    "measure_index": index,
+                    "number": measure.get("number"),
+                    "meter": meter,
+                    "clef": clef,
+                    "key": key,
+                    "transpose": transpose,
+                    "divisions": str(div),
+                    "events": events,
+                    "issues": issues,
+                    "complex": complex_bar,
+                }
+            )
+    require(0 < len(bars) <= 3000, "小節数を確認し、楽譜を分割してください")
+    return bars
+
+
+FIELDS = {
+    "revision",
+    "part",
+    "measure_index",
+    "voice",
+    "event_id",
+    "action",
+    "before",
+    "after",
+    "evidence",
+    "decision",
+}
+
+
+def proposal(raw, rev, bar):
+    def unique(pairs):
+        require(len(dict(pairs)) == len(pairs))
+        return dict(pairs)
+
+    require(isinstance(raw, str) and len(raw) < 4096)
+    p = json.loads(raw, object_pairs_hook=unique)
+    if p == {"decision": "pass"}:
+        return None
+    require(isinstance(p, dict) and set(p) == FIELDS and p["decision"] == "propose")
+    require(
+        p["revision"] == rev
+        and type(p["measure_index"]) is int
+        and all(p[k] == bar[k] for k in ("part", "measure_index"))
+    )
+    require(
+        isinstance(p["evidence"], str)
+        and 0 < len(p["evidence"]) <= 200
+        and not re.search(r"[:\\/<>\x00-\x1f]", p["evidence"])
+    )
+    event = next(
+        (e for e in bar["events"] if e["event_id"] == p["event_id"] and e["voice"] == p["voice"]), None
+    )
+    require(event and not bar["complex"], "対象の声部・記号を自動変更できません")
+    field = {"set_alter": "alter", "set_duration": "duration", "set_pitch": "pitch"}.get(p["action"])
+    require(field and all(type(p[k]) in (int, str) for k in ("before", "after")))
+    before, after = str(p["before"]), str(p["after"])
+    require(before == event[field] and after != before)
+    if field == "alter":
+        require(after in ACC and event["pitch"] != "rest" and before in ACC)
+    elif field == "duration":
+        require(after in VALUES and (Q(after) * Q(bar["divisions"])).denominator == 1)
+    else:
+        require(re.fullmatch("[A-G][#b]?[0-8]", after) and event["pitch"] != "rest")
+    return p
+
+
+def apply(root, bars, index, p):
+    """Apply exactly one validated delta to a private copy. Never change the original."""
+    out = copy.deepcopy(root)
+    bar = bars[index]
+    p = proposal(json.dumps(p), p["revision"], bar)
+    m = out.findall("part/measure")[index]
+    n = int(p["event_id"][1:]) - 1
+    note = m.findall("note")[n]
+    after = str(p["after"])
+    if p["action"] == "set_duration":
+        require(
+            any(issue.startswith("拍数 ") for issue in bar["issues"]), "元の拍数に問題がないため保留します"
+        )
+        kind, dots = VALUES[after]
+        require(note.find("type") is not None and note.find("rest[@measure='yes']") is None)
+        note.find("duration").text = str(Q(after) * Q(bar["divisions"]))
+        note.find("type").text = kind
+        for dot in note.findall("dot"):
+            note.remove(dot)
+        for _ in range(dots):
+            note.insert(list(note).index(note.find("type")) + 1, ET.Element("dot"))
+    else:
+        target = note.find("pitch")
+        if p["action"] == "set_pitch":
+            target.find("step").text, target.find("octave").text = after[0], after[-1]
+            after = str(("#" in after) - ("b" in after))
+        if target.find("alter") is None:
+            target.insert(1, ET.Element("alter"))
+        target.find("alter").text = after
+        if note.find("accidental") is None:
+            pos = list(note).index(note.find("type")) + 1 + len(note.findall("dot"))
+            note.insert(pos, ET.Element("accidental"))
+        note.find("accidental").text = ACC[after]
+    checked = inspect(out)
+    require(checked[:index] + checked[index + 1 :] == bars[:index] + bars[index + 1 :])
+    require(not set(checked[index]["issues"]) - set(bar["issues"]), "変更後に構造の問題が増えました")
+    return out

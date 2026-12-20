@@ -1,0 +1,279 @@
+"""Trusted local executables and fixed, bounded conversion jobs."""
+
+import hashlib
+import importlib.util
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+from pathlib import Path
+
+from PIL import Image, ImageFilter, ImageOps
+
+from .. import procs
+from .music import members, parse, read_score, require
+
+
+def safe(path):
+    path = Path(path)
+    require(
+        path.is_absolute()
+        and not str(path).startswith(("\\\\", "//"))
+        and ":" not in str(path)[2:]
+        and path.resolve() == path,
+        "リンクや共有フォルダーは使用できません",
+    )
+    if os.name == "nt":
+        import ctypes
+
+        require(ctypes.windll.kernel32.GetDriveTypeW(path.anchor) == 3, "ローカルディスクを指定してください")
+    return path
+
+
+def discover(tool):
+    found = {}
+    if os.name != "nt":
+        return found
+    import winreg
+
+    exe = "Audiveris.exe" if tool == "audiveris" else "MuseScore*.exe"
+    pattern = r"Audiveris\.exe" if tool == "audiveris" else r"MuseScore\d*\.exe"
+    paths = []
+    override = os.environ.get("QWEN_SCORE_" + tool.upper())
+    if override:
+        paths.append(Path(override))
+    roots = [
+        Path(os.environ[k]) for k in ("ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA") if k in os.environ
+    ]
+    dirs = [Path(p) for p in os.get_exec_path()]
+    for root in roots:
+        dirs += [root / "QwenLocal/Audiveris", root / "Audiveris", root / "Programs/Audiveris"]
+        dirs.extend(root.glob("MuseScore*/bin"))
+        dirs.extend(root.glob("Programs/MuseScore*/bin"))
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall") as key:
+                for i in range(winreg.QueryInfoKey(key)[0]):
+                    try:
+                        with winreg.OpenKey(key, winreg.EnumKey(key, i)) as sub:
+                            if str(winreg.QueryValueEx(sub, "DisplayName")[0]).lower().startswith(tool):
+                                location = Path(winreg.QueryValueEx(sub, "InstallLocation")[0])
+                                dirs.extend([location, location / "bin"])
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    for folder in dict.fromkeys(dirs):
+        try:
+            paths.extend(safe(folder).glob(exe))
+        except (OSError, ValueError):
+            continue
+    for path in paths:
+        try:
+            if re.fullmatch(pattern, path.name, re.IGNORECASE) and safe(path).is_file():
+                key = hashlib.sha256(str(path).encode()).hexdigest()[:16]
+                found[key] = path
+        except (OSError, ValueError):
+            continue
+    return found
+
+
+def executable(tool, choices):
+    options = discover(tool)
+    key = choices.get(tool) or next(iter(options), None)
+    require(key in options, tool + " が見つかりません。添付欄で再診断してください")
+    return options[key]
+
+
+def diagnose():
+    result = {"pdf": importlib.util.find_spec("pypdfium2") is not None}
+    for tool in ("audiveris", "musescore"):
+        result[tool] = []
+        for key, path in discover(tool).items():
+            try:
+                opt = "-" if tool == "audiveris" else "--"
+                version = procs.check_output(
+                    [str(path), opt + "version"], stderr=subprocess.STDOUT, timeout=15
+                )
+                number = re.search(rb"\d+\.\d+(?:\.\d+)?", version)[0].decode()
+                label = f"{path.name} {number} · {key[:5]}"
+            except (OSError, TypeError, subprocess.SubprocessError):
+                label = path.name + " 版を確認できません"
+            result[tool].append({"id": key, "label": label})
+    return result
+
+
+def run(argv, cwd, check, timeout=120):
+    """Contain converters only. Suspend on Windows until the process tree belongs to our Job."""
+    check()
+    deadline = time.monotonic() + timeout
+    if os.name == "nt":
+        import win32event
+        import win32job
+        import win32process
+
+        job = win32job.CreateJobObject(None, "")
+        try:
+            info = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
+            info["BasicLimitInformation"]["LimitFlags"] = (
+                win32job.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | win32job.JOB_OBJECT_LIMIT_JOB_MEMORY
+            )
+            info["JobMemoryLimit"] = 4 << 30
+            win32job.SetInformationJobObject(job, win32job.JobObjectExtendedLimitInformation, info)
+            proc, thread, *_ = win32process.CreateProcess(
+                str(argv[0]),
+                subprocess.list2cmdline(argv),
+                None,
+                None,
+                False,
+                procs.creationflags(4),
+                None,
+                str(cwd),
+                win32process.STARTUPINFO(),
+            )
+            try:
+                win32job.AssignProcessToJobObject(job, proc)
+                win32process.ResumeThread(thread)
+            except Exception:
+                win32process.TerminateProcess(proc, 1)
+                raise
+            while win32event.WaitForSingleObject(proc, 150):
+                check()
+                require(time.monotonic() < deadline, "変換がタイムアウトしました")
+            code = win32process.GetExitCodeProcess(proc)
+        finally:
+            job.Close()
+    else:
+        proc = procs.popen(
+            argv, cwd=cwd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+        )
+        try:
+            while proc.poll() is None:
+                check()
+                require(time.monotonic() < deadline, "変換がタイムアウトしました")
+                time.sleep(0.1)
+            code = proc.returncode
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait()
+    check()
+    return code
+
+
+def decode(folder, kind, pages, check):
+    if kind == "pdf":
+        require(importlib.util.find_spec("pypdfium2"), "PDF には pypdfium2 が必要です")
+    code = run(
+        [sys.executable, "-I", str(Path(__file__).with_name("raster.py")), kind, pages], folder, check, 60
+    )
+    require(
+        code == 0, "形式・暗号化・寸法・ページ範囲を確認してください。PDF は12ページ以内に分割してください"
+    )
+    return json.loads((folder / "mapping.json").read_text())
+
+
+def load(path):
+    with Image.open(safe(path), formats=["PNG"]) as im:
+        require(im.width * im.height <= 32_000_000)
+        return im.convert("L")
+
+
+def recognize(folder, pages, choices, check):
+    exe = executable("audiveris", choices)
+    images = []
+    for i in range(len(pages)):
+        check()
+        im = ImageOps.autocontrast(load(folder / f"p{i}.png"))
+        if im.width >= 2200:
+            im = im.filter(ImageFilter.MinFilter(3))
+        images.append(im)
+    source = folder / ("book.png" if len(images) == 1 else "book.tif")
+    if len(images) == 1:
+        images[0].save(source)
+    else:
+        images[0].save(source, save_all=True, append_images=images[1:], compression="tiff_lzw")
+    output = folder / "omr"
+    output.mkdir()
+    code = run(
+        [
+            exe,
+            "-batch",
+            "-constant",
+            "org.audiveris.omr.text.tesseract.TesseractOCR.useOCR=false",
+            "-save",
+            "-export",
+            "-output",
+            output,
+            "--",
+            source,
+        ],
+        folder,
+        check,
+        300,
+    )
+    exports = [safe(p) for p in output.rglob("*") if p.suffix.lower() in (".musicxml", ".mxl", ".xml")]
+    books = list(output.rglob("*.omr"))
+    require(
+        code == 0 and exports and len(books) == 1, "Audiveris の出力が不完全です。ページを確認してください"
+    )
+    require(len(exports) == 1, "複数の楽章または出力があります。範囲を分けてください")
+    with zipfile.ZipFile(safe(books[0])) as archive:
+        members(archive, 256 << 20)
+        require(archive.getinfo("book.xml").file_size < 4 << 20)
+        book = parse(archive.read("book.xml"))
+        sheets = book.findall("sheet")
+        ids = [str(n + 1) for n in range(len(pages))]
+        require(
+            [s.get("number") for s in sheets] == ids
+            and all("PAGE" in s.findtext("steps", "").split() and s.get("invalid") != "true" for s in sheets)
+            and [s.get("sheet-number") for s in book.findall("score/page")] == ids,
+            "全ページの認識を確認できません。ページを分けてください",
+        )
+    raw = read_score(exports[0])
+    require(
+        len(parse(raw).findall("part[1]/measure/print[@new-page='yes']")) >= len(pages) - 1,
+        "MusicXML のページ対応が不明です。範囲を分けてください",
+    )
+    return raw
+
+
+def render(folder, choices, check):
+    exe = executable("musescore", choices)
+    mscz = folder / "score.mscz"
+    require(
+        run([exe, "-o", mscz, folder / "score.musicxml"], folder, check) == 0 and safe(mscz).is_file(),
+        "MuseScore の編集譜生成に失敗しました",
+    )
+    with zipfile.ZipFile(mscz) as archive:
+        require(any(x.endswith(".mscx") for x in members(archive)), "MSCZ の内容を確認できません")
+    require(
+        run([exe, "-r", "180", "-o", folder / "print.png", mscz], folder, check) == 0, "MSCZ を読み直せません"
+    )
+    numbered = {}
+    for file in folder.glob("print*.png"):
+        m = re.fullmatch(r"print(?:-(\d+))?\.png", file.name)
+        require(m and int(m[1] or 1) not in numbered)
+        numbered[int(m[1] or 1)] = file
+    require(
+        0 < len(numbered) <= 24 and sorted(numbered) == list(range(1, len(numbered) + 1)),
+        "描画ページが空または不連続です",
+    )
+    return [load(numbered[i]) for i in sorted(numbered)]
+
+
+def launch(folder, choices, check):
+    exe = executable("musescore", choices)
+    work = safe(folder.parents[2] / "edits")
+    work.mkdir(exist_ok=True)
+    with tempfile.NamedTemporaryFile(prefix="Score-", suffix=".mscz", dir=work, delete=False) as copy:
+        copy.write(safe(folder / "score.mscz").read_bytes())
+    check()
+    gui = procs.popen([exe, copy.name], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    threading.Thread(target=gui.wait, daemon=True).start()
