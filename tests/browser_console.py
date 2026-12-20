@@ -58,6 +58,19 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         page.on("dialog", lambda d: d.accept())
         page.goto(url)
         page.get_by_text("最初のプロジェクトを登録").wait_for()
+        page.get_by_role("button", name="チャット", exact=True).click()
+        page.locator("#chat-input").fill("作業中の下書き")
+        assert "application/pdf" not in page.locator("#attachment input").get_attribute("accept")
+        page.get_by_role("button", name="楽譜の打ち込み", exact=True).click()
+        page.locator("#score-file").set_input_files({"name": "sample.pdf", "mimeType": "application/pdf",
+                                                    "buffer": b"%PDF-test"})
+        page.get_by_placeholder("全ページ / 2-4").fill("2-3")
+        page.get_by_role("button", name="打ち込みを開始").wait_for()
+        page.get_by_role("button", name="チャット", exact=True).click()
+        assert page.locator("#chat-input").input_value() == "作業中の下書き"
+        page.locator("#chat-input").fill("")
+        page.get_by_role("button", name="ホーム", exact=True).click()
+        page.get_by_text("最初のプロジェクトを登録").wait_for()
         for project, status in [("在庫管理", "halted"), ("帳票出力", "paused")]:
             sessions = home / project / "sessions"
             write_task(sessions, status)

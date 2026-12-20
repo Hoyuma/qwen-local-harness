@@ -12,7 +12,7 @@ import unicodedata
 import uuid
 
 from ..workspace import atomic_write
-from . import adapters, directed, music, pipeline, review
+from . import adapters, alignment, directed, music, pipeline, review
 from .music import Problem, require
 
 
@@ -112,6 +112,35 @@ class Scores:
             except (ValueError, KeyError, OSError):
                 continue
 
+    def library(self, owner):
+        """Only independent jobs. Old chat cards retain their own restore check."""
+        rows = []
+        with self.lock:
+            if self.root.exists():
+                for child in adapters.safe(self.root).iterdir():
+                    if not re.fullmatch("[a-f0-9]{32}", child.name):
+                        continue
+                    try:
+                        s = self.read(child.name)
+                        if (
+                            not s.get("standalone")
+                            or s["temporary"]
+                            and (s["owner"] != owner or s["epoch"] != self.epoch)
+                        ):
+                            continue
+                        rows.append(
+                            {
+                                "job": s["job"],
+                                "created": s["created"],
+                                "temporary": s["temporary"],
+                                "title": s["metadata"].get("title", "")[:100],
+                                "stage": s["stage"],
+                            }
+                        )
+                    except (ValueError, KeyError, OSError):
+                        continue
+        return {"jobs": sorted(rows, key=lambda r: r["created"], reverse=True)}
+
     def control(self, session, data):
         require(
             session and data.get("mode") in ("ask", "full"),
@@ -120,12 +149,19 @@ class Scores:
         op = data["action"]
         if op == "diagnose":
             return adapters.diagnose()
+        if op == "library":
+            require(isinstance(data.get("tab"), str) and re.fullmatch("[0-9a-f]{32}", data["tab"]))
+            return self.library(digest((session + "|" + data["tab"]).encode()))
         for k in ("chat", "tab", "job"):
             require(isinstance(data[k], str) and re.fullmatch("[0-9a-f]{32}", data[k]))
         job = data["job"]
         temporary = data["temporary"]
         require(type(temporary) is bool)
         owner = digest((session + "|" + data["tab"]).encode())
+        standalone = data.get("standalone") is True
+        if standalone:
+            require(data["chat"] == job and data["mode"] == "ask")
+            require(op != "start" or data.get("button") is True)
         if op == "start":
             require(
                 intent(data.get("prompt")) or data.get("button") is True,
@@ -158,6 +194,7 @@ class Scores:
                 (base / "original").write_bytes(raw)
                 s = {
                     "job": job,
+                    "standalone": standalone,
                     "chat": data["chat"],
                     "owner": owner,
                     "epoch": self.epoch,
@@ -175,7 +212,8 @@ class Scores:
                 return self.start(s, base)
             s = self.read(job)
             require(
-                (s["chat"], s["mode"], s["temporary"]) == (data["chat"], data["mode"], temporary),
+                bool(s.get("standalone")) == standalone
+                and (s["chat"], s["mode"], s["temporary"]) == (data["chat"], data["mode"], temporary),
                 "会話または権限が異なります",
             )
             if (
@@ -186,12 +224,15 @@ class Scores:
                     or (s.get("session") != digest(session.encode()) and not s["busy"])
                 )
             ):
-                saved = self.service.sql(
-                    "SELECT body FROM chats WHERE id IN (?,?)",
-                    data["chat"],
-                    str(uuid.UUID(data["chat"])),
-                )
-                require(saved and any(t.get("score") == job for t in json.loads(saved[0]["body"])["turns"]))
+                if not standalone:
+                    saved = self.service.sql(
+                        "SELECT body FROM chats WHERE id IN (?,?)",
+                        data["chat"],
+                        str(uuid.UUID(data["chat"])),
+                    )
+                    require(
+                        saved and any(t.get("score") == job for t in json.loads(saved[0]["body"])["turns"])
+                    )
                 s.update(owner=owner, epoch=self.epoch, session=digest(session.encode()))
                 self.save(s)
                 return self.public(s)
@@ -235,6 +276,9 @@ class Scores:
                     )
                     return self.start(s, base)
                 require(s["best"], "利用できる版がありません")
+                if op in ("overlay", "overlay_save", "overlay_export"):
+                    require(s["mapped"], "原譜との位置対応を確認できません")
+                    return alignment.control(folder, s, data)
                 if op == "preview":
                     rev = s["best"]
                     if data.get("candidate") is True:

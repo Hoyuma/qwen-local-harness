@@ -674,6 +674,7 @@ async function start() {
     };
     const after = document.querySelector('nav#tabs button[data-view="tasks"]');
     after.after(el("button", {"data-view":"chat", onclick:()=>show("chat")}, "チャット"),
+      el("button", {"data-view":"scores", onclick:()=>show("scores")}, "楽譜の打ち込み"),
       el("button", {"data-view":"apps", onclick:()=>show("apps")}, "アプリ連携"));
   }
   show(state.view);
@@ -1046,29 +1047,24 @@ async function answerOnce(turn, answer, base, settings) {
 
 // Image bytes stay in the current window, outside the persisted chat record.
 const attachments = new WeakMap();
-const scores = scoreUI({el,link,select,control,attachments,saveChat,render,current:()=>chat});
+const scores = scoreUI({el,link,select,control,show,saveChat,render,visible:()=>state.view==="scores"});
+views.scores = scores.view;
 function attachImage(target, input) {
-  const file = el("input", {type:"file", accept:"image/png,image/jpeg,image/webp,image/gif,application/pdf", hidden:true});
+  const file = el("input", {type:"file", accept:"image/png,image/jpeg,image/webp,image/gif", hidden:true});
   const note = el("span",{class:"attachment",role:"status"});
-  const pick = link("＋ 画像・PDF",()=>file.click());
+  const pick = link("＋ 画像",()=>file.click());
   const update=()=>{
     const attachment=attachments.get(target);
     note.replaceChildren();
     if (attachment) {
       note.append(attachment.name+"　"+Math.ceil(attachment.size/1024)+" KiB　",link("外す",()=>{attachments.delete(target);update();}));
-      if (["application/pdf","image/png","image/jpeg"].includes(attachment.type)) note.append(scores.options(target,attachment));
     }
   };
   const load=async f=>{
     if (!f) return;
-    if (f.type==="application/pdf") {
-      if (f.size>128*1024*1024) { alert("PDFは128 MiB以内で選んでください。");return; }
-      attachments.set(target,{pdf:f,name:f.name,size:f.size,type:f.type,id:crypto.randomUUID().replaceAll("-",""),choices:{}});
-      update();input.focus();return;
-    }
-    if (!file.accept.split(",").includes(f.type) || f.size>18*1024*1024) { alert("画像は18 MiB以内で選んでください。"); return; }
+    if (!file.accept.split(",").includes(f.type) || f.size>4*1024*1024) { alert(ERRORS.invalid_image); return; }
     const reader = new FileReader();
-    reader.onload=()=>{attachments.set(target,{url:reader.result,name:f.name,size:f.size,type:f.type,id:crypto.randomUUID().replaceAll("-",""),choices:{}});if (!input.isConnected && target===chat) render();else {update();input.focus();}};
+    reader.onload=()=>{attachments.set(target,{url:reader.result,name:f.name,size:f.size,type:f.type});if (!input.isConnected && target===chat) render();else {update();input.focus();}};
     reader.onerror=()=>alert(ERRORS.invalid_image);
     reader.readAsDataURL(f);
   };
@@ -1098,7 +1094,6 @@ async function generate(count, retry=false) {
   const last = target.turns.at(-1);
   const image = attachments.get(retry ? last : target);
   if (retry && last?.score) return;
-  if (!retry && scores.intercept(target,image)) return;
   if (retry && last?.hadImage && !image) {alert("再生成するには画像をもう一度添付して新しく送信してください。");return;}
   if (!retry && !target.draft.trim() && !image) return;
   if (!retry && !target.draft.trim()) target.draft="画像の文字を正確に書き起こしてください。";
@@ -1289,7 +1284,7 @@ function openChat(next) {
 
 function turnsView() {
   const nodes = chat.turns.map((t, n) => {
-    if (t.score) return scores.card(chat,t);
+    if (t.score) return scores.legacy(chat,t);
     const isLast = n === chat.turns.length - 1;
     const busy = run && run.turn === t;
     const done = t.answers.filter(a => a.status === "done").length;
@@ -1417,7 +1412,7 @@ views.chat = async () => {
       el("div", {class: "toolbar"}, link("＋ 新しい会話", () => openChat(conversation())), link("一時会話", () => openChat(conversation([], true))))),
     el("p", {class: "muted"}, [s.mode === "off" ? "ツールなし" : MODE_LABEL[s.mode], n_ctx ? kilo(n_ctx) : null,
       folder ? "フォルダー " + folder.name : "ファイル操作なし", s.mode !== "off" && s.web ? "検索語と URL は外部へ" : "外部への送信なし",
-      chat.temporary ? "一時会話（楽譜データは別途ローカル保存）" : "ローカル保存"].filter(Boolean).join("　·　")),
+      chat.temporary ? "一時会話" : "ローカル保存"].filter(Boolean).join("　·　")),
     el("div", {class: "chat"},
       el("aside", {class: "card conversations"}, el("h2", {}, "会話"),
         chats.length ? chats.map(c => el("button", {type: "button", class: "conversation" + (c.id === chat.id ? " active" : ""),

@@ -510,6 +510,76 @@ class ReviewTests(unittest.TestCase):
         self.request("start", url="data:image/png;base64," + base64.b64encode(buf.getvalue()).decode())
         return self.finish()
 
+    def test_independent_library_restore_and_temporary_isolation(self):
+        from qwen_local_harness.scores import Scores
+
+        self.req.update(standalone=True, chat=self.req["job"], button=True)
+        self.start(False)
+        self.assertEqual(self.service.sql("SELECT id FROM chats"), [])
+        self.assertEqual(self.request("library")["jobs"][0]["job"], self.req["job"])
+        with self.assertRaises(ValueError):
+            self.request("status", standalone=False)
+        with self.assertRaises(ValueError):
+            self.request("restore", tab=ident())
+        self.service.scores = Scores(self.service)
+        with self.assertRaises(ValueError):
+            self.request("status")
+        self.assertEqual(self.request("restore")["best"], "r0")
+        job = ident()
+        self.req.update(temporary=True, job=job, chat=job)
+        self.start(False)
+        self.assertEqual(len(self.request("library")["jobs"]), 2)
+        self.assertEqual(len(self.request("library", tab=ident())["jobs"]), 1)
+        self.service.scores = Scores(self.service)
+        with self.assertRaises(ValueError):
+            self.request("restore")
+        self.assertEqual(len(self.request("library")["jobs"]), 1)
+
+    def test_overlay_persists_only_positions_with_revision_and_digest(self):
+        import hashlib
+        import json
+        import zipfile
+
+        self.raw = self.raw.replace(b"<note>", b'<direction placement="above"><direction-type>'
+                                    b'<words>Solo</words></direction-type></direction><note>')
+        result = self.start(False)
+        self.assertFalse(self.request("library")["jobs"])
+        overlay = self.request("overlay", result, index=0)
+        self.assertTrue(overlay["image"])
+        entry = overlay["intervals"][0]
+        self.assertEqual(entry["region"]["page"], 1)
+        note, mark = entry["points"]
+        self.assertEqual(mark["text"], "Solo")
+        note.update(u=0.173, text="E3")
+        mark.update(v=-3.6)
+        entry["region"]["w"] = 0.7
+        for key, bad in (("u", -1), ("v", float("nan")), ("id", "n9")):
+            with patch.dict(note, {key: bad}), self.assertRaises(ValueError):
+                self.request("overlay_save", result, token=overlay["token"], changes=[entry])
+        with patch.dict(entry["region"], {"w": 1}), self.assertRaises(ValueError):
+            self.request("overlay_save", result, token=overlay["token"], changes=[entry])
+        saved = self.request("overlay_save", result, token=overlay["token"], changes=[entry])
+        with self.assertRaises(ValueError):
+            self.request("overlay_save", result, token=overlay["token"], changes=[entry])
+        with self.assertRaises(ValueError):
+            self.request("overlay", dict(result, serial=0), index=0)
+        with self.assertRaises(ValueError):
+            self.request("overlay", result, index=1)
+        restored = self.request("overlay", result, index=0)["intervals"][0]
+        self.assertEqual(restored["points"][0]["text"], "D4")
+        self.assertEqual(restored["points"][0]["u"], 0.173)
+        self.assertEqual(restored["points"][1]["v"], -3.6)
+        self.assertEqual(restored["region"]["w"], 0.7)
+        data = self.request("overlay_export", result, token=saved["token"])
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(data["zip"]))) as archive:
+            doc = json.loads(archive.read("alignment.json"))
+            self.assertEqual(doc["intervals"], [restored])
+            self.assertEqual(doc["musicxmlSha256"], hashlib.sha256(archive.read("score.musicxml")).hexdigest())
+        xml = self.home / ".scores" / self.req["job"] / "1/r0/score.musicxml"
+        xml.write_bytes(xml.read_bytes() + b" ")
+        with self.assertRaises(ValueError):
+            self.request("overlay_export", result, token=saved["token"])
+
     def test_visual_corroboration_and_undo(self):
         result = self.start(True)
         self.assertEqual(result["automatic"], 1, result)
