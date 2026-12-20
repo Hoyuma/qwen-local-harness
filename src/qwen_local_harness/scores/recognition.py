@@ -199,3 +199,68 @@ def tails(folder, root, coords, paths, check):
         previous = part[i - 1].get("number", str(i))
         part[i].set("number", previous + "a")
     return final
+
+
+def join_stems(folder, root, coords, paths, extra, check):
+    """A stem touching a low head can split off an empty sliver before an H rest."""
+    from .layout import rest_number
+
+    part = root.find("part")
+    dest = folder / "source"
+    dropped = set()
+    for i, m in enumerate(part):
+        if not 0 < i < len(part) - 1 or len(m) or i in extra or part[i - 1].find("note/pitch") is None:
+            continue
+        check()
+        a, b, c = coords[i - 1 : i + 2]
+        x, y, end, low = a["box"]
+        u, v, right, _ = b["box"]
+        space = (low - y) / 12
+        if not (
+            a["page"] == b["page"] == c["page"]
+            and u == end
+            and right == c["box"][0]
+            and abs(y - v) < 4
+            and abs(y - c["box"][1]) < 6
+            and 2 * space < right - u < 6 * space
+            and part[i + 1].find("note/rest[@measure='yes']") is not None
+            and rest_number(adapters.load(dest / f"bar{i + 1}.png")) is not None
+        ):
+            continue
+        page = adapters.load(paths[a["page"] - 1])
+        region = page.crop((x, y, right, low)).resize((round(16 * (right - x) / space), 192))
+        boundary = round(16 * (end - x) / space)
+        if not 24 <= boundary < region.width - 10:
+            continue
+
+        def ink(x, y, region=region):
+            return region.getpixel((x, y)) < 145
+
+        # A full barline reaches the top rule. A stem starts below it, on a notehead.
+        if (
+            any(ink(k, l) for k in range(boundary - 3, boundary + 4) for l in range(66, 69))
+            or not any(
+                sum(ink(k, l) for l in range(73, 125)) >= 48 for k in range(boundary - 3, boundary + 4)
+            )
+            or sum(ink(k, l) for k in range(boundary - 21, boundary - 3) for l in (122, 123, 132, 133)) < 14
+            or not any(
+                sum(ink(k, l) for l in range(65, 128)) >= 59 for k in range(region.width - 5, region.width)
+            )
+        ):
+            continue
+        a["box"] = [x, y, right, low]
+        a["stem_split"] = end
+        region.save(dest / f"bar{i - 1}.png")
+        dropped.add(i)
+    if dropped:
+        part[:] = [m for i, m in enumerate(part) if i not in dropped]
+        extra[:] = [n - sum(i < n for i in dropped) for n in extra]
+        keep = []
+        for i, c in enumerate(coords):
+            if i in dropped:
+                continue
+            if len(keep) != i:
+                check()
+                (dest / f"bar{len(keep)}.png").write_bytes(adapters.safe(dest / f"bar{i}.png").read_bytes())
+            keep.append(c)
+        coords[:] = keep

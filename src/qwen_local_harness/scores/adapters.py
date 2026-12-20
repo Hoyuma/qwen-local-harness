@@ -20,7 +20,7 @@ from PIL import Image, ImageFilter, ImageOps
 from .. import procs
 from . import compare
 from .assembly import read_book
-from .music import members, require
+from .music import Problem, members, require
 
 
 def safe(path):
@@ -212,7 +212,11 @@ def recognize(folder, pages, choices, check):
     images = []
     for i in range(len(pages)):
         check()
-        images.append(prepare_image(load(folder / f"p{i}.png")))
+        image = load(folder / f"p{i}.png")
+        if isinstance(pages[i], dict):
+            for top, bottom in pages[i].get("blank_bands", []):
+                image.paste(255, (0, top, image.width, bottom))
+        images.append(prepare_image(image))
     source = folder / ("book.png" if len(images) == 1 else "book.tif")
     if len(images) == 1:
         images[0].save(source)
@@ -254,6 +258,14 @@ def print_positions(folder, choices, check):
     )
 
 
+class ReadbackError(Problem):
+    """A native file was produced, but failed the independent reopen."""
+
+    def __init__(self, folder):
+        super().__init__("MSCZ を読み直せません")
+        self.folder = folder
+
+
 def render(folder, choices, check):
     exe = executable("musescore", choices)
     mscz = folder / "score.mscz"
@@ -263,10 +275,14 @@ def render(folder, choices, check):
     )
     with zipfile.ZipFile(mscz) as archive:
         require(any(x.endswith(".mscx") for x in members(archive)), "MSCZ の内容を確認できません")
-    require(
-        run([exe, "-r", "180", "-o", folder / "print.png", mscz], folder, check, 1800) == 0,
-        "MSCZ を読み直せません",
-    )
+    if (folder / "layout.json").is_file():
+        from . import layout
+
+        plan = json.loads(safe(folder / "layout.json").read_bytes())
+        if layout.fit(folder, plan, lambda: print_positions(folder, choices, check)):
+            (folder / "layout.ok").touch()
+    if run([exe, "-r", "180", "-o", folder / "print.png", mscz], folder, check, 1800) != 0:
+        raise ReadbackError(folder)
     numbered = {}
     for file in folder.glob("print*.png"):
         m = re.fullmatch(r"print(?:-(\d+))?\.png", file.name)

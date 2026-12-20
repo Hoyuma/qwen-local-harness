@@ -9,7 +9,7 @@ import zipfile
 from xml.etree import ElementTree as ET
 
 from ..workspace import atomic_write
-from . import adapters, compare, geometry, music, recognition
+from . import adapters, compare, geometry, music, paper, recognition
 from .assembly import append_score
 from .music import Problem, require
 
@@ -34,6 +34,25 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update):
         folder, kind, f"{numbers[0]}-{numbers[-1]}" if kind == "pdf" else "", check, source
     )
     require([row["page"] for row in pages] == numbers, "画像化したページが一致しません")
+    skipped = []
+    if kind == "pdf":
+        update(stage="表紙と空の五線紙を検査")
+        active = []
+        for j, row in enumerate(pages):
+            check()
+            path = folder / f"p{j}.png"
+            empty, bands = paper.inspect(adapters.load(path))
+            if empty:
+                skipped.append(row["page"])
+                continue
+            if bands:
+                row["blank_bands"] = bands
+            if len(active) != j:
+                shutil.copyfile(path, folder / f"p{len(active)}.png")
+            active.append(row)
+        pages = active
+        if not pages:
+            return {"pages": [], "skipped": skipped}
     paths = [folder / f"p{i}.png" for i in range(len(pages))]
     update(stage="五線と小節線を検出")
     coords = compare.map_pages((adapters.load(p) for p in paths), folder / "source", check)
@@ -49,13 +68,15 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update):
         coords = geometry.remap(folder, folder / "source", paths, total, source=True, check=check) or coords
     if not boundaries and not extra and aligned_pages(root, coords, len(pages)):
         extra = recognition.tails(folder, root, coords, paths, check)
-        total += len(extra)
+        recognition.join_stems(folder, root, coords, paths, extra, check)
+        total = len(coords)
     (folder / "recognized.musicxml").write_bytes(raw)
     initial = ET.tostring(root, encoding="utf-8", xml_declaration=True)
     (folder / "initial.musicxml").write_bytes(initial)
     return {
         "folder": folder.name,
         "pages": pages,
+        "skipped": skipped,
         "coords": coords,
         "extra": extra,
         "boundaries": boundaries,
@@ -74,9 +95,12 @@ def batches(work, source, kind, numbers, choices, check, update, fingerprint):
         state = json.loads(marker.read_bytes())
         require(state["fingerprint"] == fingerprint, "保存した原譜と照合できません")
         if not state.get("split"):
+            active = [p["page"] for p in state["pages"]]
+            skipped = state.get("skipped", [])
             require(
                 re.fullmatch("part-[a-z0-9_]+", state["folder"])
-                and [p["page"] for p in state["pages"]] == numbers
+                and active == sorted(active)
+                and sorted(active + skipped) == numbers
             )
             part = adapters.safe(work / state["folder"])
             initial = adapters.safe(part / "initial.musicxml").read_bytes()
@@ -106,6 +130,9 @@ def batches(work, source, kind, numbers, choices, check, update, fingerprint):
                 raise Problem(f"原譜 p.{start}　{reason}") from None
             atomic_write(marker, json.dumps({"split": True, "fingerprint": fingerprint}).encode())
         else:
+            if not state["pages"]:
+                yield part, state
+                return
             state["fingerprint"] = fingerprint
             check()
             atomic_write(marker, json.dumps(state).encode())
@@ -121,7 +148,9 @@ def prepare(folder, state, check, update):
     kind = state["kind"]
     numbers = adapters.decode(folder, "plan", state["pages"], check) if kind == "pdf" else [1]
     require(numbers, "ページがありません")
-    update(page=numbers, completed_pages=0)
+    update(page=numbers, completed_pages=0, skipped=[])
+    skipped = []
+    lookup = {num: i for i, num in enumerate(numbers, 1)}
     work = adapters.safe(folder.parent / "segments")
     work.mkdir(exist_ok=True)
     dest = folder / "source"
@@ -143,6 +172,11 @@ def prepare(folder, state, check, update):
             state["fingerprint"],
         ):
             check()
+            if record.get("skipped"):
+                skipped = skipped + record["skipped"]
+                update(skipped=skipped, completed_pages=len(pages) + len(skipped))
+                if not record["pages"]:
+                    continue
             initial = music.parse(adapters.safe(part / "initial.musicxml").read_bytes())
             raw_bytes = adapters.safe(part / "recognized.musicxml").read_bytes()
             require(
@@ -180,11 +214,16 @@ def prepare(folder, state, check, update):
             for i, c in enumerate(record["coords"]):
                 check()
                 shutil.copyfile(adapters.safe(part / f"source/bar{i}.png"), dest / f"bar{len(coords)}.png")
-                coords.append(dict(c, page=c["page"] + len(pages)))
+                coords.append(dict(c, page=lookup[record["pages"][c["page"] - 1]["page"]]))
             pages.extend(record["pages"])
             count += record["total"]
-            update(completed_pages=len(pages), measures=count)
-    require([p["page"] for p in pages] == numbers, "原譜の全ページを確認できません")
+            update(completed_pages=len(pages) + len(skipped), measures=count)
+    require(pages, "表紙・空の五線紙のみと判定しました。演奏部分のページ範囲を確認してください")
+    excluded = set(skipped)
+    require(
+        [p["page"] for p in pages] == [n for n in numbers if n not in excluded],
+        "原譜の全ページを確認できません",
+    )
     (folder / "recognized.musicxml").write_bytes(
         ET.tostring(original, encoding="utf-8", xml_declaration=True)
     )

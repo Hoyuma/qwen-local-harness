@@ -1,5 +1,6 @@
 """Revision-bound single-measure review with source-only reads and post-render checks."""
 
+import json
 import re
 import zipfile
 from fractions import Fraction
@@ -20,7 +21,13 @@ def native(folder):
         names = music.members(archive)
         paths = [p for p in names if p.endswith(".mscx") and "/" not in p]
         require(len(paths) == 1)
-        return music.parse(archive.read(paths[0]), geometry=True, assembled=True)
+        root = music.parse(archive.read(paths[0]), geometry=True, assembled=True)
+    if (folder / "intervals.musicxml").is_file():
+        from . import layout
+
+        plan = json.loads(adapters.safe(folder / "layout.json").read_bytes())
+        return layout.project(root, plan["rests"], sum(plan["rows"]))
+    return root
 
 
 def enlarged(image):
@@ -90,6 +97,22 @@ class Proof:
         if count >= limit("CANDIDATES", float("inf")):
             raise Budget("候補数上限")
         self.update(tried=count + 1)
+
+    def rest_count(self, mask):
+        image = ImageOps.expand(ImageOps.invert(mask).resize((mask.width * 5, mask.height * 5)), 32, fill=255)
+
+        def read(im):
+            return self.ask(
+                (
+                    detail.png(im),
+                    "長休符の上の数字を半角で count に転記。不鮮明なら空欄。",
+                    {"count": reader.TEXT},
+                )
+            )["count"]
+
+        a = read(image)
+        if re.fullmatch(r"[2-9]|[1-9][0-9]", a) and read(enlarged(image)) == a:
+            return int(a)
 
     def hold(self, i, reason, **extra):
         row = {"index": i, "reason": reason, "proof": True, **extra}
@@ -233,12 +256,22 @@ class Proof:
         return music.inspect(new)
 
     def measure(self, i, bars):
+        from . import directed
         from .pipeline import crop, limit
 
         source = self.views.source(i)
         small = crop(self.p.source, i)
         headings = self.heading(i)
-        for turn in range(1, min(10, limit("PASSES", 3)) + 1):
+        passes = min(10, limit("PASSES", 3))
+        focused = passes > 1 and small is not None
+        if focused and directed.linked(self.p, bars, i):
+            updated = directed.automatic(self, bars, i)
+            if updated is not None:
+                bars = updated
+            else:
+                self.hold(i, "タイの両側にトレモロの疑い。斜線・和音を確認してください")
+            focused = False
+        for turn in range(1, passes + 1):
             rev = self.s["best"]
             self.update(stage=f"Qwen 精密校正 {turn}巡目", target=[i + 1])
             bar = bars[i]
@@ -278,6 +311,19 @@ class Proof:
             a = compare.feature(small, bar)
             b = compare.feature(crop(self.p.folder / rev, i), bar)
             evidence = next(compare.evidence(bar, a, b), None)
+            suspect = (
+                finding != "match"
+                or missing
+                or answer["correction"]
+                or bar["issues"]
+                or (a and b and a != b)
+                or any(h["index"] == i and h.get("gap") for h in self.s["holds"])
+            )
+            if focused and turn < passes and suspect and not evidence and bar.get("rest_count", 1) == 1:
+                updated = directed.automatic(self, bars, i, answer)
+                if updated is not None:
+                    bars = updated
+                    continue
             if evidence:
                 n, action, before, after, why = evidence
                 proposal = review.propose(bar, rev, bar["events"][n], action, before, after, why)

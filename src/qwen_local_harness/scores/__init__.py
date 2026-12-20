@@ -300,6 +300,9 @@ class Scores:
         keys = "completed_pages span elapsed job busy serial stage reason best initial opened page measures target vision calls checked unchecked holds rejected attempt operation mapped"
         result = {key: s.get(key) for key in keys.split()}
         result["metadata"] = s.get("metadata", {})
+        result["layout"] = s.get("layout")
+        result["focused"] = s.get("focused", [])
+        result["skipped"] = s.get("skipped", [])
         result["review_measures"] = len({h["index"] for h in s["holds"] if "index" in h})
         if not s["busy"]:
             if s.get("focus") and s["focus"]["base"] == s["best"]:
@@ -336,6 +339,9 @@ class Scores:
             initial=None,
             opened=None,
             history=[],
+            layout=None,
+            focused=[],
+            skipped=[],
             focus=None,
             holds=[],
             rejected=[],

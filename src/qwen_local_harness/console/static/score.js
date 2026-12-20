@@ -148,11 +148,16 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
         s.busy && s.span?.length?"　処理中 p."+[...new Set(s.span)].join("–"):"",
         s.page.length>1 && s.completed_pages!=null ? el("div",{},
           el("progress",{value:s.completed_pages,max:s.page.length,"aria-label":"認識済みページ"}),"　",
-          s.completed_pages," / ",s.page.length," ページ認識済み") : null,
+          s.completed_pages," / ",s.page.length," ページ処理済み") : null,
+        s.skipped?.length?el("p",{},"表紙・空の五線紙と判定し打ち込みから除外　原譜 p.",s.skipped.join(", "),
+          "（原本は保持）"):null,
         s.best && s.mapped && s.measures ? el("div",{},
           el("progress",{value:s.measures-s.unchecked,max:s.measures,"aria-label":"画像校正の進み具合"}),"　",
           s.measures-s.unchecked," / ",s.measures," 区間照合済み") : null,
         s.target.length?"　照合中　通し "+s.target.join(", "):"",
+        s.layout?.rows?.length?el("div",{},"原譜 ",s.layout.rows.length," 段 ／ 展開後 ",s.layout.total,
+          " 小節 ／ 長休符 ",Object.keys(s.layout.rests).length," か所"):null,
+        s.focused?.length?el("small",{},"自動で部分再校正　",s.focused.length," 区間"):null,
         el("p",{},s.measures+" 区間 ／ 自動修正 "+s.automatic+" 件 ／ 却下 "+(s.rejected_count ?? s.rejected.length)+" 件 ／ 要確認 "+(s.review_measures ?? s.hold_count ?? s.holds.length)+" 区間"),
         el("small",{},s.vision,"　推論 ",s.calls," 回　未評価 ",s.unchecked," 件　",s.elapsed || 0," 秒　",s.reason));
       const tools=el("div",{class:"toolbar"});
@@ -203,6 +208,7 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
             if (!live() || token!==generation) return;
             const b=r.bar;
             view.replaceChildren(el("p",{},b.part," ／ 通し ",index+1,"（XML ",b.number,"） ",
+              b.rest_count>1?b.rest_count+"小節休み　":"",
               b.clef,"　",b.events.map(e=>e.voice+"声 "+e.pitch+" @"+e.start+" ("+e.duration+")").join("　")));
             if (b.marks?.length) view.append(el("p",{},b.marks.map(markLabel).join("　")));
             if (!r.image) { view.append("原譜との位置対応を確定できません。");return; }
@@ -279,6 +285,11 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
           const priority=el("details",{},el("summary",{},"音抜け検査の要確認（"+gaps.length+"件）"));
           for (const h of gaps) priority.append(el("div",{},jump(h.index),"　",h.reason));
           body.append(priority);
+        }
+        if (s.layout && Object.keys(s.layout.rests).length) {
+          const rests=el("details",{},el("summary",{},"長休符を確認"));
+          for (const [i,count] of Object.entries(s.layout.rests)) rests.append(el("div",{},jump(Number(i)),"　",count,"小節休み"));
+          body.append(rests);
         }
         if (s.directed?.length) {
           const history=el("details",{},el("summary",{},"採用した部分校正"));

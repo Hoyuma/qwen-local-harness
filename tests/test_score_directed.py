@@ -194,3 +194,31 @@ class DraftTests(unittest.TestCase):
         self.assertEqual(self.state["focus"]["changes"], [])
         self.assertEqual(self.state["best"], "r0")
         self.assertFalse((self.folder / "r1").exists())
+
+    def test_import_retries_disputed_mark_and_checks_the_new_revision(self):
+        self.state.update(rejected=[], checked=[1, 4])
+        self.p.source.mkdir()
+        for i in (1, 2):
+            Image.new("L", (150, 192), 255).save(self.p.source / f"bar{i}.png")
+        missing = {"missing": ["words:a tempo"], "finding": "marks", "correction": ""}
+        match = {"missing": [], "finding": "match", "correction": ""}
+        self.ask.side_effect = [missing, {"marks": []}, missing, {"marks": ["words:a tempo"]}, match, match]
+        proof.Proof(self.p, {}).run(music.inspect(self.root))
+        self.assertEqual(self.state["focused"], [2])
+        self.assertEqual(self.state["unchecked"], 0)
+        self.assertEqual(self.state["best"], "r1")
+        self.assertTrue(self.state["history"][0]["proposal"]["focused"])
+        self.assertIn("重点", self.ask.call_args_list[2].args[4])
+        self.assertNotEqual(self.ask.call_args_list[0].args[3], self.ask.call_args_list[4].args[3])
+        self.assertEqual(self.state["holds"], [{"index": 0, "reason": "keep"}])
+
+    def test_focus_retry_never_overwrites_deferred_interval(self):
+        self.state["holds"].append({"index": 1, "reason": "keep", "deferred": True})
+        result = directed.automatic(
+            proof.Proof(self.p, {}),
+            music.inspect(self.root),
+            1,
+            {"finding": "marks", "missing": ["words:a tempo"]},
+        )
+        self.assertIsNone(result)
+        self.ask.assert_not_called()
