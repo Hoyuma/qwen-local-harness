@@ -215,3 +215,23 @@ main button.help:hover span,main button.help:focus span {display:block;font-size
 .score-focus p {margin:6px 0}
 .score-focus textarea {display:block;width:100%;margin:8px 0;box-sizing:border-box}
 .score-focus .score-issue strong {color:var(--bad)}
+
+nav#tabs {overflow-y:auto}
+.score-workspace {display:grid;grid-template-columns:minmax(190px,22%) minmax(0,1fr);gap:16px;align-items:start}
+.score-list {max-height:70vh;overflow:auto}
+.score-list button {width:100%;text-align:left;background:var(--bg);color:var(--text);overflow-wrap:anywhere}
+.score-list button small {display:block;margin-top:5px;letter-spacing:0}
+.score-list button[aria-current=true] {box-shadow:inset 3px 0 var(--accent);background:#eef2ff}
+.score-list button:hover small {color:inherit}
+.score-upload .score-start {background:var(--accent);color:white}
+.score-upload input,.score-overlay input {margin:0}
+.score-overlay {width:min(1380px,96vw);max-width:96vw;max-height:96vh;padding:12px 20px;
+  color:var(--text);border:1px solid var(--line);border-radius:14px}
+.score-overlay::backdrop {background:#10223a99}
+.score-overlay fieldset {min-width:0;padding:0;border:0}
+.score-overlay [role=status] {margin-left:auto;color:var(--accent)}
+.score-overlay button:disabled {opacity:.5;cursor:default}
+.score-overlay select {max-width:100%}
+.score-stage {grid-template-columns:minmax(0,1fr);background:var(--bg);display:grid;place-items:center;border:1px solid var(--line);min-height:100px}
+.score-stage canvas {display:block;background:white;max-width:100%;max-height:55vh;touch-action:none;cursor:crosshair}
+@media(max-width:900px){.score-workspace {grid-template-columns:1fr;gap:0}.score-list {max-height:180px}}
