@@ -6,6 +6,7 @@ import json
 import os
 import re
 import signal
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,9 @@ from pathlib import Path
 from PIL import Image, ImageFilter, ImageOps
 
 from .. import procs
-from .music import members, parse, read_score, require
+from . import compare
+from .assembly import read_book
+from .music import members, require
 
 
 def safe(path):
@@ -167,16 +170,24 @@ def run(argv, cwd, check, timeout=120):
     return code
 
 
-def decode(folder, kind, pages, check):
-    if kind == "pdf":
+def decode(folder, kind, pages, check, source=None):
+    if kind in ("pdf", "plan"):
         require(importlib.util.find_spec("pypdfium2"), "PDF には pypdfium2 が必要です")
     code = run(
-        [sys.executable, "-I", str(Path(__file__).with_name("raster.py")), kind, pages], folder, check, 60
+        [
+            sys.executable,
+            "-I",
+            str(Path(__file__).with_name("raster.py")),
+            kind,
+            pages,
+            str(safe(source or folder / "input")),
+        ],
+        folder,
+        check,
+        60,
     )
-    require(
-        code == 0, "形式・暗号化・寸法・ページ範囲を確認してください。PDF は12ページ以内に分割してください"
-    )
-    return json.loads((folder / "mapping.json").read_text())
+    require(code == 0, "形式・暗号化・寸法・ページ範囲を確認してください")
+    return json.loads((folder / ("selection.json" if kind == "plan" else "mapping.json")).read_text())
 
 
 def load(path):
@@ -185,15 +196,23 @@ def load(path):
         return im.convert("L")
 
 
+def prepare_image(image):
+    """Thicken fine rules only. Dilating an already bold staff can merge symbols and barlines."""
+    im = ImageOps.autocontrast(image)
+    if im.width >= 2200:
+        rows = im.resize((1, im.height), Image.Resampling.BOX).tobytes()
+        widths = [len(g) for g in compare.groups(i for i, v in enumerate(rows) if v < 145)]
+        if len(widths) >= 5 and statistics.median(widths) <= 2:
+            im = im.filter(ImageFilter.MinFilter(3))
+    return im
+
+
 def recognize(folder, pages, choices, check):
     exe = executable("audiveris", choices)
     images = []
     for i in range(len(pages)):
         check()
-        im = ImageOps.autocontrast(load(folder / f"p{i}.png"))
-        if im.width >= 2200:
-            im = im.filter(ImageFilter.MinFilter(3))
-        images.append(im)
+        images.append(prepare_image(load(folder / f"p{i}.png")))
     source = folder / ("book.png" if len(images) == 1 else "book.tif")
     if len(images) == 1:
         images[0].save(source)
@@ -216,45 +235,37 @@ def recognize(folder, pages, choices, check):
         ],
         folder,
         check,
-        300,
+        1800,
     )
     exports = [safe(p) for p in output.rglob("*") if p.suffix.lower() in (".musicxml", ".mxl", ".xml")]
     books = list(output.rglob("*.omr"))
     require(
         code == 0 and exports and len(books) == 1, "Audiveris の出力が不完全です。ページを確認してください"
     )
-    require(len(exports) == 1, "複数の楽章または出力があります。範囲を分けてください")
-    with zipfile.ZipFile(safe(books[0])) as archive:
-        members(archive, 256 << 20)
-        require(archive.getinfo("book.xml").file_size < 4 << 20)
-        book = parse(archive.read("book.xml"))
-        sheets = book.findall("sheet")
-        ids = [str(n + 1) for n in range(len(pages))]
-        require(
-            [s.get("number") for s in sheets] == ids
-            and all("PAGE" in s.findtext("steps", "").split() and s.get("invalid") != "true" for s in sheets)
-            and [s.get("sheet-number") for s in book.findall("score/page")] == ids,
-            "全ページの認識を確認できません。ページを分けてください",
-        )
-    raw = read_score(exports[0])
-    require(
-        len(parse(raw).findall("part[1]/measure/print[@new-page='yes']")) >= len(pages) - 1,
-        "MusicXML のページ対応が不明です。範囲を分けてください",
-    )
+    raw, boundaries = read_book(safe(books[0]), exports, len(pages))
+    (folder / "movements.json").write_text(json.dumps(boundaries))
     return raw
+
+
+def print_positions(folder, choices, check):
+    exe = executable("musescore", choices)
+    return (
+        run([exe, "-r", "180", "-o", folder / "print.mpos", folder / "score.mscz"], folder, check, 1800) == 0
+    )
 
 
 def render(folder, choices, check):
     exe = executable("musescore", choices)
     mscz = folder / "score.mscz"
     require(
-        run([exe, "-o", mscz, folder / "score.musicxml"], folder, check) == 0 and safe(mscz).is_file(),
+        run([exe, "-o", mscz, folder / "score.musicxml"], folder, check, 1800) == 0 and safe(mscz).is_file(),
         "MuseScore の編集譜生成に失敗しました",
     )
     with zipfile.ZipFile(mscz) as archive:
         require(any(x.endswith(".mscx") for x in members(archive)), "MSCZ の内容を確認できません")
     require(
-        run([exe, "-r", "180", "-o", folder / "print.png", mscz], folder, check) == 0, "MSCZ を読み直せません"
+        run([exe, "-r", "180", "-o", folder / "print.png", mscz], folder, check, 1800) == 0,
+        "MSCZ を読み直せません",
     )
     numbered = {}
     for file in folder.glob("print*.png"):
@@ -262,10 +273,10 @@ def render(folder, choices, check):
         require(m and int(m[1] or 1) not in numbered)
         numbered[int(m[1] or 1)] = file
     require(
-        0 < len(numbered) <= 24 and sorted(numbered) == list(range(1, len(numbered) + 1)),
+        0 < len(numbered) <= 9999 and sorted(numbered) == list(range(1, len(numbered) + 1)),
         "描画ページが空または不連続です",
     )
-    return [load(numbered[i]) for i in sorted(numbered)]
+    return (load(numbered[i]) for i in sorted(numbered))
 
 
 def launch(folder, choices, check):

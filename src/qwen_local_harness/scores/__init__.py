@@ -31,18 +31,33 @@ def digest(raw):
     return hashlib.sha256(raw).hexdigest()
 
 
+PDF_LIMIT = 128 << 20
+
+
+def signature(kind, pages):
+    return hashlib.sha256(kind.encode() + b":" + pages.encode() + b":")
+
+
 def upload(data):
-    url = data.get("url")
-    require(isinstance(url, str) and len(url) < 25 << 20, "楽譜を1点添付してください（18 MiB まで）")
-    match = re.match("data:(?:image/(png|jpeg)|application/(pdf));base64,", url)
-    require(match, "PDF・PNG・JPEG を添付してください")
-    raw = base64.b64decode(url[match.end() :], validate=True)
-    kind = match[1] or match[2]
-    require(
-        0 < len(raw) <= 18 << 20
-        and raw.startswith({"pdf": b"%PDF-", "png": b"\x89PNG\r\n\x1a\n", "jpeg": b"\xff\xd8\xff"}[kind]),
-        "形式とサイズを確認してください（18 MiB まで）",
-    )
+    if "binary" in data:
+        raw = data["binary"]
+        kind = "pdf"
+        require(
+            isinstance(raw, bytearray) and len(raw) <= PDF_LIMIT and raw.startswith(b"%PDF-"),
+            "PDF の形式または容量を確認してください",
+        )
+    else:
+        url = data.get("url")
+        require(isinstance(url, str) and len(url) < 25 << 20, "楽譜を1点添付してください（18 MiB まで）")
+        match = re.match("data:(?:image/(png|jpeg)|application/(pdf));base64,", url)
+        require(match, "PDF・PNG・JPEG を添付してください")
+        raw = base64.b64decode(url[match.end() :], validate=True)
+        kind = match[1] or match[2]
+        require(
+            0 < len(raw) <= 18 << 20
+            and raw.startswith({"pdf": b"%PDF-", "png": b"\x89PNG\r\n\x1a\n", "jpeg": b"\xff\xd8\xff"}[kind]),
+            "形式とサイズを確認してください（18 MiB まで）",
+        )
     pages = data.get("pages", "")
     require(
         isinstance(pages, str)
@@ -109,7 +124,9 @@ class Scores:
                 "楽譜として打ち込む場合は明示してください",
             )
             kind, raw, pages = upload(data)
-            fingerprint = digest(kind.encode() + b":" + pages.encode() + b":" + raw)
+            value = signature(kind, pages)
+            value.update(raw)
+            fingerprint = value.hexdigest()
         with self.lock:
             base = adapters.safe(self.root / job)
             require(
@@ -191,10 +208,13 @@ class Scores:
                     return {"deleted": True}
                 if op == "retry":
                     require(s["stage"] in ("失敗", "中断") and not s["best"] and not self.active)
+                    with adapters.safe(base / "original").open("rb") as saved:
+                        value = hashlib.file_digest(saved, lambda: signature(s["kind"], s["pages"]))
+                    require(value.hexdigest() == s["fingerprint"], "保存された原譜が変わっています")
                     return self.start(s, base)
                 require(s["best"], "利用できる版がありません")
                 if op == "preview":
-                    return pipeline.preview(folder, s["best"], data["index"])
+                    return pipeline.preview(folder, s["best"], data["index"], s["mapped"])
                 if op == "correct":
                     bars = music.inspect(pipeline.score(folder / s["best"]))
                     i, p = review.correction(data["text"], bars, s["best"])
@@ -216,16 +236,22 @@ class Scores:
                     self.save(s)
                 elif op in ("undo", "open", "initial", "resume"):
                     if op == "resume":
-                        require(s["mapped"] and s["stage"] in ("失敗", "中断"))
+                        require(s["mapped"] and (s["unchecked"] or s["stage"] in ("失敗", "中断")))
                     require(op != "undo" or s["history"])
                     return self.run(s, folder, op)
                 else:
                     raise Problem("楽譜操作を確認してください")
-            return self.public(s)
+            return self.public(s, compact=op == "status" and data.get("compact") is True)
 
-    def public(self, s):
-        keys = "elapsed job busy serial stage reason best initial opened page measures target vision calls checked unchecked holds rejected attempt operation mapped"
+    def public(self, s, *, compact=False):
+        keys = "completed_pages span elapsed job busy serial stage reason best initial opened page measures target vision calls checked unchecked holds rejected attempt operation mapped"
         result = {key: s.get(key) for key in keys.split()}
+        if s["busy"] and s.get("started_at"):
+            result["elapsed"] = round(max(s["elapsed"], time.time() - s["started_at"]), 1)
+        if compact and s["busy"]:
+            result["hold_count"] = len(result.pop("holds"))
+            result["rejected_count"] = len(result.pop("rejected"))
+            result.pop("checked")
         result["accepted"] = len(s["history"])
         result["automatic"] = sum(not h["manual"] for h in s["history"])
         return copy.deepcopy(result)
@@ -240,6 +266,10 @@ class Scores:
             history=[],
             holds=[],
             rejected=[],
+            pending=[],
+            survey_rev=None,
+            completed_pages=0,
+            span=[],
             page=[],
             measures=0,
             target=[],
@@ -259,7 +289,15 @@ class Scores:
         job = s["job"]
         require(self.service.lifecycle != "stopping", "サービスを停止中です")
         cancelled = threading.Event()
-        s.update(stage="受領", busy=True, reason="", operation=uuid.uuid4().hex)
+        timed = op in ("start", "resume")
+        previous = s["elapsed"]
+        s.update(
+            started_at=time.time() - previous if timed else None,
+            stage="受領",
+            busy=True,
+            reason="",
+            operation=uuid.uuid4().hex,
+        )
         self.save(s)
         self.active[job] = cancelled
 
@@ -267,8 +305,8 @@ class Scores:
             with self.lock:
                 require(not cancelled.is_set(), "キャンセルしました")
                 s.update(fields)
-                if op == "start":
-                    s["elapsed"] = round(time.monotonic() - started, 1)
+                if timed:
+                    s["elapsed"] = round(previous + time.monotonic() - started, 1)
                 self.save(s)
 
         def worker():
@@ -286,8 +324,8 @@ class Scores:
                 with self.lock:
                     self.active.pop(job, None)
                     s.update(busy=False)
-                    if op == "start":
-                        s["elapsed"] = round(time.monotonic() - started, 1)
+                    if timed:
+                        s["elapsed"] = round(previous + time.monotonic() - started, 1)
                     self.save(s)
 
         started = time.monotonic()

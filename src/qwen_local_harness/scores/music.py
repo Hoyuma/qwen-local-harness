@@ -9,6 +9,8 @@ from pathlib import PurePosixPath
 from xml.etree import ElementTree as ET
 
 LIMIT = 12 << 20
+BOOK_LIMIT = 64 << 20
+MAX_BARS = 12000
 
 
 class Problem(ValueError):
@@ -20,8 +22,8 @@ def require(ok, message="楽譜の形式または容量を確認してくださ�
         raise Problem(message)
 
 
-def parse(raw, *, geometry=False):
-    require(0 < len(raw) <= LIMIT)
+def parse(raw, *, geometry=False, assembled=False):
+    require(0 < len(raw) <= (BOOK_LIMIT if assembled else LIMIT))
     text = raw.decode("utf-8-sig")
     require("\0" not in text and "<!ENTITY" not in text and "<![" not in text)
     text = re.sub(
@@ -211,7 +213,7 @@ def inspect(root):
                     "complex": complex_bar,
                 }
             )
-    require(0 < len(bars) <= 3000, "小節数を確認し、楽譜を分割してください")
+    require(0 < len(bars) <= MAX_BARS, "小節数を確認し、楽譜を分割してください")
     return bars
 
 

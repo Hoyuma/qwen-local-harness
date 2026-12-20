@@ -6,6 +6,8 @@ import statistics
 
 from PIL import Image, ImageDraw, ImageOps
 
+from .music import MAX_BARS
+
 
 def groups(indices, gap=1):
     out = []
@@ -160,12 +162,14 @@ def pair_image(pairs):
     return buf.getvalue()
 
 
-def map_pages(images, directory):
+def map_pages(images, directory, check=None):
     directory.mkdir(exist_ok=True)
     coords = []
     for page, image in enumerate(images):
+        if check:
+            check()
         for box, crop in locate(image):
-            if len(coords) >= 3000:
+            if len(coords) >= MAX_BARS:
                 return []
             crop.save(directory / f"bar{len(coords)}.png")
             coords.append({"page": page + 1, "box": box})

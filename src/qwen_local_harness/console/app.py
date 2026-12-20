@@ -140,8 +140,9 @@ class Guard:
         if method == "POST":
             if headers.get("origin") != console.origin:
                 return PlainTextResponse("Origin refused", status_code=403)
-            if headers.get("content-type", "").split(";")[0].strip().lower() != "application/json":
-                return PlainTextResponse("JSON only", status_code=415)
+            expected = "application/pdf" if path == "/api/score-pdf" else "application/json"
+            if headers.get("content-type", "").split(";")[0].strip().lower() != expected:
+                return PlainTextResponse("Unsupported content type", status_code=415)
             if not headers.get("x-qwen-console"):
                 return PlainTextResponse("Missing X-Qwen-Console", status_code=403)
         if path.startswith("/api/"):
@@ -379,6 +380,7 @@ def create_app(console):
     routes = list(ROUTES)
     if hasattr(console, "service"):
         routes.append(Route("/api/control", console.service.control, methods=["POST"]))
+        routes.append(Route("/api/score-pdf", console.service.score_pdf, methods=["POST"]))
     app = Starlette(routes=routes, exception_handlers={404: not_found, 405: not_found})
     app.state.console = console
     app.add_middleware(Guard, console=console)

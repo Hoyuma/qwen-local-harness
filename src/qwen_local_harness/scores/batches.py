@@ -1,0 +1,191 @@
+"""Bound the working set to a few pages. Publish only complete, validated recognition batches."""
+
+import hashlib
+import json
+import re
+import shutil
+import tempfile
+import zipfile
+from xml.etree import ElementTree as ET
+
+from ..workspace import atomic_write
+from . import adapters, compare, geometry, music, recognition
+from .assembly import append_score
+from .music import Problem, require
+
+BATCH = 4
+
+
+def aligned_pages(root, coords, count):
+    """Equal grand totals can hide a missing measure on one page and a surplus on the next."""
+    if len(root.findall("part")) != 1:
+        return False
+    expected = []
+    page = 1
+    for i, measure in enumerate(root.findall("part/measure")):
+        if i and measure.find("print[@new-page='yes']") is not None:
+            page += 1
+        expected.append(page)
+    return page == count and expected == [c["page"] for c in coords]
+
+
+def recognize_batch(folder, source, kind, numbers, choices, check, update):
+    pages = adapters.decode(
+        folder, kind, f"{numbers[0]}-{numbers[-1]}" if kind == "pdf" else "", check, source
+    )
+    require([row["page"] for row in pages] == numbers, "画像化したページが一致しません")
+    paths = [folder / f"p{i}.png" for i in range(len(pages))]
+    update(stage="五線と小節線を検出")
+    coords = compare.map_pages((adapters.load(p) for p in paths), folder / "source", check)
+    update(stage="Audiveris で認識")
+    raw = adapters.recognize(folder, pages, choices, check)
+    check()
+    root = music.parse(raw)
+    marker = folder / "movements.json"
+    boundaries = json.loads(marker.read_bytes()) if marker.exists() else []
+    extra = recognition.supplement(folder, root, coords) if not boundaries else []
+    total = len(music.inspect(root))
+    if len(root.findall("part")) == 1 and not aligned_pages(root, coords, len(pages)):
+        coords = geometry.remap(folder, folder / "source", paths, total, source=True, check=check) or coords
+    (folder / "recognized.musicxml").write_bytes(raw)
+    initial = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+    (folder / "initial.musicxml").write_bytes(initial)
+    return {
+        "folder": folder.name,
+        "pages": pages,
+        "coords": coords,
+        "extra": extra,
+        "boundaries": boundaries,
+        "total": total,
+        "digest": hashlib.sha256(initial).hexdigest(),
+        "raw_digest": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def batches(work, source, kind, numbers, choices, check, update, fingerprint):
+    """Bisect incomplete books or timed-out jobs, not the score arbitrarily at each retry."""
+    check()
+    start, end = numbers[0], numbers[-1]
+    marker = adapters.safe(work / f"{start}-{end}.json")
+    if marker.is_file():
+        state = json.loads(marker.read_bytes())
+        require(state["fingerprint"] == fingerprint, "保存した原譜と照合できません")
+        if not state.get("split"):
+            require(
+                re.fullmatch("part-[a-z0-9_]+", state["folder"])
+                and [p["page"] for p in state["pages"]] == numbers
+            )
+            part = adapters.safe(work / state["folder"])
+            initial = adapters.safe(part / "initial.musicxml").read_bytes()
+            require(
+                hashlib.sha256(initial).hexdigest() == state["digest"], "保存した区間の版が変わっています"
+            )
+            update(stage="認識済みの区間を復元", span=[start, end])
+            yield part, state
+            return
+    else:
+        update(stage="原譜を画像化", span=[start, end])
+        require(shutil.disk_usage(work).free > 512 << 20, "保存先の空き容量を増やしてから再試行してください")
+        part = adapters.safe(tempfile.mkdtemp(dir=work, prefix="part-"))
+        try:
+            state = recognize_batch(part, source, kind, numbers, choices, check, update)
+        except (
+            ValueError,
+            ET.ParseError,
+            zipfile.BadZipFile,
+            KeyError,
+            TypeError,
+            ArithmeticError,
+        ) as error:
+            check()
+            if len(numbers) == 1:
+                reason = str(error) if isinstance(error, Problem) else "認識結果を読み取れません"
+                raise Problem(f"原譜 p.{start}　{reason}") from None
+            atomic_write(marker, json.dumps({"split": True, "fingerprint": fingerprint}).encode())
+        else:
+            state["fingerprint"] = fingerprint
+            check()
+            atomic_write(marker, json.dumps(state).encode())
+            yield part, state
+            return
+    middle = len(numbers) // 2
+    for half in (numbers[:middle], numbers[middle:]):
+        yield from batches(work, source, kind, half, choices, check, update, fingerprint)
+
+
+def prepare(folder, state, check, update):
+    source = adapters.safe(folder / "input")
+    kind = state["kind"]
+    numbers = adapters.decode(folder, "plan", state["pages"], check) if kind == "pdf" else [1]
+    require(numbers, "ページがありません")
+    update(page=numbers, completed_pages=0)
+    work = adapters.safe(folder.parent / "segments")
+    work.mkdir(exist_ok=True)
+    dest = folder / "source"
+    dest.mkdir()
+    root = original = None
+    coords, pages, supplements, issues = [], [], [], []
+    mapped = True
+    count = 0
+    size = 0
+    for offset in range(0, len(numbers), BATCH):
+        for part, record in batches(
+            work,
+            source,
+            kind,
+            numbers[offset : offset + BATCH],
+            state["choices"],
+            check,
+            update,
+            state["fingerprint"],
+        ):
+            check()
+            initial = music.parse(adapters.safe(part / "initial.musicxml").read_bytes())
+            raw_bytes = adapters.safe(part / "recognized.musicxml").read_bytes()
+            require(
+                hashlib.sha256(raw_bytes).hexdigest() == record["raw_digest"],
+                "保存した認識結果が変わっています",
+            )
+            raw = music.parse(raw_bytes)
+            size += max(len(raw_bytes), (part / "initial.musicxml").stat().st_size)
+            require(
+                size <= music.BOOK_LIMIT and count + record["total"] <= music.MAX_BARS,
+                "合計64 MiB または12,000小節を超えました。ページ範囲を指定してください",
+            )
+            if root is None:
+                root, original = initial, raw
+            else:
+                append_score(root, initial, True)
+                append_score(original, raw, True)
+                issues.append(
+                    {
+                        "index": count,
+                        "boundary": True,
+                        "reason": f"原譜 p.{record['pages'][0]['page']} から別区間を接続。調・拍子とつながりを確認してください",
+                    }
+                )
+            for n in record["boundaries"]:
+                issues.append(
+                    {
+                        "index": count + n,
+                        "boundary": True,
+                        "reason": "Audiveris が分けた楽章を接続。境界を確認してください",
+                    }
+                )
+            supplements.extend(count + i for i in record["extra"])
+            mapped &= aligned_pages(initial, record["coords"], len(record["pages"]))
+            for i, c in enumerate(record["coords"]):
+                check()
+                shutil.copyfile(adapters.safe(part / f"source/bar{i}.png"), dest / f"bar{len(coords)}.png")
+                coords.append(dict(c, page=c["page"] + len(pages)))
+            pages.extend(record["pages"])
+            count += record["total"]
+            update(completed_pages=len(pages), measures=count)
+    require([p["page"] for p in pages] == numbers, "原譜の全ページを確認できません")
+    (folder / "recognized.musicxml").write_bytes(
+        ET.tostring(original, encoding="utf-8", xml_declaration=True)
+    )
+    (folder / "mapping.json").write_text(json.dumps(pages))
+    (dest / "map.json").write_text(json.dumps(coords))
+    update(span=[])
+    return root, coords, supplements, issues, mapped
