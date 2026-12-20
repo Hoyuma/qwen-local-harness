@@ -43,7 +43,7 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
       finally { diagnose.disabled=false; }
     });
     controls.append(link("楽譜として打ち込む",()=>send(target,file,true)),diagnose);
-    panel.append(controls,el("small",{},"このPC内で処理し、完了時に MuseScore で開きます。原譜と中間版は",
+    panel.append(controls,el("small",{},"PDFは自動で分けて全範囲を処理します。このPC内で処理し、完了時に MuseScore で開きます。原譜と中間版は",
       target.temporary?"一時会話でも最長24時間が目安です。":"30日間が目安です。","編集用コピーは残ります。"),out);
     return panel;
   }
@@ -55,7 +55,7 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
     submissions.add(target);
     try {
       const result=await request(target,file.id,"start",{prompt:button?"":target.draft,button,
-        pages:file.pages || "",url:file.url,choices:file.choices});
+        pages:file.pages || "",pdf:file.pdf,url:file.url,choices:file.choices});
       if (!target.turns.some(t=>t.score===result.job)) {
         target.turns.push({score:result.job,prompt:"楽譜の打ち込み",answers:[],pick:null});
       }
@@ -96,7 +96,7 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
       if (!live() || busy) return;
       busy=true;
       try {
-        const data=await request(target,job,action,extra);
+        const data=await request(target,job,action,action==="status"?{compact:true}:extra);
         if (!live()) return;
         error.textContent="";
         if (data.deleted) {
@@ -119,9 +119,16 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
       const version={serial:s.serial,best:s.best};
       const button=(label,op,args={})=>link(label,()=>act(op,{...version,...args}));
       const summary = el("div",{class:"score-summary",role:"status"},
-        el("strong",{},s.stage), s.page.length?"　原譜 p."+s.page.join(", "):"",
+        el("strong",{},s.stage), s.page.length?"　原譜 p."+s.page[0]+(s.page.length>1?"–"+s.page.at(-1):""):"",
+        s.busy && s.span?.length?"　処理中 p."+[...new Set(s.span)].join("–"):"",
+        s.page.length>1 && s.completed_pages!=null ? el("div",{},
+          el("progress",{value:s.completed_pages,max:s.page.length,"aria-label":"認識済みページ"}),"　",
+          s.completed_pages," / ",s.page.length," ページ認識済み") : null,
+        s.best && s.mapped && s.measures ? el("div",{},
+          el("progress",{value:s.measures-s.unchecked,max:s.measures,"aria-label":"画像校正の進み具合"}),"　",
+          s.measures-s.unchecked," / ",s.measures," 小節照合済み") : null,
         s.target.length?"　照合中 "+s.target.join(", ")+" 小節目":"",
-        el("p",{},s.measures+" 小節 ／ 自動修正 "+s.automatic+" 件 ／ 却下 "+s.rejected.length+" 件 ／ 要確認 "+s.holds.length+" 件"),
+        el("p",{},s.measures+" 小節 ／ 自動修正 "+s.automatic+" 件 ／ 却下 "+(s.rejected_count ?? s.rejected.length)+" 件 ／ 要確認 "+(s.hold_count ?? s.holds.length)+" 件"),
         el("small",{},s.vision,"　推論 ",s.calls," 回　未評価 ",s.unchecked," 件　",s.elapsed || 0," 秒　",s.reason));
       const tools=el("div",{class:"toolbar"});
       body.replaceChildren(summary,tools);
@@ -130,7 +137,7 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
         setTimeout(()=>act("status"),1200);return;
       }
       if (s.best) {
-        if (s.mapped && ["中断","失敗"].includes(s.stage)) tools.append(button("この版から校正を再開","resume"));
+        if (s.mapped && (s.unchecked || ["中断","失敗"].includes(s.stage))) tools.append(button("この版から校正を再開","resume"));
         tools.append(button("最良版を開く","open"),button("初版を開く","initial"),
           link("修正を指定",()=>{
             const text=prompt("例　3小節目の先頭はファ♯");
@@ -166,15 +173,29 @@ export function scoreUI({el,link,select,control,attachments,saveChat,render,curr
         const field=el("input",{type:"number",min:1,max:s.measures,value:(s.holds[0]?.index||0)+1});
         panel.append(el("div",{class:"toolbar"},field,link("小節を表示",()=>inspect(Number(field.value)-1))),view);
         panel.ontoggle=()=>{if(panel.open)inspect(Number(field.value)-1);};
-        s.holds.forEach((h,item)=>{
-          const p=h.proposal;
-          const row=el("div",{class:"score-issue"},link((h.index+1)+"小節目",()=>{field.value=h.index+1;inspect(h.index);}),
-            h.deferred?" 保留中 ":" ",h.reason,p?"　"+p.event_id+" "+p.before+" → "+p.after+"　"+p.evidence:"");
-          const choices=el("div",{class:"toolbar"});
-          if (p?.revision===s.best && s.mapped) choices.append(button("候補を採用","apply",{item}));
-          choices.append(button("現状維持","keep",{item}),button("保留","defer",{item}));
-          row.append(choices);panel.append(row);
-        });
+        const issues=el("div",{});
+        panel.append(issues);
+        function showIssues(start) {
+          const end=Math.min(start+50,s.holds.length);
+          issues.replaceChildren();
+          if (s.holds.length>50) {
+            const nav=el("div",{class:"toolbar"},(start+1)+"–"+end+" / "+s.holds.length+" 件");
+            if (start) nav.append(link("前の50件",()=>showIssues(start-50)));
+            if (end<s.holds.length) nav.append(link("次の50件",()=>showIssues(end)));
+            issues.append(nav);
+          }
+          for (let item=start;item<end;item++) {
+            const h=s.holds[item];
+            const p=h.proposal;
+            const row=el("div",{class:"score-issue"},link((h.index+1)+"小節目",()=>{field.value=h.index+1;inspect(h.index);}),
+              h.deferred?" 保留中 ":" ",h.reason,p?"　"+p.event_id+" "+p.before+" → "+p.after+"　"+p.evidence:"");
+            const choices=el("div",{class:"toolbar"});
+            if (p?.revision===s.best && s.mapped) choices.append(button("候補を採用","apply",{item}));
+            choices.append(button("現状維持","keep",{item}),button("保留","defer",{item}));
+            row.append(choices);issues.append(row);
+          }
+        }
+        showIssues(0);
         for (const issue of s.rejected) panel.append(el("p", {class:"muted small"}, "却下　",issue.index+1,"小節目付近　",issue.reason));
         if (s.checked.length) panel.append(el("small",{},"画像校正の通し番号　"+s.checked.join(", ")));
         body.append(panel);

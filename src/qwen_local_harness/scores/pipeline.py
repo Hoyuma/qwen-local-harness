@@ -6,13 +6,13 @@ import os
 import time
 from xml.etree import ElementTree as ET
 
-from . import adapters, compare, music, recognition, review
+from . import adapters, batches, compare, geometry, music, review
 from .music import Problem, require
 
 
-def limit(key, default, cap):
+def limit(key, default):
     value = os.environ.get("QWEN_SCORE_" + key, "")
-    return max(1, min(int(value), cap)) if value.isdecimal() and len(value) < 6 else default
+    return int(value) if value.isdecimal() and len(value) <= 9 and int(value) > 0 else default
 
 
 def write_json(path, value):
@@ -24,7 +24,7 @@ def read_json(path):
 
 
 def score(folder):
-    return music.parse(adapters.safe(folder / "score.musicxml").read_bytes())
+    return music.parse(adapters.safe(folder / "score.musicxml").read_bytes(), assembled=True)
 
 
 def crop(folder, index):
@@ -32,14 +32,14 @@ def crop(folder, index):
     return adapters.load(path) if path.exists() else None
 
 
-def preview(folder, rev, index):
+def preview(folder, rev, index, mapped=True):
     bars = music.inspect(score(folder / rev))
     require(type(index) is int and 0 <= index < len(bars))
     left, right = crop(folder / "source", index), crop(folder / rev, index)
     matched = (
         len(read_json(folder / "source/map.json")) == len(bars) == len(read_json(folder / rev / "map.json"))
     )
-    image = compare.pair_image([(index, left, right)]) if matched and left and right else b""
+    image = compare.pair_image([(index, left, right)]) if mapped and matched and left and right else b""
     return {"bar": bars[index], "image": base64.b64encode(image).decode()}
 
 
@@ -48,7 +48,7 @@ class Pipeline:
         self.lock = lock
         self.service, self.folder, self.s = service, folder, state
         self.update, self.cancelled = update, cancelled
-        self.deadline = time.monotonic() + limit("SECONDS", 900, 3600)
+        self.deadline = time.monotonic() + limit("SECONDS", float("inf"))
         self.choices = state["choices"]
         self.source = folder / "source"
 
@@ -63,36 +63,37 @@ class Pipeline:
         rev = "r" + str(len(list(self.folder.glob("r[0-9]*"))))
         directory = self.folder / rev
         directory.mkdir()
-        (directory / "score.musicxml").write_bytes(ET.tostring(root, encoding="utf-8", xml_declaration=True))
+        xml = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        require(len(xml) <= music.BOOK_LIMIT, "結合後の楽譜が64 MiBを超えました")
+        (directory / "score.musicxml").write_bytes(xml)
         images = adapters.render(directory, self.choices, self.check)
-        coords = compare.map_pages(images, directory)
+        coords = compare.map_pages(images, directory, self.check)
+        total = len(root.findall("part/measure"))
+        if len(coords) != total and len(root.findall("part")) == 1:
+            paths = sorted(
+                directory.glob("print*.png"), key=lambda p: int(p.stem.split("-")[-1]) if "-" in p.stem else 1
+            )
+            if paths and adapters.print_positions(directory, self.choices, self.check):
+                coords = geometry.remap(directory, directory, paths, total, check=self.check) or coords
         write_json(directory / "map.json", coords)
         self.check()
         return rev, coords
 
     def prepare(self):
         self.update(stage="原譜を検査")
-        pages = adapters.decode(self.folder, self.s["kind"], self.s["pages"], self.check)
-        self.update(stage="五線と小節線を検出", page=[p["page"] for p in pages])
-        coords = compare.map_pages(
-            (adapters.load(self.folder / f"p{i}.png") for i in range(len(pages))), self.source
+        root, coords, supplements, issues, aligned = batches.prepare(
+            self.folder, self.s, self.check, self.update
         )
-        write_json(self.source / "map.json", coords)
-        self.update(stage="Audiveris で認識")
-        raw = adapters.recognize(self.folder, pages, self.choices, self.check)
         self.check()
-        (self.folder / "recognized.musicxml").write_bytes(raw)
-        root = music.parse(raw)
-        supplements = recognition.supplement(self.folder, root, coords)
         bars = music.inspect(root)
         self.update(stage="MuseScore で初版を描画", measures=len(bars))
         rev, printed = self.draw(root)
-        issues = [{"index": i, "reason": "、".join(b["issues"])} for i, b in enumerate(bars) if b["issues"]]
+        issues += [{"index": i, "reason": "、".join(b["issues"])} for i, b in enumerate(bars) if b["issues"]]
         for i in supplements:
             issues.append(
                 {"index": i, "reason": "末尾の全音符を座標と拍子から補完しました。音を確認してください"}
             )
-        mapped = len(coords) == len(printed) == len(bars) and len(root.findall("part")) == 1
+        mapped = aligned and len(coords) == len(printed) == len(bars) and len(root.findall("part")) == 1
         if not mapped:
             issues.append(
                 {
@@ -133,13 +134,27 @@ class Pipeline:
                 holds.append({"index": i, "reason": "原譜と描画で記号の位置または形が異なります"})
             for n, action, before, after, why in compare.evidence(bars[i], original, drawn):
                 proposals[i] = review.propose(bars[i], rev, bars[i]["events"][n], action, before, after, why)
-        self.update(stage="原譜と描画を照合", holds=holds)
-        evaluated, errors = [], []
-        groups = [list(range(i, min(i + 4, len(bars)))) for i in range(0, len(bars), 4)]
+        seen = {(h["index"], h["reason"]) for h in self.s["holds"]}
+        extra = [h for h in holds[len(self.s["holds"]) :] if (h["index"], h["reason"]) not in seen]
+        self.update(stage="原譜と描画を照合", holds=self.s["holds"] + extra)
+        # Save the model's untrusted deltas with the exact revision. Resume only unvisited bars.
+        evaluated = list(self.s.get("checked", []))
+        errors = []
+        if self.s.get("survey_rev") == rev:
+            for i, p in self.s.get("pending", []):
+                proposals.setdefault(i, music.proposal(json.dumps(p), rev, bars[i]))
+        remaining = set(range(len(bars))) - {n - 1 for n in evaluated}
         priorities = {index: n for n, index in enumerate(order)}
-        groups.sort(key=lambda group: min(priorities[i] for i in group))
-        for indices in groups:
-            if self.s["calls"] >= limit("INFERENCES", 12, 60):
+        groups = [
+            [j for j in range(i, min(i + 4, len(bars))) if j in remaining] for i in range(0, len(bars), 4)
+        ]
+        groups = sorted(
+            filter(bool, groups), key=lambda group: min(priorities[i] for i in group), reverse=True
+        )
+        unavailable = False
+        while groups:
+            indices = groups.pop()
+            if self.s["calls"] >= limit("INFERENCES", float("inf")):
                 errors.append("推論回数上限")
                 break
             self.check()
@@ -147,29 +162,52 @@ class Pipeline:
             pairs = [(i, crop(self.source, i), crop(self.folder / rev, i)) for i in indices]
             suggested, error = review.infer(self.service, pairs, bars, rev, self.check)
             self.check()
+            if error in ("モデル未接続", "画像非対応"):
+                errors.append(error)
+                break
+            if error in ("入力枠不足", "小節情報が入力枠を超過"):
+                if len(indices) > 1:
+                    mid = len(indices) // 2
+                    groups.extend([indices[mid:], indices[:mid]])
+                else:
+                    errors.append(error)
+                    self.update(holds=self.s["holds"] + [{"index": indices[0], "reason": error}])
+                continue
             if error:
                 errors.append(error)
                 if error.startswith("提案"):
                     self.update(rejected=self.s["rejected"] + [{"index": indices[0], "reason": error}])
-                if not error.startswith("提案"):
-                    break
+                else:
+                    self.update(calls=self.s["calls"] + 1)
+                    if unavailable:
+                        break
+                    unavailable = True
+                    groups.append(indices)
+                    continue
+            unavailable = False
             evaluated.extend(i + 1 for i in indices)
-            self.update(calls=self.s["calls"] + 1, checked=evaluated, unchecked=len(bars) - len(evaluated))
             for i, p in suggested:
-                if i not in proposals:
-                    proposals[i] = p
+                proposals.setdefault(i, p)
+            self.update(
+                calls=self.s["calls"] + 1,
+                checked=evaluated,
+                unchecked=len(bars) - len(evaluated),
+                survey_rev=rev,
+                pending=list(proposals.items()),
+            )
         label = "Qwen 画像校正 " + str(len(evaluated)) + "件" if evaluated else "画像校正は未実施"
         self.update(
             vision=label + ("（" + "、".join(sorted(set(errors))) + "）" if errors else ""), target=[]
         )
         # A model suggestion for an old revision must never be replayed on a changed bar.
-        for i, p in list(proposals.items())[: limit("CANDIDATES", 16, 64)]:
+        for i, p in list(proposals.items())[: limit("CANDIDATES", len(proposals))]:
             self.check()
             current = music.inspect(score(self.folder / self.s["best"]))
             if p["revision"] != self.s["best"]:
                 if current[i] != bars[i]:
                     continue
-                a, b = self.features(self.s["best"], current)[i]
+                a = features[i][0]
+                b = compare.feature(crop(self.folder / self.s["best"], i), current[i])
                 matches = [
                     e
                     for e in compare.evidence(current[i], a, b)
@@ -187,7 +225,10 @@ class Pipeline:
             except (Problem, OSError, ValueError) as exc:
                 self.check()
                 self.reject(i, p, str(exc) if isinstance(exc, Problem) else "候補を描画できません")
-        self.update(reason="候補数上限" if len(proposals) > limit("CANDIDATES", 16, 64) else "照合終了")
+        self.update(
+            pending=[],
+            reason="候補数上限" if len(proposals) > limit("CANDIDATES", len(proposals)) else "照合終了",
+        )
 
     def reject(self, i, p, reason):
         self.update(
@@ -230,7 +271,7 @@ class Pipeline:
         history = self.s["history"] + [
             {"rev": rev, "holds": self.s["holds"], "index": i, "proposal": p, "manual": manual}
         ]
-        holds = [h for h in self.s["holds"] if h["index"] != i or "補完" in h["reason"]]
+        holds = [h for h in self.s["holds"] if h["index"] != i or h.get("boundary") or "補完" in h["reason"]]
         self.update(best=candidate, history=history, holds=holds, target=[], stage="変更を採用")
 
     def work(self, operation, item=None):

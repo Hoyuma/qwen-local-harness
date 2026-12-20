@@ -19,7 +19,7 @@ from starlette.routing import Route
 
 from . import chat_tools, jobs, runtime, tasks, vision
 from .workspace import atomic_write
-from .scores import Scores, Problem
+from .scores import PDF_LIMIT, Problem, Scores
 from .agent import TOOL_CALL_TEXT, TOOL_MARKUP
 
 
@@ -269,6 +269,32 @@ class Service:
             return response("invalid_request", 422)
         except Exception:
             return response("service_unavailable", 503)
+
+    async def score_pdf(self, request):
+        """Authenticated console upload, separate from chat JSON and the public API."""
+        from urllib.parse import unquote
+
+        try:
+            meta = request.headers["x-qwen-score"]
+            if len(meta) > 4096:
+                raise ValueError
+            data = json.loads(unquote(meta))
+            if not isinstance(data, dict) or data.get("action") != "start" or "url" in data:
+                raise ValueError
+            raw = bytearray()
+            async for chunk in request.stream():
+                if len(raw) + len(chunk) > PDF_LIMIT:
+                    return response("too_large", 413, message="PDF は128 MiB以内で選んでください")
+                raw.extend(chunk)
+            data["binary"] = raw
+            session = request.headers["x-qwen-console"]
+            return JSONResponse(await anyio.to_thread.run_sync(self.scores.control, session, data))
+        except Problem as error:
+            return response("refused", 409, message=str(error))
+        except (ValueError, KeyError, TypeError):
+            return response("invalid_request", 422)
+        except OSError:
+            return response("unavailable", 503, message="楽譜を保存できません。空き容量を確認してください")
 
     async def control(self, request):
         try:
@@ -770,7 +796,7 @@ class Service:
         if ticket_id is not None and (not isinstance(ticket_id, str) or not 0 < len(ticket_id) <= 64):
             raise ValueError
         ticket = (ticket_id or uuid.uuid4().hex, uid)
-        deadline = time.monotonic() + (CONSOLE_WAIT if uid == "console" else API_WAIT)
+        deadline = time.monotonic() + (check() if check else CONSOLE_WAIT if uid == "console" else API_WAIT)
         url = runtime.base_url(cfg)
         me = {**jobs.identity(), "job_id": "inference"}
         marker = jobs.inference_wait_path(url)

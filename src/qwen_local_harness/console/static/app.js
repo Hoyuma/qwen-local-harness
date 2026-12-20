@@ -715,7 +715,11 @@ const ERRORS = {
   already_started: "すでに始まっているため取り消せません",
 };
 async function control(op, fields={}) {
-  const reply = await post("/api/control", {op,...fields});
+  const {pdf,...metadata}=fields;
+  const reply = op==="score" && pdf instanceof File ?
+    await fetch("/api/score-pdf",{method:"POST",credentials:"same-origin",body:pdf,
+      headers:{"Content-Type":"application/pdf","X-Qwen-Console":state.csrf,"X-Qwen-Score":encodeURIComponent(JSON.stringify(metadata))}}) :
+    await post("/api/control", {op,...fields});
   let data;
   try { data = await reply.json(); } catch { throw new Error(reply.status + " 応答を読めません"); }
   if (data.status==="context_length_exceeded") {
@@ -1057,7 +1061,12 @@ function attachImage(target, input) {
   };
   const load=async f=>{
     if (!f) return;
-    if (!file.accept.split(",").includes(f.type) || f.size>18*1024*1024) { alert("画像または楽譜PDFを1点、18 MiB以内で選んでください。"); return; }
+    if (f.type==="application/pdf") {
+      if (f.size>128*1024*1024) { alert("PDFは128 MiB以内で選んでください。");return; }
+      attachments.set(target,{pdf:f,name:f.name,size:f.size,type:f.type,id:crypto.randomUUID().replaceAll("-",""),choices:{}});
+      update();input.focus();return;
+    }
+    if (!file.accept.split(",").includes(f.type) || f.size>18*1024*1024) { alert("画像は18 MiB以内で選んでください。"); return; }
     const reader = new FileReader();
     reader.onload=()=>{attachments.set(target,{url:reader.result,name:f.name,size:f.size,type:f.type,id:crypto.randomUUID().replaceAll("-",""),choices:{}});if (!input.isConnected && target===chat) render();else {update();input.focus();}};
     reader.onerror=()=>alert(ERRORS.invalid_image);

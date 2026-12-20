@@ -16,13 +16,13 @@ def selection(value, count):
             raise ValueError
         ends = value.split("-")
         first, last = int(ends[0]), int(ends[-1])
-    if not 1 <= first <= last <= count or last - first >= 12:
+    if not 1 <= first <= last <= count or last > 9999:
         raise ValueError
     return range(first, last + 1)
 
 
-def decode(folder, kind, pages):
-    source = folder / "input"
+def decode(folder, kind, pages, source=None):
+    source = Path(source) if source else folder / "input"
     rows = []
     total = 0
 
@@ -40,13 +40,18 @@ def decode(folder, kind, pages):
         im.save(folder / f"p{len(rows)}.png")
         rows.append({"page": number, "original": size, "pixels": im.size, "orientation": orientation})
 
-    if kind == "pdf":
+    if kind in ("pdf", "plan"):
         import pypdfium2 as pdf
 
         doc = pdf.PdfDocument(source)
         if pdf.raw.FPDF_GetSecurityHandlerRevision(doc) != -1:
             raise ValueError
-        for number in selection(pages, len(doc)):
+        numbers = selection(pages, len(doc))
+        if kind == "plan":
+            (folder / "selection.json").write_text(json.dumps(list(numbers)))
+            doc.close()
+            return
+        for number in numbers:
             page = doc[number - 1]
             w, h = page.get_size()
             if not 36 <= min(w, h) <= max(w, h) <= 3000 or w * h > 2_000_000:
