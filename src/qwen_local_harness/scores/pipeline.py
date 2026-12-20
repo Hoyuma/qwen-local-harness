@@ -12,6 +12,7 @@ from . import (
     batches,
     compare,
     detail,
+    directed,
     geometry,
     music,
     notation,
@@ -460,6 +461,7 @@ class Pipeline:
         ]
         self.update(
             best=candidate,
+            focus=None,
             history=history,
             holds=holds,
             target=[],
@@ -471,6 +473,18 @@ class Pipeline:
         self.check()
         if operation == "start":
             self.prepare()
+        elif operation == "focus":
+            require(self.s["mapped"], "原譜との位置対応を確認できません")
+            item = directed.selection(item, self.s["measures"])
+            cfg = reader.available(self.service)
+            require(cfg, "画像対応のローカルモデルを起動してください")
+            self.update(focus=None, calls=0, tried=0, stage="指定範囲を準備")
+            try:
+                directed.Directed(self, cfg, item).run_range()
+            except proof.Budget as exc:
+                self.update(reason=str(exc) + "。指定範囲の変更は採用していません")
+        elif operation == "focus_accept":
+            directed.approve(self)
         elif operation == "recheck":
             cfg = reader.available(self.service)
             require(cfg, "画像対応のローカルモデルを起動してください")
@@ -504,13 +518,15 @@ class Pipeline:
             self.change(item["index"], item["proposal"], True)
         elif operation == "undo":
             previous = self.s["history"][-1]
+            local = "directed" in previous["proposal"]
             self.update(
                 best=previous["rev"],
+                focus=None,
                 metadata=notation.metadata(score(self.folder / previous["rev"])),
-                checked=[],
-                unchecked=self.s["measures"],
-                header_done=False,
-                pending=[],
+                checked=self.s["checked"] if local else [],
+                unchecked=self.s["unchecked"] if local else self.s["measures"],
+                header_done=local and self.s.get("header_done", False),
+                pending=self.s.get("pending", []) if local else [],
                 holds=previous["holds"],
                 history=self.s["history"][:-1],
                 reason="前の版に戻しました",
@@ -525,4 +541,4 @@ class Pipeline:
                 self.check()
                 adapters.launch(self.folder / rev, self.choices, self.check)
                 self.update(opened=rev, stage="起動要求済み")
-        self.update(stage="確認待ち" if self.s["holds"] else "完了", target=[])
+        self.update(stage="確認待ち" if self.s["holds"] or self.s.get("focus") else "完了", target=[])

@@ -12,7 +12,7 @@ import unicodedata
 import uuid
 
 from ..workspace import atomic_write
-from . import adapters, music, pipeline, review
+from . import adapters, directed, music, pipeline, review
 from .music import Problem, require
 
 
@@ -236,7 +236,36 @@ class Scores:
                     return self.start(s, base)
                 require(s["best"], "利用できる版がありません")
                 if op == "preview":
-                    return pipeline.preview(folder, s["best"], data["index"], s["mapped"])
+                    rev = s["best"]
+                    if data.get("candidate") is True:
+                        report = s.get("focus")
+                        require(
+                            report
+                            and report.get("rev")
+                            and report["base"] == rev
+                            and data["index"] in [r["index"] for r in report["changes"]],
+                            "指定範囲の候補がありません",
+                        )
+                        rev = report["rev"]
+                    return pipeline.preview(folder, rev, data["index"], s["mapped"])
+                if op in ("focus_plan", "focus", "focus_accept", "focus_discard"):
+                    require(s["mapped"], "原譜との位置対応を確認できません")
+                    if op == "focus_plan":
+                        return directed.plan(data["text"], music.inspect(pipeline.score(folder / s["best"])))
+                    if op == "focus":
+                        item = directed.selection(data, s["measures"])
+                        return self.run(s, folder, op, item)
+                    require(s.get("focus") and s["focus"]["base"] == s["best"], "指定範囲の候補がありません")
+                    if op == "focus_accept":
+                        require(s["focus"].get("rev"))
+                        return self.run(s, folder, op)
+                    s.update(
+                        focus=None,
+                        reason="指定範囲の確認を終了しました",
+                        stage="確認待ち" if s["holds"] else "完了",
+                    )
+                    self.save(s)
+                    return self.public(s)
                 if op == "correct":
                     bars = music.inspect(pipeline.score(folder / s["best"]))
                     i, p = review.correction(data["text"], bars, s["best"])
@@ -273,6 +302,13 @@ class Scores:
         result["metadata"] = s.get("metadata", {})
         result["review_measures"] = len({h["index"] for h in s["holds"] if "index" in h})
         if not s["busy"]:
+            if s.get("focus") and s["focus"]["base"] == s["best"]:
+                result["focus"] = {k: s["focus"][k] for k in ("start", "end", "messages", "changes")}
+            result["directed"] = [
+                {"index": int(i), "marks": labels}
+                for h in s["history"]
+                for i, labels in h["proposal"].get("directed", {}).items()
+            ]
             result["changes"] = [
                 {"index": h["index"], "marks": h["proposal"].get("marks", [])}
                 for h in s["history"]
@@ -300,6 +336,7 @@ class Scores:
             initial=None,
             opened=None,
             history=[],
+            focus=None,
             holds=[],
             rejected=[],
             pending=[],
@@ -329,7 +366,7 @@ class Scores:
         job = s["job"]
         require(self.service.lifecycle != "stopping", "サービスを停止中です")
         cancelled = threading.Event()
-        timed = op in ("start", "resume", "recheck")
+        timed = op in ("start", "resume", "recheck", "focus")
         previous = s["elapsed"]
         s.update(
             started_at=time.time() - previous if timed else None,
