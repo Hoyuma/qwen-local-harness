@@ -192,3 +192,16 @@ main button.help:hover span,main button.help:focus span {display:block;font-size
   .development tr {display:block;border-bottom:1px solid var(--line);padding:12px 0}
   .development td {display:block;border:0;padding:4px}
 }
+
+.score-options {display:grid;gap:6px;margin:7px 0}
+.score-job {border-left:4px solid var(--accent);min-width:0}
+.score-job .toolbar {margin:8px 0;flex-wrap:wrap}
+.score-job summary {cursor:pointer;font-weight:600}
+.score-summary {background:var(--bg);padding:12px;border-radius:8px;margin:8px 0}
+.score-summary p {margin:6px 0}
+.score-issue {border-top:1px solid var(--line);padding:10px 0}
+.score-error {color:var(--bad)}
+.score-preview {overflow:auto;max-width:100%}
+.score-preview canvas {display:block;width:100%;cursor:zoom-in}
+.score-preview canvas.zoom {width:1440px;cursor:zoom-out}
+.score-job input[type=number] {width:6em}

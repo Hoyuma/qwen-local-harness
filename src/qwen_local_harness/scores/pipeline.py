@@ -1,0 +1,262 @@
+"""Immutable score revisions and a bounded review pass."""
+
+import base64
+import json
+import os
+import time
+from xml.etree import ElementTree as ET
+
+from . import adapters, compare, music, recognition, review
+from .music import Problem, require
+
+
+def limit(key, default, cap):
+    value = os.environ.get("QWEN_SCORE_" + key, "")
+    return max(1, min(int(value), cap)) if value.isdecimal() and len(value) < 6 else default
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf8")
+
+
+def read_json(path):
+    return json.loads(adapters.safe(path).read_bytes())
+
+
+def score(folder):
+    return music.parse(adapters.safe(folder / "score.musicxml").read_bytes())
+
+
+def crop(folder, index):
+    path = adapters.safe(folder / f"bar{index}.png")
+    return adapters.load(path) if path.exists() else None
+
+
+def preview(folder, rev, index):
+    bars = music.inspect(score(folder / rev))
+    require(type(index) is int and 0 <= index < len(bars))
+    left, right = crop(folder / "source", index), crop(folder / rev, index)
+    matched = (
+        len(read_json(folder / "source/map.json")) == len(bars) == len(read_json(folder / rev / "map.json"))
+    )
+    image = compare.pair_image([(index, left, right)]) if matched and left and right else b""
+    return {"bar": bars[index], "image": base64.b64encode(image).decode()}
+
+
+class Pipeline:
+    def __init__(self, service, folder, state, update, cancelled, lock):
+        self.lock = lock
+        self.service, self.folder, self.s = service, folder, state
+        self.update, self.cancelled = update, cancelled
+        self.deadline = time.monotonic() + limit("SECONDS", 900, 3600)
+        self.choices = state["choices"]
+        self.source = folder / "source"
+
+    def check(self):
+        require(not self.cancelled.is_set(), "キャンセルしました")
+        remaining = self.deadline - time.monotonic()
+        require(remaining > 0, "全体の制限時間に達しました")
+        return remaining
+
+    def draw(self, root):
+        self.check()
+        rev = "r" + str(len(list(self.folder.glob("r[0-9]*"))))
+        directory = self.folder / rev
+        directory.mkdir()
+        (directory / "score.musicxml").write_bytes(ET.tostring(root, encoding="utf-8", xml_declaration=True))
+        images = adapters.render(directory, self.choices, self.check)
+        coords = compare.map_pages(images, directory)
+        write_json(directory / "map.json", coords)
+        self.check()
+        return rev, coords
+
+    def prepare(self):
+        self.update(stage="原譜を検査")
+        pages = adapters.decode(self.folder, self.s["kind"], self.s["pages"], self.check)
+        self.update(stage="五線と小節線を検出", page=[p["page"] for p in pages])
+        coords = compare.map_pages(
+            (adapters.load(self.folder / f"p{i}.png") for i in range(len(pages))), self.source
+        )
+        write_json(self.source / "map.json", coords)
+        self.update(stage="Audiveris で認識")
+        raw = adapters.recognize(self.folder, pages, self.choices, self.check)
+        self.check()
+        (self.folder / "recognized.musicxml").write_bytes(raw)
+        root = music.parse(raw)
+        supplements = recognition.supplement(self.folder, root, coords)
+        bars = music.inspect(root)
+        self.update(stage="MuseScore で初版を描画", measures=len(bars))
+        rev, printed = self.draw(root)
+        issues = [{"index": i, "reason": "、".join(b["issues"])} for i, b in enumerate(bars) if b["issues"]]
+        for i in supplements:
+            issues.append(
+                {"index": i, "reason": "末尾の全音符を座標と拍子から補完しました。音を確認してください"}
+            )
+        mapped = len(coords) == len(printed) == len(bars) and len(root.findall("part")) == 1
+        if not mapped:
+            issues.append(
+                {
+                    "index": 0,
+                    "reason": f"比較不能　原譜の譜表区間 {len(coords)} ／ XML {len(bars)} ／ 描画 {len(printed)}。欠落や複数譜表を確認してください",
+                }
+            )
+        self.update(
+            best=rev, initial=rev, holds=issues, mapped=mapped, vision="画像校正は未実施", unchecked=len(bars)
+        )
+        if mapped:
+            self.audit(bars)
+        else:
+            self.update(reason="小節対応が不確かなため自動変更を停止")
+
+    def features(self, rev, bars):
+        result = []
+        for i, bar in enumerate(bars):
+            self.check()
+            a = compare.feature(crop(self.source, i), bar)
+            b = compare.feature(crop(self.folder / rev, i), bar)
+            result.append((a, b))
+        return result
+
+    def audit(self, bars):
+        rev = self.s["best"]
+        features = self.features(rev, bars)
+        order = sorted(
+            range(len(bars)), key=lambda i: not (bars[i]["issues"] or features[i][0] != features[i][1])
+        )
+        proposals = {}
+        holds = list(self.s["holds"])
+        for i in order:
+            original, drawn = features[i]
+            if (not original or not drawn) and not bars[i]["issues"]:
+                holds.append({"index": i, "reason": "記号の対応を確定できません"})
+            elif original and drawn and original != drawn:
+                holds.append({"index": i, "reason": "原譜と描画で記号の位置または形が異なります"})
+            for n, action, before, after, why in compare.evidence(bars[i], original, drawn):
+                proposals[i] = review.propose(bars[i], rev, bars[i]["events"][n], action, before, after, why)
+        self.update(stage="原譜と描画を照合", holds=holds)
+        evaluated, errors = [], []
+        groups = [list(range(i, min(i + 4, len(bars)))) for i in range(0, len(bars), 4)]
+        priorities = {index: n for n, index in enumerate(order)}
+        groups.sort(key=lambda group: min(priorities[i] for i in group))
+        for indices in groups:
+            if self.s["calls"] >= limit("INFERENCES", 12, 60):
+                errors.append("推論回数上限")
+                break
+            self.check()
+            self.update(stage="Qwen 画像校正", target=[i + 1 for i in indices], vision="照合中")
+            pairs = [(i, crop(self.source, i), crop(self.folder / rev, i)) for i in indices]
+            suggested, error = review.infer(self.service, pairs, bars, rev, self.check)
+            self.check()
+            if error:
+                errors.append(error)
+                if error.startswith("提案"):
+                    self.update(rejected=self.s["rejected"] + [{"index": indices[0], "reason": error}])
+                if not error.startswith("提案"):
+                    break
+            evaluated.extend(i + 1 for i in indices)
+            self.update(calls=self.s["calls"] + 1, checked=evaluated, unchecked=len(bars) - len(evaluated))
+            for i, p in suggested:
+                if i not in proposals:
+                    proposals[i] = p
+        label = "Qwen 画像校正 " + str(len(evaluated)) + "件" if evaluated else "画像校正は未実施"
+        self.update(
+            vision=label + ("（" + "、".join(sorted(set(errors))) + "）" if errors else ""), target=[]
+        )
+        # A model suggestion for an old revision must never be replayed on a changed bar.
+        for i, p in list(proposals.items())[: limit("CANDIDATES", 16, 64)]:
+            self.check()
+            current = music.inspect(score(self.folder / self.s["best"]))
+            if p["revision"] != self.s["best"]:
+                if current[i] != bars[i]:
+                    continue
+                a, b = self.features(self.s["best"], current)[i]
+                matches = [
+                    e
+                    for e in compare.evidence(current[i], a, b)
+                    if current[i]["events"][e[0]]["event_id"] == p["event_id"] and e[1] == p["action"]
+                ]
+                if not matches:
+                    self.update(
+                        holds=self.s["holds"]
+                        + [{"index": i, "reason": "別の版での提案です。再確認してください"}]
+                    )
+                    continue
+                p = dict(p, revision=self.s["best"])
+            try:
+                self.change(i, p, False)
+            except (Problem, OSError, ValueError) as exc:
+                self.check()
+                self.reject(i, p, str(exc) if isinstance(exc, Problem) else "候補を描画できません")
+        self.update(reason="候補数上限" if len(proposals) > limit("CANDIDATES", 16, 64) else "照合終了")
+
+    def reject(self, i, p, reason):
+        self.update(
+            rejected=self.s["rejected"] + [{"index": i, "reason": reason}],
+            holds=self.s["holds"] + [{"index": i, "reason": reason, "proposal": p}],
+        )
+
+    def change(self, i, p, manual):
+        rev = self.s["best"]
+        require(p["revision"] == rev, "古い版の提案です")
+        root = score(self.folder / rev)
+        bars = music.inspect(root)
+        bar = bars[i]
+        new = music.apply(root, bars, i, p)
+        self.update(stage="候補を再描画", target=[i + 1])
+        candidate, coords = self.draw(new)
+        actual = music.inspect(score(self.folder / candidate))
+        require(
+            actual == music.inspect(new) and len(coords) == len(bars) and self.s["mapped"],
+            "対象外の変更または小節対応の不一致",
+        )
+        old_features = self.features(rev, bars)
+        new_features = self.features(candidate, actual)
+        for j, (before, after) in enumerate(zip(old_features, new_features)):
+            if i != j and before[1] is not None:
+                require(after[1] == before[1], "対象外の記号が変化しました")
+        source, drawn = old_features[i]
+        verified = any(
+            bar["events"][n]["event_id"] == p["event_id"]
+            and p["action"] == action
+            and str(p["after"]) == after
+            for n, action, _, after, _ in compare.evidence(bar, source, drawn)
+        )
+        if not manual and not (
+            verified and source == new_features[i][1] and source != drawn and not actual[i]["issues"]
+        ):
+            self.reject(i, p, "独立した画像根拠または改善を確認できません")
+            return
+        self.check()
+        history = self.s["history"] + [
+            {"rev": rev, "holds": self.s["holds"], "index": i, "proposal": p, "manual": manual}
+        ]
+        holds = [h for h in self.s["holds"] if h["index"] != i or "補完" in h["reason"]]
+        self.update(best=candidate, history=history, holds=holds, target=[], stage="変更を採用")
+
+    def work(self, operation, item=None):
+        self.check()
+        if operation == "start":
+            self.prepare()
+        elif operation == "resume":
+            self.audit(music.inspect(score(self.folder / self.s["best"])))
+        elif operation == "apply":
+            self.change(item["index"], item["proposal"], True)
+        elif operation == "undo":
+            previous = self.s["history"][-1]
+            self.update(
+                best=previous["rev"],
+                holds=previous["holds"],
+                history=self.s["history"][:-1],
+                reason="前の版に戻しました",
+            )
+        self.check()
+        if operation in ("start", "open", "initial"):
+            rev = self.s["initial"] if operation == "initial" else self.s["best"]
+            self.update(stage="最良版確定" if operation != "initial" else "初版を準備")
+            self.check()
+            # A cancel acknowledged before this point wins over the final desktop handoff.
+            with self.lock:
+                self.check()
+                adapters.launch(self.folder / rev, self.choices, self.check)
+                self.update(opened=rev, stage="起動要求済み")
+        self.update(stage="確認待ち" if self.s["holds"] else "完了", target=[])

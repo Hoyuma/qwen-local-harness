@@ -1,0 +1,190 @@
+// Only an opaque job id goes in a chat turn. Never add score data to model context.
+const id = () => crypto.randomUUID().replaceAll("-", "");
+const tab = sessionStorage.getItem("score-tab") || id();
+sessionStorage.setItem("score-tab", tab);
+const submissions = new WeakSet();
+const latest = new WeakMap();
+const normalized = value => value.normalize("NFKC").replace(/\s/g, "").toLowerCase();
+export const scoreIntent = value => /^(?:この)?(?:楽譜を)?(?:musescoreに)?(?:打ち込|打ちこ|うちこ)んで(?:ください)?[!。?、.]*$/.test(normalized(value));
+
+export function scoreUI({el,link,select,control,attachments,saveChat,render,current}) {
+  const request = (target, job, action, extra={}) => control("score", {
+    action, job, tab, chat:target.id.replaceAll("-", ""), mode:target.settings.mode,
+    temporary:target.temporary, ...extra
+  });
+  const allowed = target => ["ask","full"].includes(target.settings.mode);
+  const permission = "楽譜を保存し MuseScore で開くには、下の「ツールと権限」で「確認して実行」を選択してください。";
+  function options(target, file) {
+    const panel = el("div",{class:"score-options"});
+    const controls = el("div",{class:"toolbar"});
+    if (file.type === "application/pdf") {
+      controls.append(el("label",{}, "ページ ",
+        el("input",{type:"text",size:13,placeholder:"全ページ / 2-4",value:file.pages || "",
+          oninput:e=>{ file.pages=e.target.value.trim(); }})));
+    }
+    const out = el("div",{role:"status"});
+    const diagnose = link("変換ソフトを診断", async () => {
+      if (!allowed(target)) { out.textContent=permission; return; }
+      diagnose.disabled=true;
+      out.textContent="確認中…";
+      try {
+        const result=await request(target,file.id,"diagnose");
+        out.replaceChildren();
+        for (const name of ["audiveris","musescore"]) {
+          const apps=result[name];
+          if (!apps.length) { out.append(name+" が見つかりません。"); continue; }
+          const choices=select(name,apps.map(app=>[app.id,app.label]),file.choices[name] || apps[0].id);
+          choices.onchange=()=>{ file.choices[name]=choices.value; };
+          choices.onchange();
+          out.append(choices);
+        }
+        if (!result.pdf) out.append("PDF には pypdfium2 が必要です。");
+      } catch(e) { out.textContent=e.message; }
+      finally { diagnose.disabled=false; }
+    });
+    controls.append(link("楽譜として打ち込む",()=>send(target,file,true)),diagnose);
+    panel.append(controls,el("small",{},"このPC内で処理し、完了時に MuseScore で開きます。原譜と中間版は",
+      target.temporary?"一時会話でも最長24時間が目安です。":"30日間が目安です。","編集用コピーは残ります。"),out);
+    return panel;
+  }
+
+  async function send(target, file, button=false) {
+    if (submissions.has(target) || target!==current()) return;
+    if (!file) { alert("このメッセージに楽譜を添付してください。"); return; }
+    if (!allowed(target)) { alert(permission); return; }
+    submissions.add(target);
+    try {
+      const result=await request(target,file.id,"start",{prompt:button?"":target.draft,button,
+        pages:file.pages || "",url:file.url,choices:file.choices});
+      if (!target.turns.some(t=>t.score===result.job)) {
+        target.turns.push({score:result.job,prompt:"楽譜の打ち込み",answers:[],pick:null});
+      }
+      if (attachments.get(target)===file) attachments.delete(target);
+      target.draft="";
+      await saveChat(target);
+      if (target===current()) render();
+    } catch(e) { alert(e.message); }
+    finally { submissions.delete(target); }
+  }
+
+  function intercept(target,file) {
+    if (scoreIntent(target.draft)) { send(target,file); return true; }
+    if (file?.type==="application/pdf") {
+      alert("PDF は楽譜の打ち込み専用です。「打ち込んで」と送るか、添付欄のボタンを押してください。");
+      return true;
+    }
+    if (file?.size>4194304) { alert("通常の画像質問は4 MiBまでです。"); return true; }
+    const jobs=target.turns.filter(t=>t.score);
+    if (!file && jobs.length && /^第?\d+小節目?(?:の(?:先頭|\d+音目))?は/.test(normalized(target.draft))) {
+      if (jobs.length!==1) { alert("対象の楽譜カードの「修正を指定」から入力してください。"); return true; }
+      const submit=latest.get(jobs[0]);
+      if (submit) submit(target.draft);
+      else alert("処理の完了と権限を確認してください。");
+      return true;
+    }
+    return false;
+  }
+
+  function card(target,turn) {
+    const job=turn.score, node=el("section",{class:"card score-job"});
+    const body=el("div",{}), error=el("p",{role:"alert",class:"score-error"});
+    node.append(el("div",{class:"turn-head"},el("strong",{},"楽譜の打ち込み"),el("small",{},job.slice(0,8))),body,error);
+    if (!allowed(target)) { body.textContent=permission;return node; }
+    let busy=false;
+    const live=()=>node.isConnected && current()===target && turn.score===job;
+    async function act(action,extra={}) {
+      if (!live() || busy) return;
+      busy=true;
+      try {
+        const data=await request(target,job,action,extra);
+        if (!live()) return;
+        error.textContent="";
+        if (data.deleted) {
+          target.turns.splice(target.turns.indexOf(turn),1);
+          if (target.turns.length) await saveChat(target);
+          else if (!target.temporary) await control("delete",{id:target.id,answers:[]});
+          render();return;
+        }
+        if (action==="correct") { if (target.draft===extra.text) target.draft="";render();return; }
+        draw(data);
+      } catch(e) {
+        error.textContent=e.message;
+        if (action==="status") {
+          body.replaceChildren(link("再読み込み",()=>act("status")));
+          if (!target.temporary) body.append(link("サービス再起動後の版を復元",()=>act("restore")));
+        }
+      } finally { busy=false; }
+    }
+    function draw(s) {
+      const version={serial:s.serial,best:s.best};
+      const button=(label,op,args={})=>link(label,()=>act(op,{...version,...args}));
+      const summary = el("div",{class:"score-summary",role:"status"},
+        el("strong",{},s.stage), s.page.length?"　原譜 p."+s.page.join(", "):"",
+        s.target.length?"　照合中 "+s.target.join(", ")+" 小節目":"",
+        el("p",{},s.measures+" 小節 ／ 自動修正 "+s.automatic+" 件 ／ 却下 "+s.rejected.length+" 件 ／ 要確認 "+s.holds.length+" 件"),
+        el("small",{},s.vision,"　推論 ",s.calls," 回　未評価 ",s.unchecked," 件　",s.elapsed || 0," 秒　",s.reason));
+      const tools=el("div",{class:"toolbar"});
+      body.replaceChildren(summary,tools);
+      if (s.busy) {
+        tools.append(button("キャンセル","cancel",{attempt:s.attempt,operation:s.operation}));
+        setTimeout(()=>act("status"),1200);return;
+      }
+      if (s.best) {
+        if (s.mapped && ["中断","失敗"].includes(s.stage)) tools.append(button("この版から校正を再開","resume"));
+        tools.append(button("最良版を開く","open"),button("初版を開く","initial"),
+          link("修正を指定",()=>{
+            const text=prompt("例　3小節目の先頭はファ♯");
+            if (text) act("correct",{...version,text});
+          }));
+        latest.set(turn,text=>act("correct",{...version,text}));
+        if (s.accepted) tools.append(button("変更を戻す","undo"));
+        body.append(el("p",{class:"muted small"},"最良版 ",s.best,"　",
+          s.opened?"起動要求済み "+s.opened+"（画面は未確認）。":"未起動。",
+          "再度開くと別の編集用コピーを作ります。完全な一致は保証されません。"));
+        const view=el("div",{class:"score-preview"});
+        let generation=0;
+        async function inspect(index) {
+          const token=++generation;
+          try {
+            const r=await request(target,job,"preview",{...version,index});
+            if (!live() || token!==generation) return;
+            const b=r.bar;
+            view.replaceChildren(el("p",{},b.part," ／ 通し ",index+1,"（表示 ",b.number,"） ",
+              b.clef,"　",b.events.map(e=>e.voice+"声 "+e.pitch+" @"+e.start+" ("+e.duration+")").join("　")));
+            if (!r.image) { view.append("原譜との位置対応を確定できません。");return; }
+            const blob=new Blob([Uint8Array.from(atob(r.image),c=>c.charCodeAt(0))],{type:"image/png"});
+            const bitmap=await createImageBitmap(blob);
+            if (token!==generation) { bitmap.close();return; }
+            const canvas=el("canvas",{width:bitmap.width,height:bitmap.height});
+            canvas.getContext("2d").drawImage(bitmap,0,0);
+            bitmap.close();
+            view.append(el("small",{},"左　原譜　／　右　最良版　（クリックで拡大）"),canvas);
+            canvas.onclick=()=>canvas.classList.toggle("zoom");
+          } catch(e) { error.textContent=e.message; }
+        }
+        const panel=el("details",{},el("summary",{},"要確認・小節を比較（"+s.holds.length+"）"));
+        const field=el("input",{type:"number",min:1,max:s.measures,value:(s.holds[0]?.index||0)+1});
+        panel.append(el("div",{class:"toolbar"},field,link("小節を表示",()=>inspect(Number(field.value)-1))),view);
+        panel.ontoggle=()=>{if(panel.open)inspect(Number(field.value)-1);};
+        s.holds.forEach((h,item)=>{
+          const p=h.proposal;
+          const row=el("div",{class:"score-issue"},link((h.index+1)+"小節目",()=>{field.value=h.index+1;inspect(h.index);}),
+            h.deferred?" 保留中 ":" ",h.reason,p?"　"+p.event_id+" "+p.before+" → "+p.after+"　"+p.evidence:"");
+          const choices=el("div",{class:"toolbar"});
+          if (p?.revision===s.best && s.mapped) choices.append(button("候補を採用","apply",{item}));
+          choices.append(button("現状維持","keep",{item}),button("保留","defer",{item}));
+          row.append(choices);panel.append(row);
+        });
+        for (const issue of s.rejected) panel.append(el("p", {class:"muted small"}, "却下　",issue.index+1,"小節目付近　",issue.reason));
+        if (s.checked.length) panel.append(el("small",{},"画像校正の通し番号　"+s.checked.join(", ")));
+        body.append(panel);
+      } else if (["失敗","中断"].includes(s.stage)) tools.append(button("再試行","retry"));
+      tools.append(link("楽譜データを削除",()=>{
+        if (confirm("管理中の原譜・中間版・最良版を削除します。編集用コピーは残ります。")) act("delete",version);
+      }));
+    }
+    setTimeout(()=>act("status"),0);
+    return node;
+  }
+  return {options,intercept,card};
+}
