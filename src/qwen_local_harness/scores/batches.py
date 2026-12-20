@@ -47,6 +47,9 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update):
     total = len(music.inspect(root))
     if len(root.findall("part")) == 1 and not aligned_pages(root, coords, len(pages)):
         coords = geometry.remap(folder, folder / "source", paths, total, source=True, check=check) or coords
+    if not boundaries and not extra and aligned_pages(root, coords, len(pages)):
+        extra = recognition.tails(folder, root, coords, paths, check)
+        total += len(extra)
     (folder / "recognized.musicxml").write_bytes(raw)
     initial = ET.tostring(root, encoding="utf-8", xml_declaration=True)
     (folder / "initial.musicxml").write_bytes(initial)
