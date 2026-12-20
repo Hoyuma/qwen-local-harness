@@ -70,7 +70,8 @@ def source_views(folder, state, check):
             boxes = by_page.get(number, [])
             require([b for _, b in boxes] == [c["box"] for c in record["coords"] if c["page"] == n + 1])
             page = adapters.load(part / f"p{n}.png")
-            if number == 1 and boxes:
+            first = number == 1 or (1 in state.get("skipped", []) and boxes and boxes[0][0] == 0)
+            if first and boxes:
                 end = min(page.height // 3, max(0, boxes[0][1][1]))
                 if end > 48:
                     header = page.crop((0, 0, page.width, end))
@@ -82,7 +83,7 @@ def source_views(folder, state, check):
                 strip = heading(page, box)
                 if strip:
                     strip.save(dest / f"heading{i}.png")
-                elif i == 0 and number == 1:
+                elif i == 0 and first:
                     x, y, end, bottom = box
                     space = (bottom - y) / 12
                     if y > 4 * space:

@@ -21,6 +21,13 @@ def selection(value, count):
     return range(first, last + 1)
 
 
+def pdf_scale(w, h):
+    """Cap actual raster memory even for a large-format scan with an unusual PDF page size."""
+    if not 36 <= min(w, h) <= max(w, h) <= 14400 or max(w, h) > 20 * min(w, h):
+        raise ValueError
+    return min(4, 5600 / max(w, h), (16_000_000 / (w * h)) ** 0.5)
+
+
 def decode(folder, kind, pages, source=None):
     source = Path(source) if source else folder / "input"
     rows = []
@@ -54,9 +61,7 @@ def decode(folder, kind, pages, source=None):
         for number in numbers:
             page = doc[number - 1]
             w, h = page.get_size()
-            if not 36 <= min(w, h) <= max(w, h) <= 3000 or w * h > 2_000_000:
-                raise ValueError
-            bitmap = page.render(scale=4)
+            bitmap = page.render(scale=pdf_scale(w, h))
             save(bitmap.to_pil(), number, [w, h])
             bitmap.close()
             page.close()

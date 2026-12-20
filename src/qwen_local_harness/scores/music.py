@@ -138,7 +138,7 @@ def inspect(root):
                 if item.tag == "attributes":
                     if item.find("divisions") is not None:
                         div = Q(item.findtext("divisions"))
-                        require(div > 0)
+                        require(div > 0, "認識結果の音価単位が不正です。表紙や空白の五線を確認してください")
                     if item.find("time") is not None:
                         t = item.find("time")
                         meter = [(b.text, u.text) for b, u in zip(t.findall("beats"), t.findall("beat-type"))]
@@ -201,7 +201,9 @@ def inspect(root):
             )
             if not events:
                 issues.append("音符・休符の欠落")
-            if measure.find(".//multiple-rest") is not None:
+            rest = measure.findtext(".//multiple-rest")
+            rest_count = int(rest) if rest and re.fullmatch(r"[2-9]|[1-9][0-9]", rest) else 1
+            if rest is not None and (rest_count == 1 or len(events) != 1 or events[0]["pitch"] != "rest"):
                 issues.append("長休符の小節数")
             if measure.find("backup") is not None and len({e["voice"] for e in events}) == 1 and pos < end:
                 issues.append("声部の巻き戻し・拍子を確認")
@@ -220,6 +222,7 @@ def inspect(root):
                     "part": part.attrib["id"],
                     "measure_index": index,
                     "number": measure.get("number"),
+                    "rest_count": rest_count,
                     "meter": meter,
                     "clef": clef,
                     "key": key,

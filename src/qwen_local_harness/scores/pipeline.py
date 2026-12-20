@@ -1,6 +1,7 @@
 """Immutable score revisions and a bounded review pass."""
 
 import base64
+import copy
 import json
 import os
 import time
@@ -14,6 +15,7 @@ from . import (
     detail,
     directed,
     geometry,
+    layout,
     music,
     notation,
     proof,
@@ -38,7 +40,8 @@ def read_json(path):
 
 
 def score(folder):
-    return music.parse(adapters.safe(folder / "score.musicxml").read_bytes(), assembled=True)
+    name = "intervals.musicxml" if (folder / "intervals.musicxml").is_file() else "score.musicxml"
+    return music.parse(adapters.safe(folder / name).read_bytes(), assembled=True)
 
 
 def crop(folder, index):
@@ -86,21 +89,65 @@ class Pipeline:
         directory = self.folder / rev
         directory.mkdir()
         xml = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        plan = self.s.get("layout")
+        if plan:
+            write_json(directory / "layout.json", plan)
+            if plan["rests"]:
+                require(len(xml) <= music.BOOK_LIMIT)
+                (directory / "intervals.musicxml").write_bytes(xml)
+                xml = ET.tostring(layout.expand(root, plan["rests"]), encoding="utf-8", xml_declaration=True)
         require(len(xml) <= music.BOOK_LIMIT, "結合後の楽譜が64 MiBを超えました")
         (directory / "score.musicxml").write_bytes(xml)
         images = adapters.render(directory, self.choices, self.check)
-        coords = compare.map_pages(images, directory, self.check)
+        require(
+            adapters.safe(directory / "score.musicxml").read_bytes() == xml,
+            "書き出し中に楽譜が変更されました",
+        )
+        coords = (
+            [] if (directory / "layout.ok").exists() else compare.map_pages(images, directory, self.check)
+        )
         total = len(root.findall("part/measure"))
         if len(coords) != total and len(root.findall("part")) == 1:
             paths = sorted(
                 directory.glob("print*.png"),
                 key=lambda p: int(p.stem.split("-")[-1]) if "-" in p.stem else 1,
             )
-            if paths and adapters.print_positions(directory, self.choices, self.check):
+            if paths and (
+                (directory / "layout.ok").exists()
+                or adapters.print_positions(directory, self.choices, self.check)
+            ):
                 coords = geometry.remap(directory, directory, paths, total, check=self.check) or coords
+        if plan and plan["rests"]:
+            proof.native(directory)
         write_json(directory / "map.json", coords)
         self.check()
         return rev, coords
+
+    def first_render(self, root, issues):
+        try:
+            return self.draw(root)
+        except adapters.ReadbackError as error:
+            self.check()
+            changes = recovery.disconnected_tuplets(root)
+            if not changes:
+                raise
+            self.update(stage="声部間で切れた連符を検査し再描画", target=[i + 1 for i in changes])
+            repaired = copy.deepcopy(root)
+            for i, m in changes.items():
+                repaired.find("part")[i] = m
+            rev, coords = self.draw(repaired)
+            directed.validate_native(proof.native(error.folder), proof.native(self.folder / rev), changes)
+            for i, m in changes.items():
+                root.find("part")[i] = m
+                issues.append(
+                    {
+                        "index": i,
+                        "boundary": True,
+                        "reason": "MuseScore 再読込時に声部をまたいで逆転した連符指定を外しました。音価・声部を確認してください",
+                    }
+                )
+            self.update(target=[])
+            return rev, coords
 
     def prepare(self):
         self.update(stage="原譜を検査")
@@ -108,9 +155,47 @@ class Pipeline:
             self.folder, self.s, self.check, self.update
         )
         self.check()
+        original = None
+        if aligned and coords and len(root.findall("part")) == 1 and len(root.find("part")) == len(coords):
+            self.update(stage="原譜の段割りと長休符を照合")
+            original = copy.deepcopy(root)
+
+            def read(mask, i):
+                cfg = reader.available(self.service) if self.service else None
+                if not cfg:
+                    return None
+                self.update(target=[i + 1])
+                try:
+                    return proof.Proof(self, cfg).rest_count(mask)
+                except (reader.Incomplete, proof.Budget):
+                    return None
+
+            plan, warnings = layout.prepare(root, coords, lambda i: crop(self.source, i), read)
+            self.update(layout=plan, target=[])
+            issues.extend(warnings)
         bars = music.inspect(root)
         self.update(stage="MuseScore で初版を描画", measures=len(bars))
-        rev, printed = self.draw(root)
+        try:
+            rev, printed = self.first_render(root, issues)
+        except Problem:
+            self.check()
+            if original is None or not self.s.get("layout", {}).get("rests"):
+                raise
+            self.update(layout=None, stage="長休符の対応が不確かなため認識時の版を保持")
+            issues.append(
+                {
+                    "index": 0,
+                    "layout": True,
+                    "reason": "長休符の再読込を検証できません。小節数と段割りを確認してください",
+                }
+            )
+            root = original
+            rev, printed = self.first_render(root, issues)
+        bars = music.inspect(root)
+        if len(bars) > 1 and self.s.get("layout") and not (self.folder / rev / "layout.ok").is_file():
+            issues.append(
+                {"index": 0, "layout": True, "reason": "原譜と段ごとの小節数が一致するか確認してください"}
+            )
         issues += [
             {"index": i, "reason": "、".join(b["issues"]), "structure": True}
             for i, b in enumerate(bars)
@@ -394,6 +479,8 @@ class Pipeline:
 
     def validated_render(self, new, index):
         candidate, coords = self.draw(new)
+        if (self.folder / self.s["best"] / "layout.ok").exists():
+            require((self.folder / candidate / "layout.ok").exists(), "再描画で原譜の段割りが変わりました")
         actual = score(self.folder / candidate)
         bars = music.inspect(new)
         require(
@@ -492,7 +579,11 @@ class Pipeline:
             holds = [
                 h
                 for h in self.s["holds"]
-                if h.get("boundary") or h.get("deferred") or h.get("proposal") or "補完" in h["reason"]
+                if h.get("layout")
+                or h.get("boundary")
+                or h.get("deferred")
+                or h.get("proposal")
+                or "補完" in h["reason"]
             ]
             holds.extend(
                 {"index": i, "reason": "、".join(b["issues"]), "structure": True}
@@ -508,6 +599,7 @@ class Pipeline:
                 calls=0,
                 tried=0,
                 rejected=[],
+                focused=[],
             )
             bars = self.recover(bars)
             self.update(notes_audited=True)

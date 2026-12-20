@@ -33,7 +33,8 @@ def plan(value, bars):
     match = matches[0]
     a = int(match["a"])
     b = int(match["b"] or a)
-    require(a <= b and b - a < len(bars), "小節範囲を確認してください")
+    widths = [bar.get("rest_count", 1) for bar in bars]
+    require(a <= b and b - a < sum(widths), "小節範囲を確認してください")
     mode = (match["mode"] or "原譜").upper()
     numbers = [bar["number"] for bar in bars]
     anchors = [
@@ -50,13 +51,23 @@ def plan(value, bars):
         if not mode.startswith("XML"):
             offsets = {i - k for i, k in anchors if k == n}
             if not offsets:
-                offsets = {
-                    i - k for (i, k), (j, l) in itertools.pairwise(anchors) if k < n < l and j - i == l - k
-                }
+                for (i, k), (j, l) in itertools.pairwise(anchors):
+                    if k < n < l and sum(widths[i - 1 : j - 1]) == l - k:
+                        for pos in range(i, j):
+                            k += widths[pos - 1]
+                            if n < k:
+                                offsets.add(pos - n)
+                                break
             if len(offsets) == 1:
                 return n + offsets.pop()
-        if numbers.count(str(n)) == 1:
-            return numbers.index(str(n)) + 1
+        found = [
+            i
+            for i, (number, w) in enumerate(zip(numbers, widths), 1)
+            if number == str(n)
+            or (w > 1 and re.fullmatch("[0-9]{1,7}", number or "") and int(number) < n < int(number) + w)
+        ]
+        if len(found) == 1:
+            return found[0]
         return None
 
     start, end = estimate(a), estimate(b)
@@ -119,7 +130,10 @@ def directed_read(spec, text):
 
 def digest(path):
     h = hashlib.sha256()
-    for name in ("score.musicxml", "score.mscz"):
+    files = ["score.musicxml", "score.mscz"]
+    if (path / "intervals.musicxml").is_file():
+        files.extend(["intervals.musicxml", "layout.json"])
+    for name in files:
         with adapters.safe(path / name).open("rb") as file:
             h.update(hashlib.file_digest(file, "sha256").digest())
     return h.hexdigest()
@@ -402,7 +416,7 @@ class Directed(proof.Proof):
                     return music.apply(root, bars, i, proposal), []
         return None
 
-    def build(self, root):
+    def build(self, root, *, automatic=False):
         from .pipeline import crop
 
         bars = music.inspect(root)
@@ -413,21 +427,27 @@ class Directed(proof.Proof):
                 self.examine(i, bars[i])
             except (reader.Incomplete, music.Problem) as exc:
                 self.p.check()
+                if automatic and isinstance(exc, reader.Incomplete):
+                    raise
                 messages[i] = str(exc)
         out = copy.deepcopy(root)
         proposed = {}
         for i in self.span:
             if i not in self.answers or i in proposed:
                 continue
-            # The continuation of a tie may be reported as a match. Require a model
-            # finding on the attack and independent diagonal ink on BOTH stems.
+            # Either end can be obscured. Require a model finding on at least one
+            # side and independent head, dot and diagonal evidence on BOTH stems.
             if (
                 i + 1 in self.span
                 and i + 1 in self.answers
                 and i in self.strokes
-                and (
-                    self.strokes[i] == {"kind": "single", "lines": "3"}
-                    or "tremolo:1:3" in self.answers[i]["missing"]
+                and any(
+                    self.strokes[k] == {"kind": "single", "lines": "3"}
+                    or any(
+                        f"tremolo:{n}:3" in self.answers[k]["missing"]
+                        for n in range(1, len(bars[k]["events"]) + 1)
+                    )
+                    for k in (i, i + 1)
                 )
             ):
                 try:
@@ -457,6 +477,8 @@ class Directed(proof.Proof):
                     messages[i] = "一致または安全に反映できる差分なし"
             except (reader.Incomplete, music.Problem) as exc:
                 self.p.check()
+                if automatic and isinstance(exc, reader.Incomplete):
+                    raise
                 messages[i] = str(exc)
         return out, proposed, messages
 
@@ -528,3 +550,103 @@ def approve(p):
     labels = {r["index"]: r["marks"] or ["音高・音価の修正"] for r in report["changes"]}
     p.accept(report["rev"], min(changed), {"directed": labels}, True, holds)
     p.update(focus=None, reason="指定範囲の候補を採用しました")
+
+
+def linked(p, bars, i):
+    """Only ask for two adjacent intervals when both show the same tied tremolo pattern."""
+    from .pipeline import crop, score
+
+    if (
+        i + 1 >= len(bars)
+        or bars[i]["expected"] != "3"
+        or not bars[i]["complex"]
+        or any(h.get("deferred") and h["index"] in (i, i + 1) for h in p.s["holds"])
+    ):
+        return False
+    try:
+        root = score(p.folder / p.s["best"])
+        tied_pair(
+            list(root.find("part"))[i : i + 2], bars[i : i + 2], [crop(p.source, k) for k in (i, i + 1)]
+        )
+        return True
+    except music.Problem:
+        return False
+
+
+def automatic(reviewer, bars, i, answer=None):
+    """A focused follow-up can add corroborated marks, never apply a model-only note edit."""
+    from .pipeline import score
+
+    p = reviewer.p
+    linked_pair = answer is None
+    last = i + int(linked_pair)
+    if any(h.get("deferred") and h["index"] in (i, last) for h in p.s["holds"]):
+        return None
+    if linked_pair:
+        hint = "タイの両側の和音、付点、トレモロの斜線を原譜と見比べて直して"
+    else:
+        concern = reader.FINDINGS[answer["finding"]]
+        missing = proof.valid(answer["missing"])
+        if any(m.startswith(("tremolo:", "pair:")) for m in missing):
+            concern = "トレモロ"
+        elif bars[i]["end"] != bars[i]["expected"]:
+            concern = "音価・連符・休符"
+        elif any(h.get("gap") and h["index"] == i for h in p.s["holds"]):
+            concern = "音抜け・和音"
+        hint = f"{concern}を重点的に原譜と見比べて直して。既存の音と記号を残す。"
+    engine = Directed(p, reviewer.cfg, {"start": i + 1, "end": last + 1, "text": hint})
+    if not linked_pair and missing:
+        engine.kinds.update(m.partition(":")[0] for m in missing)
+    p.update(
+        stage="Qwen 要確認区間を部分再校正",
+        target=[k + 1 for k in engine.span],
+        focused=sorted(set(p.s.get("focused", [])) | {k + 1 for k in engine.span}),
+    )
+    before = p.s["best"]
+    root = score(p.folder / before)
+    out, proposed, messages = engine.build(root, automatic=True)
+    if not proposed:
+        return None
+    if linked_pair:
+        if set(proposed) != {i, last} or any(labels != ["tremolo:1:3"] for labels in proposed.values()):
+            return None
+    else:
+        labels = proposed[i]
+        if not labels:
+            # Apply through the same independent glyph and meter gates as the first pass.
+            delta = proof.note_delta(bars[i], before, engine.answers[i]["correction"])
+            if delta and delta["action"] == "set_duration":
+                reviewer.candidate()
+                p.change(i, delta, False)
+                if p.s["best"] != before:
+                    return music.inspect(out)
+            return None
+        if any(mark.startswith("rehearsal:") for mark in labels):
+            return None
+        if any(mark not in missing for mark in labels):
+            confirmed = proof.valid(engine.ask(reader.read(proof.enlarged(engine.views.source(i))))["marks"])
+            if not set(labels) <= set(confirmed):
+                return None
+    reviewer.candidate()
+    checked = unchanged(root, out, set(proposed))
+    changes = {k: out.find("part")[k] for k in proposed}
+    rev = p.validated_render(out, set(proposed))
+    validate_native(proof.native(p.folder / before), proof.native(p.folder / rev), changes)
+    for k, labels in proposed.items():
+        reviewer.verify(rev, k, labels, None)
+    holds = [
+        h for h in p.s["holds"] if h["index"] not in proposed or not h.get("structure") or h.get("deferred")
+    ]
+    for k in proposed:
+        if checked[k]["issues"]:
+            holds.append({"index": k, "structure": True, "reason": "、".join(checked[k]["issues"])})
+        if k in messages or len(checked[k]["events"]) < len(bars[k]["events"]):
+            holds.append(
+                {
+                    "index": k,
+                    "proof": True,
+                    "reason": "タイと斜線を照合してトレモロを補完。和音の音数・臨時記号を確認してください",
+                }
+            )
+    p.accept(rev, i, {"recovered": proposed, "focused": True}, False, holds)
+    return checked

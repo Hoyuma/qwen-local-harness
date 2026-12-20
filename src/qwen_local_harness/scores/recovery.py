@@ -17,7 +17,7 @@ def staff_pitch(position, clef):
     return "CDEFGAB"[step] + str(octave)
 
 
-def graph_rows(sheet, boxes, omitted=None):
+def graph_rows(sheet, boxes, omitted=None, splits=None):
     """Bind by page, staff and both edges. Never match by printed measure number."""
     rows = []
     for system in sheet.findall(".//system"):
@@ -37,7 +37,8 @@ def graph_rows(sheet, boxes, omitted=None):
             if box is not None:
                 x, y, w, h = (int(box.get(k)) for k in ("x", "y", "w", "h"))
                 symbols.append((x + w / 2, y + h / 2, w, n))
-        for stack in system.findall("stack"):
+        stacks = iter(system.findall("stack"))
+        for stack in stacks:
             if stack.get("special") == "CAUTIONARY":
                 x, end = (round(float(stack.get(k))) for k in ("left", "right"))
                 if len(rows) < len(boxes) and boxes[len(rows)][::2] == [x, end]:
@@ -56,10 +57,19 @@ def graph_rows(sheet, boxes, omitted=None):
             require(len(rows) < len(boxes))
             left, top, right, bottom = boxes[len(rows)]
             space = (bottom - top) / 12
+            edge = stack
+            if splits and len(rows) in splits:
+                seam = splits[len(rows)]
+                edge = next(stacks, None)
+                require(
+                    edge is not None
+                    and abs(float(stack.get("right")) - seam) <= space / 2
+                    and abs(float(edge.get("left")) - seam) <= space / 2
+                )
             require(
                 space >= 3
                 and abs(float(stack.get("left")) - left) <= space / 2
-                and abs(float(stack.get("right")) - right) <= space / 2
+                and abs(float(edge.get("right")) - right) <= space / 2
             )
             items = []
             for x, y, w, n in symbols:
@@ -113,7 +123,8 @@ def pages(folder, state, check):
                 sheet = music.parse(archive.read(name), geometry=True)
                 try:
                     omitted = {}
-                    rows = graph_rows(sheet, boxes, omitted)
+                    splits = {k: c["stem_split"] for k, c in enumerate(actual) if "stem_split" in c}
+                    rows = graph_rows(sheet, boxes, omitted, splits)
                 except music.Problem:
                     rows, omitted = [[] for _ in boxes], {}
                 yield offset, rows, boxes, part / f"p{j - 1}.png", omitted
@@ -515,3 +526,72 @@ def guard(before, after, index):
             (len(new) >= len(old) if i == index else new == old),
             "再描画で音符が欠落または対象外の音高が変化しました",
         )
+
+
+def disconnected_tuplets(root):
+    """Last resort after native readback failed. Keep every note and its written value.
+
+    Only handle one isolated stop/start inversion across voices with explicit full rewinds.
+    Valid tuplets, partial rewinds and possible cross-measure spans are left untouched.
+    """
+    require(len(root.findall("part")) == 1, "再読込できない複数パートの楽譜です")
+    measures = root.findall("part/measure")
+    changes = {}
+    for i, (m, bar) in enumerate(zip(measures, music.inspect(root))):
+        if not 0 < i < len(measures) - 1 or m.find("backup") is None:
+            continue
+        if any(measures[k].find(".//time-modification") is not None for k in (i - 1, i + 1)):
+            continue
+        ends = [
+            (n.findtext("voice", "1"), t.get("type"), t.get("number", "1"))
+            for n in m.findall("note")
+            for t in n.findall("notations/tuplet")
+        ]
+        if not (
+            len(ends) == 2
+            and ends[0][1] == "stop"
+            and ends[1][1] == "start"
+            and ends[0][0] != ends[1][0]
+            and ends[0][2] == ends[1][2]
+        ):
+            continue
+        if any(n.tag in ("attributes", "grace", "tie", "tied", "offset") for n in m.iter()):
+            continue
+        try:
+            candidate = copy.deepcopy(m)
+            ratios = set()
+            before = after = 0
+            for node in candidate:
+                if node.tag == "backup":
+                    require(int(node.findtext("duration")) == before)
+                    node.find("duration").text = str(after)
+                    before = after = 0
+                    continue
+                if node.tag not in ("note", "forward"):
+                    continue
+                value = int(node.findtext("duration"))
+                written = value
+                mod = node.find("time-modification")
+                if mod is not None:
+                    require(node.findtext("voice", "1") in (ends[0][0], ends[1][0]))
+                    ratios.add((mod.findtext("actual-notes"), mod.findtext("normal-notes")))
+                    require(node.find("notations/tuplet") is not None or node.find("chord") is not None)
+                    dots = len(node.findall("dot"))
+                    written = Q(bar["divisions"]) * music.TYPES[node.findtext("type")] * (2 - Q(1, 2**dots))
+                    require(
+                        written.denominator == 1
+                        and written * int(mod.findtext("normal-notes"))
+                        == value * int(mod.findtext("actual-notes"))
+                    )
+                    node.remove(mod)
+                    node.find("duration").text = str(written)
+                    for tuplet in node.findall("notations/tuplet"):
+                        node.find("notations").remove(tuplet)
+                if node.find("chord") is None:
+                    before += value
+                    after += written
+            require(candidate.find(".//tuplet") is None and len(ratios) == 1)
+            changes[i] = candidate
+        except (ValueError, KeyError, TypeError, ArithmeticError):
+            continue
+    return changes
