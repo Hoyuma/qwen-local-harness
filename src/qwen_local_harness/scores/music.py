@@ -70,7 +70,8 @@ def read_score(path):
         raw = path.read_bytes()
     root = parse(raw)
     require(
-        root.tag == "score-partwise" and root.find("part/measure/note") is not None, "有効な楽章がありません"
+        root.tag == "score-partwise" and root.find("part/measure/note") is not None,
+        "有効な楽章がありません",
     )
     return ET.tostring(root, encoding="utf-8", xml_declaration=True)
 
@@ -102,6 +103,8 @@ def pitch(note):
 
 
 def inspect(root):
+    from .notation import marks
+
     bars = []
     parts = root.findall("part")
     require(parts and len({p.get("id") for p in parts}) == len(parts))
@@ -196,8 +199,22 @@ def inspect(root):
                 or len({e["voice"] for e in events}) > 1
                 or not events
             )
-            if complex_bar:
-                issues.append("複声・特殊記号などは手動確認")
+            if not events:
+                issues.append("音符・休符の欠落")
+            if measure.find(".//multiple-rest") is not None:
+                issues.append("長休符の小節数")
+            if measure.find("backup") is not None and len({e["voice"] for e in events}) == 1 and pos < end:
+                issues.append("声部の巻き戻し・拍子を確認")
+            seen = set()
+            for e in events:
+                key_at_time = e["voice"], e["start"], e["pitch"]
+                if key_at_time in seen and e["duration"] != "0":
+                    issues.append("同じ声部の音が重複")
+                    break
+                if e["duration"] != "0":
+                    seen.add(key_at_time)
+            if index == 1 and expected and end < expected and len(events) > 1:
+                issues.append("弱起または連符の拍数")
             bars.append(
                 {
                     "part": part.attrib["id"],
@@ -209,6 +226,9 @@ def inspect(root):
                     "transpose": transpose,
                     "divisions": str(div),
                     "events": events,
+                    "marks": marks(measure),
+                    "expected": str(expected),
+                    "end": str(end),
                     "issues": issues,
                     "complex": complex_bar,
                 }
@@ -252,10 +272,15 @@ def proposal(raw, rev, bar):
         and not re.search(r"[:\\/<>\x00-\x1f]", p["evidence"])
     )
     event = next(
-        (e for e in bar["events"] if e["event_id"] == p["event_id"] and e["voice"] == p["voice"]), None
+        (e for e in bar["events"] if e["event_id"] == p["event_id"] and e["voice"] == p["voice"]),
+        None,
     )
     require(event and not bar["complex"], "対象の声部・記号を自動変更できません")
-    field = {"set_alter": "alter", "set_duration": "duration", "set_pitch": "pitch"}.get(p["action"])
+    field = {
+        "set_alter": "alter",
+        "set_duration": "duration",
+        "set_pitch": "pitch",
+    }.get(p["action"])
     require(field and all(type(p[k]) in (int, str) for k in ("before", "after")))
     before, after = str(p["before"]), str(p["after"])
     require(before == event[field] and after != before)
@@ -279,7 +304,8 @@ def apply(root, bars, index, p):
     after = str(p["after"])
     if p["action"] == "set_duration":
         require(
-            any(issue.startswith("拍数 ") for issue in bar["issues"]), "元の拍数に問題がないため保留します"
+            any(issue.startswith("拍数 ") for issue in bar["issues"]),
+            "元の拍数に問題がないため保留します",
         )
         kind, dots = VALUES[after]
         require(note.find("type") is not None and note.find("rest[@measure='yes']") is None)
@@ -303,5 +329,8 @@ def apply(root, bars, index, p):
         note.find("accidental").text = ACC[after]
     checked = inspect(out)
     require(checked[:index] + checked[index + 1 :] == bars[:index] + bars[index + 1 :])
-    require(not set(checked[index]["issues"]) - set(bar["issues"]), "変更後に構造の問題が増えました")
+    require(
+        not set(checked[index]["issues"]) - set(bar["issues"]),
+        "変更後に構造の問題が増えました",
+    )
     return out
