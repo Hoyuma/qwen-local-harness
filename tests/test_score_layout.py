@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
 from qwen_local_harness.scores import (
     adapters,
@@ -55,6 +55,30 @@ def boxes():
 
 
 class LayoutTests(unittest.TestCase):
+    def test_printed_counts_cross_staff_and_advance_xml_indices(self):
+        def printed(count):
+            image = hbar()
+            draw = ImageDraw.Draw(image)
+            draw.rectangle((0, 0, 219, 60), fill=255)
+            draw.text((110, 76), str(count), fill=0, anchor="ms", font=ImageFont.load_default(size=38))
+            return image
+
+        root = rests()
+        images = [printed(n) for n in (2, 4, 8, 12)]
+        info, issues = layout.prepare(root, boxes(), images.__getitem__, Mock(return_value=None))
+        self.assertEqual(issues, [])
+        self.assertEqual(info["rests"], {"0": 2, "1": 4, "2": 8, "3": 12})
+        self.assertEqual([m.get("number") for m in root.find("part")], ["1", "3", "7", "15"])
+        self.assertEqual(info["total"], 26)
+
+    def test_unreadable_h_bar_requires_confirmation_even_without_xml_mark(self):
+        root = rests()
+        image = hbar()
+        ImageDraw.Draw(image).rectangle((0, 0, 219, 60), fill=255)
+        info, issues = layout.prepare(root, boxes(), lambda i: image if i == 1 else hbar(), lambda *_: 2)
+        self.assertEqual([issue["index"] for issue in issues], [1])
+        self.assertNotIn("1", info["rests"])
+
     def test_reversed_cross_voice_tuplet_fallback_retains_notes_and_full_rewind(self):
         root = rests()
         part = root.find("part")
