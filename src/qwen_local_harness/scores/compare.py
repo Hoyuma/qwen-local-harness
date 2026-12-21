@@ -64,25 +64,26 @@ def symbols(crop):
             yield x, box[1], end, box[3]
 
 
+def time_digits(crop, box):
+    x, top, end, bottom = box
+    if not (64 <= top <= 69 and 123 <= bottom <= 129):
+        return False
+    # Both digits carry ink away from either edge, unlike the stem of an isolated note.
+    return all(
+        sum(crop.getpixel((i, j)) < 135 for i in range(x + 4, end - 4) for j in range(y, y + 12)) >= 35
+        for y in (68, 80, 100, 112)
+    )
+
+
 def glyph(crop, count):
     """Only classify isolated heads. Clefs and time signatures are not note events."""
-
-    def time_digits(box):
-        x, top, end, bottom = box
-        if not (64 <= top <= 69 and 123 <= bottom <= 129):
-            return False
-        # Both digits carry ink away from either edge, unlike the stem of an isolated note.
-        return all(
-            sum(crop.getpixel((i, j)) < 135 for i in range(x + 4, end - 4) for j in range(y, y + 12)) >= 35
-            for y in (68, 80, 100, 112)
-        )
 
     shapes = [
         box
         for box in symbols(crop)
         if 14 <= box[2] - box[0] <= 27
         and not (box[2] - box[0] <= 17 and 37 <= box[3] - box[1] <= 45)
-        and not time_digits(box)
+        and not time_digits(crop, box)
     ]
     if len(shapes) < count:
         return None
