@@ -85,12 +85,16 @@ class PartitionTests(unittest.TestCase):
         system = ET.fromstring("<system/>")
         for left, _, right, _ in self.stacks[0]:
             ET.SubElement(system, "stack", left=str(left), right=str(right))
+        nodes = ET.SubElement(system, "inters")
+        for x in (1370, 1397, 1420):
+            ET.SubElement(ET.SubElement(nodes, "head"), "bounds", x=str(x), w="20")
         graph = ET.Element("sheet")
         graph.append(system)
         coords = info["coords"]
         counts = {i: c["split_count"] for i, c in enumerate(coords) if "split_count" in c}
         geometry.split_stacks(graph, [c["box"] for c in coords], counts)
-        self.assertEqual([int(m.get("left")) for m in system], list(range(0, 1600, 200)))
+        self.assertEqual([int(m.get("left")) for m in system.findall("stack")], list(range(0, 1600, 200)))
+        self.assertEqual([b.get("x") for b in nodes.findall("head/bounds")], ["1370", "1420"])
 
     def test_disagreement_keeps_original_and_the_eight_source_intervals(self):
         self.readings[1][-1][2]["events"][0]["pitch"] = "F5"
