@@ -17,7 +17,7 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from . import chat_tools, jobs, runtime, tasks, vision
+from . import chat_tools, demand, jobs, runtime, tasks, vision
 from .workspace import atomic_write
 from .scores import PDF_LIMIT, Problem, Scores
 from .agent import TOOL_CALL_TEXT, TOOL_MARKUP
@@ -427,12 +427,15 @@ class Service:
                 url = runtime.base_url(cfg) if cfg else None
                 job = jobs.live_holder(jobs.dev_lock_path(url)) if url else None
                 step = jobs.live_holder(jobs.model_lock_path(url)) if url else None
+                tasks_waiting = demand.queued(url) if url else []
+                score = job and job.get("kind") == "score"
                 with self.lock:
                     return response(
                         "ok",
-                        active=labels.get(self.active) or ("開発の 1 ステップ" if step and step.get("job_id") == "step" else None),
+                        active=labels.get(self.active) or ("奏・画像校正" if score else None)
+                        or ("開発の 1 ステップ" if step and step.get("job_id") == "step" else None),
                         waiting=([ "開発の次のステップ"] if url and jobs.live_holder(jobs.dev_wait_path(url)) else [])
-                        + [labels.get(c, "失効") for _, c in self.queue],
+                        + [labels.get(c, "失効") for _, c in self.queue] + tasks_waiting,
                         development=job and {"task_id": job.get("task_id"), "job_id": job.get("job_id")},
                     )
             if op == "list":
