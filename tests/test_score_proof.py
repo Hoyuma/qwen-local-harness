@@ -257,6 +257,7 @@ class ProofTests(unittest.TestCase):
         self.mock.side_effect = [self.missing, {"marks": ["words:rit."]}]
         self.proof.run(self.bars)
         self.assertEqual(self.state["best"], "r0")
+        self.assertEqual(self.state["checked"], [1, 2])
         self.assertIn("a tempo", self.state["holds"][0]["reason"])
         self.assertFalse((self.folder / "r1").exists())
 
@@ -292,6 +293,7 @@ class ProofTests(unittest.TestCase):
             self.pipe.work("recheck")
             self.assertEqual(self.mock.call_count, 2)
             self.assertEqual(self.state["holds"], [boundary])
+            self.assertEqual(self.state["previous_review"]["holds"][1]["reason"], "古い判定")
             launch.assert_not_called()
 
     def test_readback_failure_and_cancel_never_publish(self):
@@ -304,3 +306,50 @@ class ProofTests(unittest.TestCase):
         with self.assertRaises(music.Problem):
             self.pipe.accept("r1", 0, {}, False, [])
         self.assertEqual(self.state["best"], "r0")
+
+    def test_failed_comparisons_are_retryable_and_only_count_on_success(self):
+        for error in (OSError(), ValueError(), KeyError(), reader.Incomplete("推論失敗")):
+            with self.subTest(error=type(error)):
+                self.state.update(checked=[], unchecked=2, holds=[], rejected=[])
+                with patch.object(self.proof, "measure", side_effect=[error, self.bars]):
+                    self.proof.run(self.bars)
+                self.assertNotIn(1, self.state["checked"])
+                self.assertEqual(self.state["unchecked"], 2 - len(self.state["checked"]))
+                self.assertTrue(self.state["holds"][0]["retry"])
+                self.assertNotEqual(self.state["reason"], "精密校正終了")
+                with patch.object(self.proof, "measure", return_value=self.bars) as compare:
+                    missing = self.state["unchecked"]
+                    self.proof.run(self.bars)
+                self.assertEqual(compare.call_count, missing)
+                self.assertEqual(self.state["checked"], [1, 2])
+                self.assertEqual(self.state["holds"], [])
+
+    def test_unreadable_answer_is_not_a_confirmed_difference(self):
+        self.mock.return_value = dict(self.match, finding="uncertain")
+        self.proof.run(self.bars)
+        self.assertEqual(self.state["checked"], [2])
+        self.assertTrue(self.state["holds"][0]["retry"])
+
+    def test_no_budget_does_not_claim_completion_or_hide_unvisited_ranges(self):
+        self.state.update(checked=[], unchecked=2, calls=1)
+        with patch.dict(os.environ, {"QWEN_SCORE_INFERENCES": "1"}):
+            self.proof.run(self.bars)
+        self.assertEqual(self.state["checked"], [])
+        self.assertEqual(self.state["unchecked"], 2)
+        self.assertEqual(self.state["reason"], "推論回数上限")
+
+    def test_invalid_group_response_does_not_complete_any_interval(self):
+        self.state.update(checked=[], unchecked=2)
+        self.pipe.service = None
+        self.pipe.features = lambda *_: [(None, None)] * 2
+        with patch.object(pipeline.review, "infer", return_value=([], "提案の形式・対象・前値が不正")):
+            self.pipe.work("resume")
+        self.assertEqual(self.state["checked"], [])
+        self.assertEqual(self.state["unchecked"], 2)
+        self.assertEqual(self.state["stage"], "確認待ち")
+        self.assertEqual({h["index"] for h in self.state["holds"] if h.get("retry")}, {0, 1})
+        with patch.object(pipeline.review, "infer", return_value=([], "")):
+            self.pipe.work("resume")
+        self.assertEqual(self.state["checked"], [1, 2])
+        self.assertEqual(self.state["unchecked"], 0)
+        self.assertFalse(any(h.get("retry") for h in self.state["holds"]))

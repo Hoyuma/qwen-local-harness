@@ -191,6 +191,7 @@ class Pipeline:
                 {
                     "index": 0,
                     "layout": True,
+                    "scope": "score",
                     "reason": "長休符の再読込を検証できません。小節数と段割りを確認してください",
                 }
             )
@@ -199,7 +200,7 @@ class Pipeline:
         bars = music.inspect(root)
         if len(bars) > 1 and self.s.get("layout") and not (self.folder / rev / "layout.ok").is_file():
             issues.append(
-                {"index": 0, "layout": True, "reason": "原譜と段ごとの小節数が一致するか確認してください"}
+                {"index": 0, "scope": "score", "layout": True, "reason": "原譜と段ごとの小節数が一致するか確認してください"}
             )
         issues += [
             {"index": i, "reason": "、".join(b["issues"]), "structure": True}
@@ -218,6 +219,7 @@ class Pipeline:
             issues.append(
                 {
                     "index": 0,
+                    "scope": "score",
                     "reason": f"比較不能　原譜の譜表区間 {len(coords)} ／ XML {len(bars)} ／ 描画 {len(printed)}。欠落や複数譜表を確認してください",
                 }
             )
@@ -339,7 +341,7 @@ class Pipeline:
         ) as exc:
             self.check()
             why = str(exc) if isinstance(exc, Problem) else "音符の照合を完了できません"
-            holds.append({"index": 0, "reason": why, "gap": True})
+            holds.append({"index": 0, "scope": "score", "reason": why, "gap": True})
         self.update(holds=remaining(), target=[])
         return bars
 
@@ -372,7 +374,7 @@ class Pipeline:
         extra = [h for h in holds[len(self.s["holds"]) :] if (h["index"], h["reason"]) not in seen]
         self.update(stage="原譜と描画を照合", holds=self.s["holds"] + extra)
         # Save the model's untrusted deltas with the exact revision. Resume only unvisited bars.
-        evaluated = list(self.s.get("checked", []))
+        evaluated = sorted(set(self.s.get("checked", [])))
         errors = []
         if self.s.get("survey_rev") == rev:
             for i, p in self.s.get("pending", []):
@@ -395,45 +397,54 @@ class Pipeline:
                 break
             self.check()
             self.update(stage="Qwen 画像校正", target=[i + 1 for i in indices], vision="照合中")
-            pairs = [(i, crop(self.source, i), crop(self.folder / rev, i)) for i in indices]
-            suggested, error = review.infer(self.service, pairs, bars, rev, self.check)
+            try:
+                pairs = [(i, crop(self.source, i), crop(self.folder / rev, i)) for i in indices]
+                suggested, error = review.infer(self.service, pairs, bars, rev, self.check)
+            except (OSError, ValueError, TypeError, IndexError, KeyError, AttributeError, RecursionError):
+                self.check()
+                suggested, error = [], "照合結果を取得できません"
             self.check()
             if error in ("モデル未接続", "画像非対応"):
                 errors.append(error)
                 break
-            if error in ("入力枠不足", "小節情報が入力枠を超過"):
-                if len(indices) > 1:
+            if error:
+                overflow = error in ("入力枠不足", "小節情報が入力枠を超過")
+                if (overflow or error.startswith("比較画像")) and len(indices) > 1:
                     mid = len(indices) // 2
                     groups.extend([indices[mid:], indices[:mid]])
-                else:
-                    errors.append(error)
-                    self.update(holds=self.s["holds"] + [{"index": indices[0], "reason": error}])
-                continue
-            if error:
-                errors.append(error)
-                if error.startswith("提案"):
-                    self.update(rejected=self.s["rejected"] + [{"index": indices[0], "reason": error}])
-                else:
+                    continue
+                if not overflow:
                     self.update(calls=self.s["calls"] + 1)
-                    if unavailable:
-                        break
+                if error == "推論失敗" and not unavailable and self.s["calls"] < limit("INFERENCES", float("inf")):
                     unavailable = True
                     groups.append(indices)
                     continue
+                errors.append(error)
+                failed = [{"index": i, "reason": error, "retry": True} for i in indices]
+                self.update(holds=self.s["holds"] + [h for h in failed if h not in self.s["holds"]])
+                if error.startswith("提案"):
+                    self.update(rejected=self.s.get("rejected", []) + failed)
+                if error == "推論失敗":
+                    break
+                continue
             unavailable = False
-            evaluated.extend(i + 1 for i in indices)
+            evaluated = sorted(set(evaluated) | {i + 1 for i in indices})
             for i, p in suggested:
                 proposals.setdefault(i, p)
             self.update(
                 calls=self.s["calls"] + 1,
+                holds=[
+                    h for h in self.s["holds"]
+                    if h["index"] not in indices or h.get("deferred") or not h.get("retry")
+                ],
                 checked=evaluated,
                 unchecked=len(bars) - len(evaluated),
                 survey_rev=rev,
                 pending=list(proposals.items()),
             )
-        label = "Qwen 画像校正 " + str(len(evaluated)) + "件" if evaluated else "画像校正は未実施"
+        label = "Qwen 画像校正 " + str(len(evaluated)) + "件" if evaluated else "比較成立なし"
         self.update(
-            vision=label + ("（" + "、".join(sorted(set(errors))) + "）" if errors else ""),
+            vision=label,
             target=[],
         )
         # A model suggestion for an old revision must never be replayed on a changed bar.
@@ -471,10 +482,12 @@ class Pipeline:
                     p,
                     str(exc) if isinstance(exc, Problem) else "候補を描画できません",
                 )
-        self.update(
-            pending=[],
-            reason="候補数上限" if len(proposals) > limit("CANDIDATES", len(proposals)) else "照合終了",
-        )
+        remaining = len(bars) - len(self.s.get("checked", []))
+        reason = "候補数上限" if len(proposals) > limit("CANDIDATES", len(proposals)) else "照合終了"
+        if remaining:
+            reason = (errors[-1] if errors else "変更後の再照合が必要です") + f"（未評価 {remaining} 区間）"
+            label = f"Qwen 画像校正　現行版で比較成立 {len(bars) - remaining} 区間"
+        self.update(pending=[], unchecked=remaining, reason=reason, vision=label, target=[])
 
     def reject(self, i, p, reason):
         self.update(
@@ -531,11 +544,7 @@ class Pipeline:
         holds = [
             h
             for h in self.s["holds"]
-            if h["index"] != i
-            or h.get("gap")
-            or h.get("boundary")
-            or h.get("header")
-            or "補完" in h["reason"]
+            if h["index"] != i or h.get("deferred") or h.get("proposal") != p
         ]
         self.accept(candidate, i, p, manual, holds)
 
@@ -551,7 +560,12 @@ class Pipeline:
                 "manual": manual,
             }
         ]
+        affected = p.get("directed") or p.get("recovered") or ([] if i is None else [i])
+        changed = {int(index) + 1 for index in affected}
+        checked = [n for n in self.s.get("checked", []) if n not in changed]
         self.update(
+            checked=checked,
+            unchecked=self.s["measures"] - len(checked),
             best=candidate,
             focus=None,
             history=history,
@@ -596,6 +610,7 @@ class Pipeline:
                 if b["issues"]
             )
             self.update(
+                previous_review=copy.deepcopy({key: self.s.get(key) for key in ("best", "holds", "checked", "rejected")}),
                 holds=holds,
                 checked=[],
                 unchecked=len(bars),
@@ -638,4 +653,5 @@ class Pipeline:
                 self.check()
                 adapters.launch(self.folder / rev, self.choices, self.check)
                 self.update(opened=rev, stage="起動要求済み")
-        self.update(stage="確認待ち" if self.s["holds"] or self.s.get("focus") else "完了", target=[])
+        outstanding = self.s["holds"] or self.s.get("unchecked") or self.s.get("focus")
+        self.update(stage="確認待ち" if outstanding else "完了", target=[])

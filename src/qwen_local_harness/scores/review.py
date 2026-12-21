@@ -42,6 +42,8 @@ def infer(service, pairs, bars, revision, check):
     except (ValueError, KeyError, OSError):
         return [], "モデル未接続"
     check()
+    if any(left is None or right is None for _, left, right in pairs):
+        return [], "比較画像を取得できません"
     indices = {i for i, *_ in pairs}
     around = sorted({j for i in indices for j in (i - 1, i, i + 1) if 0 <= j < len(bars)})
     data = [bars[j] for j in around]

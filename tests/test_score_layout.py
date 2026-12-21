@@ -12,6 +12,8 @@ from PIL import Image, ImageDraw, ImageFont
 
 from qwen_local_harness.scores import (
     adapters,
+    assessment,
+    pipeline,
     batches,
     directed,
     layout,
@@ -55,6 +57,47 @@ def boxes():
 
 
 class LayoutTests(unittest.TestCase):
+    def test_interval_assessment_uses_final_xml_without_geometry(self):
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        target = folder / "r1"
+        target.mkdir()
+        root = rests()
+        root.find("part")[1].set("number", "29a")
+        original = copy.deepcopy(root)
+        plan, _ = layout.prepare(root, boxes(), lambda i: hbar() if not i else None, lambda *_: None)
+        self.assertEqual(root.find("part")[1].get("number"), "29a")
+        pipeline.write_json(target / "layout.json", plan)
+        (target / "intervals.musicxml").write_bytes(ET.tostring(root))
+        (target / "score.musicxml").write_bytes(ET.tostring(layout.expand(root, plan["rests"])))
+        holds = [{"index": i % 3, "reason": f"理由{i}"} for i in range(42)]
+        holds += [{"index": 0, "scope": "score", "reason": "全体"},
+                  {"index": 1, "reason": "理由0", "retry": True}]
+        state = dict(best="r1", measures=4, mapped=True, checked=[1, 3], unchecked=2, holds=holds)
+        report = assessment.build(folder, state)
+        self.assertEqual(report["intervals"], [
+            [0, 2, "checked"], [2, 1, "failed"], [3, 1, "checked"], [4, 1, "pending"],
+        ])
+        self.assertEqual(len(report["findings"]), 44)
+        self.assertEqual(report["findings"][-3:], [[2, 41], [None, 42], [1, 0]])
+        self.assertIsNone(report["uncertainFrom"])
+        state["mapped"] = False
+        other = assessment.build(folder, state)
+        self.assertEqual(other["intervals"], report["intervals"])
+        self.assertEqual(other["uncertainFrom"], 0)
+        (target / "score.musicxml").write_bytes(ET.tostring(original))
+        with self.assertRaises(music.Problem):
+            assessment.build(folder, state)
+        (target / "intervals.musicxml").unlink()
+        with self.assertRaises(music.Problem):
+            assessment.build(folder, state)
+        # A rollback must not reuse the rejected expansion or infer a missing printed count.
+        (folder / "r0").mkdir()
+        (folder / "r0/score.musicxml").write_bytes(ET.tostring(original))
+        state.update(best="r0", layout=plan, mapped=True, checked=[], unchecked=4, holds=[])
+        report = assessment.build(folder, state)
+        self.assertEqual(report["intervals"], [[i, 1, "pending"] for i in range(4)])
+        self.assertEqual(report["uncertainFrom"], 0)
+
     def test_printed_counts_cross_staff_and_advance_xml_indices(self):
         def printed(count):
             image = hbar()

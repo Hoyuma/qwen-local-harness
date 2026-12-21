@@ -116,6 +116,8 @@ class Proof:
 
     def hold(self, i, reason, **extra):
         row = {"index": i, "reason": reason, "proof": True, **extra}
+        if extra.get("header"):
+            row["scope"] = "score"
         if row not in self.s["holds"]:
             self.update(holds=self.s["holds"] + [row])
 
@@ -277,6 +279,8 @@ class Proof:
             bar = bars[i]
             answer = self.ask(reader.survey(source, self.views.render(rev, i), bar))
             finding = answer["finding"]
+            if finding == "uncertain":
+                raise reader.Incomplete("画像から音符や記号を判読できません")
             marks = bar["marks"]
             pair = compare.ledger_pair(small, bar)
             if pair and not marks and bar["events"][0]["pitch"] in pair:
@@ -347,15 +351,13 @@ class Proof:
             elif a and b and a != b:
                 self.hold(i, "原譜と描画で記号の位置または形が異なります")
             return bars
-        self.hold(i, "修正後の再照合が巡回上限に達しました")
-        return bars
+        raise reader.Incomplete("修正後の再照合が巡回上限に達しました")
 
     def run(self, bars):
         from .pipeline import score
 
         self.update(stage="原譜の欄外を含めて画像化", vision="精密校正中")
         detail.source_views(self.p.folder, self.s, self.p.check)
-        checked = set(self.s["checked"])
         reason = "精密校正終了"
         try:
             try:
@@ -364,7 +366,7 @@ class Proof:
                 self.p.check()
                 self.hold(0, "表題・作編曲者の照合を完了できません", header=True)
             for i in range(len(bars)):
-                if i + 1 in checked:
+                if i + 1 in self.s["checked"]:
                     continue
                 self.p.check()
                 self.update(target=[i + 1])
@@ -375,6 +377,8 @@ class Proof:
                     ValueError,
                     OSError,
                     KeyError,
+                    IndexError,
+                    TypeError,
                     ET.ParseError,
                     zipfile.BadZipFile,
                 ) as exc:
@@ -382,16 +386,14 @@ class Proof:
                     if self.s["best"] != before:
                         bars = music.inspect(score(self.p.folder / self.s["best"]))
                     why = str(exc) if isinstance(exc, (Problem, reader.Incomplete)) else "照合結果が不明です"
-                    incomplete = isinstance(exc, reader.Incomplete)
-                    self.hold(i, why, retry=incomplete)
+                    self.hold(i, why, retry=True)
                     self.update(rejected=self.s["rejected"] + [{"index": i, "reason": why}])
-                    if incomplete:
-                        reason = "画像校正に未評価の区間があります"
-                        if not reader.available(self.p.service):
-                            reason = "画像モデル未接続"
-                            break
-                        continue
-                checked.add(i + 1)
+                    reason = "画像校正に未評価の区間があります"
+                    if isinstance(exc, reader.Incomplete) and not reader.available(self.p.service):
+                        reason = "画像モデル未接続"
+                        break
+                    continue
+                checked = set(self.s["checked"]) | {i + 1}
                 holds = [
                     h
                     for h in self.s["holds"]
@@ -414,4 +416,7 @@ class Proof:
                 )
         except Budget as stop:
             reason = str(stop)
-        self.update(vision=f"Qwen 精密校正 {len(checked)}区間", target=[], reason=reason)
+        if len(self.s["checked"]) < len(bars) and reason == "精密校正終了":
+            reason = "変更後に再照合が必要な区間があります"
+        done = len(self.s["checked"])
+        self.update(vision=f"Qwen 精密校正 {done}区間", unchecked=len(bars) - done, target=[], reason=reason)
