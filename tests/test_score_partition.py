@@ -9,7 +9,7 @@ from xml.etree import ElementTree as ET
 
 from PIL import Image, ImageDraw
 
-from qwen_local_harness.scores import adapters, batches, geometry, music, rescan
+from qwen_local_harness.scores import adapters, batches, geometry, music, partition, rescan
 
 
 def exercise():
@@ -72,6 +72,106 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual((self.folder / "recognized.musicxml").read_bytes(), ET.tostring(self.original))
         self.assertEqual(len(result["coords"]), 8)
         return result, music.parse((self.folder / "initial.musicxml").read_bytes())
+
+    def merge_opening(self):
+        part = self.original.find("part")
+        part[0].insert(0, ET.fromstring('<print><measure-numbering>system</measure-numbering></print>'))
+        part[0].find("attributes").append(ET.fromstring('<staff-details print-object="yes"/>'))
+        part[0].extend(part[1].findall("note"))
+        del part[1]
+        for i, m in enumerate(part, 1):
+            m.set("number", str(i))
+        self.stacks[0][:2] = [(0, 64, 400, 128)]
+
+    def test_first_and_last_pair_preserve_the_original_header_once(self):
+        self.merge_opening()
+        info, root = self.run_batch()
+        self.assertEqual(info["repaired"], [0, 1, 6, 7])
+        self.assertEqual(music.inspect(root), music.inspect(self.full))
+        self.assertEqual(len(root.findall(".//attributes")), 1)
+        self.assertEqual(len(root.findall(".//print")), 1)
+        self.assertEqual(root.findtext("part/measure/print/measure-numbering"), "system")
+        self.assertEqual(root.find(".//staff-details").get("print-object"), "yes")
+
+    def test_second_page_preserves_layout_without_importing_a_new_initial_header(self):
+        part = self.original.find("part")
+        # The two independent reads of page two each start a new document.
+        page_two = copy.deepcopy(part[0])
+        page_two.remove(page_two.find("attributes"))
+        page_two.insert(0, ET.fromstring('<print new-page="yes" page-number="2"/>'))
+        page_two.insert(1, ET.fromstring('<attributes><staff-details print-object="yes"/></attributes>'))
+        page_two.set("number", "8")
+        part.append(page_two)
+        for i in range(2, 8):
+            m = copy.deepcopy(self.full.find("part")[i])
+            m.set("number", str(i + 7))
+            part.append(m)
+        self.stacks.append([(0, 64, 400, 128)] + [row[0] for row in self.readings[0][2:]])
+        for i in range(2):
+            self.page.save(self.folder / f"p{i}.png")
+        with (
+            patch.object(adapters, "decode", return_value=[{"page": 1}, {"page": 2}]),
+            patch.object(adapters, "recognize", return_value=ET.tostring(self.original)),
+            patch.object(geometry, "source_boxes", return_value=self.stacks),
+            patch.object(rescan, "reads", return_value=self.readings),
+        ):
+            info = batches.recognize_batch(self.folder, None, "png", [1, 2], {}, lambda: None, lambda **kw: None)
+        root = music.parse((self.folder / "initial.musicxml").read_bytes())
+        self.assertEqual(info["repaired"], [6, 7, 8, 9])
+        self.assertTrue(batches.aligned_pages(root, info["coords"], 2))
+        self.assertEqual(len(root.findall(".//divisions")), 1)
+        self.assertEqual(len(root.findall(".//print")), 1)
+        self.assertEqual(root.find("part")[8].find("print").get("page-number"), "2")
+        self.assertEqual(len(root.findall(".//pitch")), 64)
+
+    def test_mid_measure_change_cancels_all_splits(self):
+        self.merge_opening()
+        self.original.find("part")[0].insert(6, ET.fromstring("<attributes><divisions>2</divisions></attributes>"))
+        info, root = self.run_batch()
+        self.assertEqual(info["conflict"], 0)
+        self.assertEqual(music.inspect(root), music.inspect(self.original))
+
+    def test_new_print_in_second_piece_is_not_imported(self):
+        self.readings[1][-1][1].insert(0, ET.fromstring('<print new-page="yes"/>'))
+        self.assertEqual(self.run_batch()[0]["conflict"], 6)
+
+    def test_opening_ink_accounts_for_clef_and_meter_but_not_an_extra_note(self):
+        for clef in ("G2", "F4"):
+            with self.subTest(clef=clef):
+                image = Image.new("L", (320, 192), 255)
+                image.paste(sheet().crop((0, 0, 200, 192)), (120, 0))
+                draw = ImageDraw.Draw(image)
+                if clef == "G2":
+                    draw.ellipse((12, 42, 51, 154), fill=0)
+                else:
+                    draw.ellipse((12, 67, 45, 119), fill=0)
+                    for y in (70, 86):
+                        draw.ellipse((48, y, 54, y + 6), fill=0)
+                for y in (67, 99):
+                    draw.rectangle((70, y, 95, y + 26), fill=0)
+                partition.check_symbols(image, 4, clef, True)
+                with self.assertRaises(music.Problem):
+                    partition.check_symbols(image, 4, clef, False)
+                draw.ellipse((105, 88, 125, 104), fill=0)
+                with self.assertRaises(music.Problem):
+                    partition.check_symbols(image, 4, clef, True)
+
+    def test_key_signature_and_beams_still_need_manual_review(self):
+        self.merge_opening()
+        opening = self.original.find("part")[0]
+        attr = opening.find("attributes")
+        key = ET.fromstring("<key><fifths>1</fifths></key>")
+        attr.insert(1, key)
+        for rows in self.readings:
+            for _, _, bar in rows:
+                bar["key"] = "1"
+        self.assertEqual(self.run_batch()[0]["conflict"], 0)
+        attr.remove(key)
+        for rows in self.readings:
+            for _, _, bar in rows:
+                bar["key"] = "0"
+        ET.SubElement(opening.find("note"), "beam").text = "begin"
+        self.assertEqual(self.run_batch()[0]["conflict"], 0)
 
     def test_merged_last_pair_is_split_before_remap(self):
         info, root = self.run_batch()

@@ -32,30 +32,78 @@ def groups(coords, stacks):
     require(pos == len(coords))
 
 
-def simple(measure, bar, original=False):
+def header(measure, *, initial):
+    """Only leading layout and the document's initial musical state may precede the notes."""
+    prefix = []
+    for node in measure:
+        if node.tag == "print":
+            require(not prefix)
+        elif node.tag == "attributes":
+            require(not prefix or prefix[-1].tag == "print")
+            tags = [child.tag for child in node]
+            require(len(tags) == len(set(tags)))
+            for child in node:
+                if child.tag == "staff-details":
+                    require(not len(child))
+                else:
+                    require(initial and child.tag in {"divisions", "key", "time", "clef", "staves"})
+            key = node.find("key")
+            if key is not None:
+                require(key.findtext("fifths") == "0" and all(c.tag in {"fifths", "mode"} for c in key))
+            require(node.findtext("staves", "1") == "1" and node.find("clef/clef-octave-change") is None)
+        else:
+            break
+        prefix.append(node)
+    return prefix
+
+
+def simple(measure, bar, *, original=False, first=True):
     allowed = {"note", "pitch", "step", "octave", "duration", "voice", "type", "stem",
                "barline", "bar-style"}
     if original:
         allowed.add("backup")
     require(measure.get("implicit") != "yes" and bar["events"])
-    require(all(n.tag in allowed for n in measure.iter() if n is not measure))
+    prefix = header(measure, initial=bar["measure_index"] == 1) if first else []
+    body = list(measure)[len(prefix):]
+    require(all(n.tag in allowed for item in body for n in item.iter()))
     notes = measure.findall("note")
     require(len({n.findtext("voice", "1") for n in notes}) == 1)
-    tail = list(measure)[len(notes):]
-    require(list(measure)[:len(notes)] == notes)
+    tail = body[len(notes):]
+    require(body[:len(notes)] == notes)
     if tail and tail[-1].tag == "barline":
         require(tail[-1].get("location", "right") == "right")
         tail.pop()
     require(not tail or len(tail) == 1 and tail[0].tag == "backup")
     if tail:
         require(tail[0].findtext("duration") == str(sum(int(n.findtext("duration")) for n in notes)))
-    return [(e["pitch"], e["duration"], e["voice"]) for e in bar["events"]]
+    return prefix, [(e["pitch"], e["duration"], e["voice"]) for e in bar["events"]]
+
+
+def check_symbols(image, count, clef, meter):
+    """Account for every ink group, including a printed clef and stacked time digits at a system start."""
+    symbols = list(compare.symbols(image))
+    if len(symbols) == count:
+        return
+    require(clef and count < len(symbols) <= count + 3)
+    leading = symbols[:-count]
+    x, top, end, low = leading[0]
+    require(x <= 32)
+    if clef == "G2" and 30 <= end - x <= 50 and top < 55 and low > 135:
+        leading.pop(0)
+    elif clef == "F4" and 30 <= end - x <= 46 and 62 <= top <= 72 and 110 <= low <= 126:
+        leading.pop(0)
+        if leading:
+            a, b, c, d = leading[0]
+            if a - end <= 8 and c - a <= 10 and 65 <= b < d <= 96:
+                leading.pop(0)  # Two dots beside the bass clef.
+    if leading:
+        require(meter and len(leading) == 1 and compare.time_digits(image, leading[0]))
 
 
 def separate(measure, bar, boxes, readings, crop):
     """Two full reads, the original events and the ink must all agree."""
     require(bar["key"] == "0" and bar["clef"] in ("G2", "F4") and not bar["transpose"])
-    expected = simple(measure, bar, original=True)
+    prefix, expected = simple(measure, bar, original=True)
     pieces = []
     actual = []
     for j, box in enumerate(boxes):
@@ -65,11 +113,13 @@ def separate(measure, bar, boxes, readings, crop):
         for m, b in candidates:
             require(all(b[key] == bar[key] for key in ("clef", "meter", "key", "transpose", "divisions")))
             require(not b["complex"] and not b["issues"] and b["end"] == b["expected"])
-            sequences.append(simple(m, b))
+            _, sequence = simple(m, b, first=j == 0)
+            sequences.append(sequence)
         seq, second = sequences
         require(seq == second and seq and all(v == expected[0][2] for _, _, v in seq))
         image = crop(j)
-        require(len(list(compare.symbols(image))) == len(seq))
+        opening = j == 0 and (bar["measure_index"] == 1 or measure.find("print") is not None)
+        check_symbols(image, len(seq), bar["clef"] if opening else "", measure.find("attributes/time") is not None)
         glyphs = compare.glyph(image, len(seq))
         require(glyphs and len(glyphs) == len(seq))
         for (pitch, duration, _), (center, shape, sharp) in zip(seq, glyphs):
@@ -77,8 +127,10 @@ def separate(measure, bar, boxes, readings, crop):
             require((shape, duration) in (("filled", "1"), ("half", "2")))
         actual.extend(seq)
         piece = copy.deepcopy(candidates[0][0])
-        for edge in piece.findall("barline"):
-            piece.remove(edge)
+        # Each page rescan starts a fresh document. Use its notes, never its page or score header.
+        piece[:] = piece.findall("note")
+        if j == 0:
+            piece[:0] = copy.deepcopy(prefix)
         pieces.append(piece)
     require(actual[:len(expected)] == expected)
     if measure.find("barline") is not None:
