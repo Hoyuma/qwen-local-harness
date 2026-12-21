@@ -77,6 +77,7 @@ class Pipeline:
         self.deadline = time.monotonic() + limit("SECONDS", float("inf"))
         self.choices = state["choices"]
         self.source = folder / "source"
+        self.readings = {}
 
     def check(self):
         require(not self.cancelled.is_set(), "キャンセルしました")
@@ -152,12 +153,15 @@ class Pipeline:
 
     def prepare(self):
         with score_activity.progress(self):
-            return self._prepare()
+            try:
+                return self._prepare()
+            finally:
+                self.readings.clear()
 
     def _prepare(self):
         self.update(stage="原譜を検査")
         root, coords, supplements, issues, aligned = batches.prepare(
-            self.folder, self.s, self.check, self.update
+            self.folder, self.s, self.check, self.update, self.readings
         )
         self.check()
         original = None
@@ -202,6 +206,16 @@ class Pipeline:
             issues.append(
                 {"index": 0, "scope": "score", "layout": True, "reason": "原譜と段ごとの小節数が一致するか確認してください"}
             )
+        restored = [h["index"] for h in issues if h.get("repartitioned")]
+        if restored:
+            native = proof.native(self.folder / rev).findall("./Score/Staff/Measure")
+            require(len(native) == len(bars), "復元後の小節数が一致しません")
+            for i in restored:
+                require(
+                    [int(n.text) for n in native[i].findall(".//Note/pitch")]
+                    == [recovery.midi_pitch(e["pitch"]) for e in bars[i]["events"]],
+                    "復元後の音高・音数が一致しません",
+                )
         issues += [
             {"index": i, "reason": "、".join(b["issues"]), "structure": True}
             for i, b in enumerate(bars)
@@ -278,7 +292,7 @@ class Pipeline:
                 except (proof.Budget, reader.Incomplete):
                     return False
 
-            changes, gaps = recovery.plan(self.folder, self.s, root, self.check, self.update, confirm)
+            changes, gaps = recovery.plan(self.folder, self.s, root, self.check, self.update, confirm, self.readings)
             prior = proof.native(self.folder / rev)
             native_bars = prior.findall("./Score/Staff/Measure")
             require(len(native_bars) == len(bars), "MSCZ の小節対応を確認できません")

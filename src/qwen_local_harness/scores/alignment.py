@@ -11,7 +11,7 @@ from fractions import Fraction
 from xml.etree import ElementTree as ET
 
 from ..workspace import atomic_write
-from . import adapters, layout, music, notation, pipeline
+from . import adapters, geometry, layout, music, notation, pipeline
 from .music import require
 
 
@@ -31,7 +31,7 @@ def source_pages(folder, state):
     return result
 
 
-def symbols(part, j, boxes):
+def symbols(part, j, boxes, counts=None):
     """Use OMR centers only when systems, staff and stack boundaries agree."""
     empty = [[] for _ in boxes]
     books = list(part.glob("omr/**/*.omr"))
@@ -43,6 +43,7 @@ def symbols(part, j, boxes):
             name = f"sheet#{j + 1}/sheet#{j + 1}.xml"
             require(archive.getinfo(name).file_size <= music.LIMIT)
             sheet = music.parse(archive.read(name), geometry=True)
+        geometry.split_stacks(sheet, boxes, counts)
         rows = []
         for system in sheet.findall(".//system"):
             require(len(system.findall("part/staff")) == 1)
@@ -264,13 +265,14 @@ def build(folder, state, sources=None):
     groups = {}
     for c in coords:
         page = state["page"][c["page"] - 1]
-        groups.setdefault(page, []).append(c["box"])
+        groups.setdefault(page, []).append(c)
     require(
         list(groups) == list(pages) and all(p in sources for p in groups), "原譜のページ対応を確認できません"
     )
     rows = []
-    for page, boxes in groups.items():
-        rows.extend(symbols(*sources[page], boxes))
+    for page, entries in groups.items():
+        counts = {k: c["split_count"] for k, c in enumerate(entries) if "split_count" in c}
+        rows.extend(symbols(*sources[page], [c["box"] for c in entries], counts))
     rests = (state.get("layout") or {}).get("rests", {})
     intervals = []
     positions = layout.spans(len(bars), rests)

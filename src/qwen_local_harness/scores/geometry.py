@@ -45,6 +45,48 @@ def source_boxes(folder, count):
     return pages
 
 
+def split_stacks(sheet, boxes, counts):
+    """Project verified boundaries onto a freshly parsed graph. Never modify the archive."""
+    if not counts:
+        return
+    pos = 0
+    for system in sheet.findall(".//system"):
+        seams = set()
+        for k, stack in enumerate(system.findall("stack")):
+            music.require(not stack.get("special") and pos < len(boxes))
+            count = counts.get(pos, 1)
+            music.require(type(count) is int and 1 <= count <= len(boxes) - pos)
+            left, y, _, bottom = boxes[pos]
+            right = boxes[pos + count - 1][2]
+            tol = (bottom - y) * .05
+            start = float(stack.get("left"))
+            music.require(abs(start - left) <= tol or k == 0 and left <= start < boxes[pos][2])
+            music.require(abs(float(stack.get("right")) - right) <= tol)
+            # Both consumers use only these two edges for symbol membership.
+            stack.set("left", str(left))
+            stack.set("right", str(boxes[pos][2]))
+            index = list(system).index(stack)
+            for j in range(1, count):
+                x, top, end, _ = boxes[pos + j]
+                music.require(x == boxes[pos + j - 1][2] and abs(top - y) <= tol)
+                seams.add(x)
+                system.insert(index + j, ET.Element("stack", left=str(x), right=str(end)))
+            pos += count
+        # A missed barline can itself produce a phantom hollow head. Only
+        # discard a box straddling a seam already verified against the ink
+        # and both independent reads. Keep nearby heads on either side.
+        if seams:
+            for nodes in system.findall(".//inters"):
+                for head in nodes.findall("head"):
+                    bounds = head.find("bounds")
+                    if bounds is None:
+                        continue
+                    x, width = int(bounds.get("x")), int(bounds.get("w"))
+                    if any(x < seam < x + width for seam in seams):
+                        nodes.remove(head)
+    music.require(pos == len(boxes))
+
+
 def rendered_boxes(folder, count):
     path = adapters.safe(folder / "print.mpos")
     if not path.exists() or path.stat().st_size > music.LIMIT:
