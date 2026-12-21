@@ -9,16 +9,19 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 from playwright.sync_api import sync_playwright
 from test_console import write_task
 from test_runtime import FAKE, PROJECT, RUNTIME, free_port
 
-from qwen_local_harness import procs, runtime
+from qwen_local_harness import jobs, procs, runtime, score_activity
 
 os.environ["FAKE_CHAT_SECONDS"] = "0.6"
 with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
     home = Path(tmp)
+    os.environ["QWEN_MODEL_LOCK_DIR"] = str(home / "locks")
+    os.environ["KANADE_RUNTIME"] = str(home / "qwen-runtime.toml")
     (home / "console").mkdir()
     registry = home / "console/projects.toml"
     owner = home / "gpu-owner.txt"
@@ -60,6 +63,31 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         page.get_by_text("最初のプロジェクトを登録").wait_for()
         page.get_by_role("button", name="チャット", exact=True).click()
         page.locator("#chat-input").fill("作業中の下書き")
+        worker = SimpleNamespace(sources=SimpleNamespace(score_origin="kanade"))
+        state = {}
+        pipe = SimpleNamespace(service=worker, s=state, update=state.update)
+        model_lock = jobs.model_lock_path(runtime.base_url(cfg))
+        owner = dict(jobs.identity(), kind="score", job_id="dedicated")
+        with score_activity.progress(pipe):
+            pipe.update(stage="Audiveris で認識", page=[1, 2, 3], completed_pages=1, span=[2, 3])
+            page.locator("#kanade-open").click()
+            dialog = page.get_by_role("dialog", name="奏からの依頼")
+            dialog.get_by_text("1 / 3", exact=True).wait_for()
+            assert "実行中 1 件" in page.locator("#band-jobs").inner_text()
+            assert jobs.acquire(model_lock, owner) is True
+            try:
+                pipe.update(stage="Qwen 画像校正", measures=16, mapped=True, unchecked=6,
+                            completed_pages=3, span=[], target=[11, 12])
+                dialog.get_by_text("10 / 16", exact=True).wait_for()
+                assert "奏" in page.locator("#band-owner").inner_text()
+                for width, height in [(390, 844), (820, 1180), (1180, 820), (1200, 800)]:
+                    page.set_viewport_size(dict(width=width, height=height))
+                    assert dialog.evaluate("d => d.scrollWidth <= d.clientWidth")
+            finally:
+                jobs.release(model_lock, owner)
+        dialog.get_by_text("現在、奏からの依頼はありません。").wait_for()
+        dialog.get_by_role("button", name="閉じる").click()
+        assert page.locator("#chat-input").input_value() == "作業中の下書き"
         assert "application/pdf" not in page.locator("#attachment input").get_attribute("accept")
         page.get_by_role("button", name="楽譜の打ち込み", exact=True).click()
         page.locator("#score-file").set_input_files({"name": "sample.pdf", "mimeType": "application/pdf",

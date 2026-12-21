@@ -54,18 +54,23 @@ def wait_for_slot(url, owner, stop, report, seconds):
                 raise
 
 
-def queued(url):
-    """Only show generic workload labels to the operator console."""
+def waiting_owners(url):
+    """Internal FIFO snapshot. Never expose owner records to clients."""
     path = jobs.dev_lock_path(url).with_suffix(".queue.sqlite3")
     if not path.exists():
         return []
     try:
         with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=0.1)) as db:
             rows = db.execute("SELECT owner FROM waiting ORDER BY id LIMIT 100").fetchall()
-        return ["奏・画像校正" if item.get("kind") == "score" else "開発タスク"
-                for item in (json.loads(row[0]) for row in rows) if jobs.alive(item)]
-    except (ValueError, OSError, sqlite3.Error):
+        return [item for item in (json.loads(row[0]) for row in rows)
+                if isinstance(item, dict) and jobs.alive(item)]
+    except (ValueError, TypeError, OverflowError, OSError, sqlite3.Error):
         return []
+
+
+def queued(url):
+    return ["奏・画像校正" if item.get("kind") == "score" else "開発タスク"
+            for item in waiting_owners(url)]
 
 
 class Unavailable(Exception):
@@ -76,7 +81,7 @@ class VisionLease:
     def __init__(self, cfg, allowed, profile, stop, report, seconds=1800):
         self.cfg, self.allowed, self.profile = cfg, allowed, profile
         self.stop, self.report, self.seconds = stop, report, seconds
-        self.owner = {**jobs.identity(), "kind": "score", "job_id": uuid.uuid4().hex}
+        self.owner = {**jobs.identity(), "kind": "score", "since": time.time(), "job_id": uuid.uuid4().hex}
         self.url = runtime.base_url(cfg)
         self.child = self.endpoint = None
         self.slot = self.exclusive = False
