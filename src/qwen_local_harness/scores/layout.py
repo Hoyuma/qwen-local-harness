@@ -1,13 +1,14 @@
 """Keep one address per visible interval while exporting every sounding or silent measure."""
 
 import copy
+from functools import lru_cache
 import itertools
 import math
 import re
 import zipfile
 from xml.etree import ElementTree as ET
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 
 from . import adapters, compare, music
 from .music import require
@@ -33,7 +34,7 @@ def systems(coords):
     return starts
 
 
-def rest_number(im):
+def rest_number(im, *, on_bar=None):
     """Locate the thick H bar and both caps, then isolate its centred numeral above the staff."""
     if im is None or im.height != 192 or im.width < 65:
         return None
@@ -55,26 +56,100 @@ def rest_number(im):
         if not any(sum(ink(x, y) for y in range(81, 112)) >= 26 for x in range(edge - 3, edge + 4)):
             return None
     if (
-        sum(all(ink(x, y) for y in range(94, 99)) and not ink(x, 86) and not ink(x, 106) for x in run)
+        sum(sum(ink(x, y) for y in range(89, 104)) >= 6 and not ink(x, 86) and not ink(x, 106) for x in run)
         < len(run) * 0.83
     ):
         return None
+    if on_bar is not None:
+        on_bar()
     mid = (run[0] + run[-1]) // 2
-    image = im.crop((max(0, mid - 38), 0, min(im.width, mid + 38), 61))
+    # Numerals often straddle the top line (y=64). Keep the lower half
+    # and interpolate only continuous staff rows from their neighbours.
+    image = im.crop((max(0, mid - 44), 0, min(im.width, mid + 44), 79))
     mask = ImageOps.invert(image).point(lambda p: 255 if p > 125 else 0)
-    box = mask.getbbox()
-    if not box:
+    for y in range(75, mask.height):
+        if sum(mask.getpixel((x, y)) > 0 for x in range(mask.width)) > mask.width * .38:
+            mask.paste(0, (0, y, mask.width, mask.height))
+            break
+    rows = [y for y in range(58, 71) if sum(mask.getpixel((x, y)) > 0 for x in range(mask.width)) > mask.width * .52]
+    if rows:
+        if len(rows) > 5:
+            return None
+        for x in range(mask.width):
+            value = min(mask.getpixel((x, rows[0]-1)), mask.getpixel((x, rows[-1]+1)))
+            for y in rows:
+                mask.putpixel((x, y), value)
+    centre = mask.width // 2
+    bands = compare.groups((y for y in range(mask.height)
+                           if mask.crop((centre-12, y, centre+12, y+1)).getbbox()), 3)
+    for band in reversed(bands):
+        if band[-1] < 35 or not 16 <= len(band) <= 50:
+            continue
+        strip = mask.crop((0, band[0], mask.width, band[-1]+1))
+        columns = compare.groups((x for x in range(strip.width)
+                                  if sum(strip.getpixel((x, y)) > 0 for y in range(strip.height)) >= 2), 9)
+        for cols in columns:
+            if not (cols[0] and cols[-1] < strip.width-1 and 8 <= len(cols) <= 68
+                    and abs(cols[0]+cols[-1]+1-strip.width) <= 10):
+                continue
+            return strip.crop((cols[0], 0, cols[-1]+1, strip.height))
+    return None
+
+
+def _bitmap(m):
+    return bytes(v > 120 for v in m.resize((18, 24), Image.Resampling.BOX).tobytes())
+
+
+@lru_cache(maxsize=1)
+def _templates():
+    fonts = [ImageFont.load_default(size=s) for s in (38, 42)]
+    for name in ("timesbd.ttf", "georgiab.ttf", "arialbd.ttf", "DejaVuSerif-Bold.ttf"):
+        try:
+            fonts.append(ImageFont.truetype(name, 44))
+        except OSError:
+            pass
+    shapes = []
+    for font in fonts:
+        for d in range(10):
+            image = Image.new("L", (80, 80), 0)
+            ImageDraw.Draw(image).text((5, 5), str(d), font=font, fill=255)
+            shapes.append((d, _bitmap(image.crop(image.getbbox()))))
+    return shapes
+
+
+def numeral(mask):
+    """Match one or two separated, centred digits. Abstain on ambiguous shapes."""
+    cols = compare.groups(x for x in range(mask.width) if mask.crop((x, 0, x+1, mask.height)).getbbox())
+    if len(cols) not in (1, 2):
         return None
-    l, t, r, b = box
-    if not (
-        l > 0
-        and r < image.width
-        and 17 <= b - t <= 50
-        and 8 <= r - l <= 68
-        and abs(l + r - image.width) <= 10
-    ):
-        return None
-    return mask.crop(box)
+    value = 0
+    for group in cols:
+        m = mask.crop((group[0], 0, group[-1]+1, mask.height))
+        if not .24 <= m.width / m.height <= .98 or m.getbbox()[3] - m.getbbox()[1] < .85 * m.height:
+            return None
+        pixels = _bitmap(m)
+        scores = [1.] * 10
+        for d, shape in _templates():
+            diff = sum(a != b for a, b in zip(shape, pixels)) / len(shape)
+            scores[d] = min(scores[d], diff)
+        padded = ImageOps.expand(m, 1)
+        ImageDraw.floodfill(padded, (0, 0), 255)
+        holes = ImageOps.invert(padded).getbbox()
+        if holes and holes[1] > .4 * m.height and holes[3] > .7 * m.height:
+            for d in (0, 8, 9, 3):
+                scores[d] += .07
+        if not holes:
+            for d in (0, 6, 8, 9):
+                scores[d] += .07
+        # A broad crossbar in the lower half distinguishes a printed 4 from 1.
+        if any(sum(pixels[y*18:(y+1)*18]) >= 16 for y in range(13, 19)):
+            scores[1] += .08
+            scores[4] -= .035
+        best, second = sorted(range(10), key=scores.__getitem__)[:2]
+        if scores[best] > .245 or scores[second] - scores[best] < .045 or (value == 0 and not best):
+            return None
+        value = 10 * value + best
+    return value if value >= 2 else None
 
 
 def digit(mask):
@@ -122,10 +197,13 @@ def prepare(root, coords, crop, read):
                     item.set(starts[i], "yes")
         if len(m.findall("note")) != 1 or m.find("note/rest[@measure='yes']") is None:
             continue
-        mask = rest_number(crop(i))
+        found = []
+        mask = rest_number(crop(i), on_bar=lambda: found.append(True))
         if mask is None:
+            if found or m.find("attributes/measure-style/multiple-rest") is not None:
+                issues.append({"index": i, "reason": "長休符の数字と次の小節位置を確認してください", "layout": True})
             continue
-        count = digit(mask) or read(mask, i)
+        count = numeral(mask) or digit(mask) or read(mask, i)
         mark = m.find("attributes/measure-style/multiple-rest")
         if (
             not count
