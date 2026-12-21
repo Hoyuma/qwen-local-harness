@@ -98,6 +98,21 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(report["intervals"], [[i, 1, "pending"] for i in range(4)])
         self.assertEqual(report["uncertainFrom"], 0)
 
+    def test_full_duration_silent_bar_without_measure_flag(self):
+        root = rests()
+        rest = root.find("part")[1].find("note/rest")
+        del rest.attrib["measure"]
+        plan, _ = layout.prepare(root, boxes(), lambda i: hbar() if i == 1 else None, lambda *_: 2)
+        self.assertEqual(rest.get("measure"), "yes")
+        self.assertEqual(layout.spans(4, plan["rests"])[2], (3, 1))
+
+    def test_conflicting_digit_readers_do_not_shift_later_measures(self):
+        root = rests()
+        with patch.object(layout, "numeral", return_value=3), patch.object(layout, "digit", return_value=2):
+            plan, issues = layout.prepare(root, boxes(), lambda i: hbar() if not i else None, lambda *_: 3)
+        self.assertEqual(plan["rests"], {})
+        self.assertTrue(issues[0]["layout"])
+
     def test_printed_counts_cross_staff_and_advance_xml_indices(self):
         def printed(count):
             image = hbar()

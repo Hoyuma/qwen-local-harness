@@ -9,7 +9,7 @@ import zipfile
 from xml.etree import ElementTree as ET
 
 from ..workspace import atomic_write
-from . import adapters, compare, geometry, music, paper, recognition
+from . import adapters, compare, geometry, music, paper, partition, recognition
 from .assembly import append_score
 from .music import Problem, require
 
@@ -29,7 +29,7 @@ def aligned_pages(root, coords, count):
     return page == count and expected == [c["page"] for c in coords]
 
 
-def recognize_batch(folder, source, kind, numbers, choices, check, update):
+def recognize_batch(folder, source, kind, numbers, choices, check, update, cache=None):
     pages = adapters.decode(
         folder, kind, f"{numbers[0]}-{numbers[-1]}" if kind == "pdf" else "", check, source
     )
@@ -64,9 +64,15 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update):
     boundaries = json.loads(marker.read_bytes()) if marker.exists() else []
     extra = recognition.supplement(folder, root, coords) if not boundaries else []
     total = len(music.inspect(root))
-    if len(root.findall("part")) == 1 and not aligned_pages(root, coords, len(pages)):
+    repaired, conflict = [], None
+    if (not boundaries and not extra and len(root.findall("part")) == 1
+            and total < len(coords) <= music.MAX_BARS):
+        repaired, conflict = partition.repair(folder, root, coords, paths, choices, check, update, cache)
+        if repaired:
+            total = len(coords)
+    if conflict is None and len(root.findall("part")) == 1 and not aligned_pages(root, coords, len(pages)):
         coords = geometry.remap(folder, folder / "source", paths, total, source=True, check=check) or coords
-    if not boundaries and not extra and aligned_pages(root, coords, len(pages)):
+    if not repaired and not boundaries and not extra and aligned_pages(root, coords, len(pages)):
         extra = recognition.tails(folder, root, coords, paths, check)
         recognition.join_stems(folder, root, coords, paths, extra, check)
         total = len(coords)
@@ -79,6 +85,8 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update):
         "skipped": skipped,
         "coords": coords,
         "extra": extra,
+        "repaired": repaired,
+        "conflict": conflict,
         "boundaries": boundaries,
         "total": total,
         "digest": hashlib.sha256(initial).hexdigest(),
@@ -86,7 +94,7 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update):
     }
 
 
-def batches(work, source, kind, numbers, choices, check, update, fingerprint):
+def batches(work, source, kind, numbers, choices, check, update, fingerprint, cache=None):
     """Bisect incomplete books or timed-out jobs, not the score arbitrarily at each retry."""
     check()
     start, end = numbers[0], numbers[-1]
@@ -115,7 +123,7 @@ def batches(work, source, kind, numbers, choices, check, update, fingerprint):
         require(shutil.disk_usage(work).free > 512 << 20, "保存先の空き容量を増やしてから再試行してください")
         part = adapters.safe(tempfile.mkdtemp(dir=work, prefix="part-"))
         try:
-            state = recognize_batch(part, source, kind, numbers, choices, check, update)
+            state = recognize_batch(part, source, kind, numbers, choices, check, update, cache)
         except (
             ValueError,
             ET.ParseError,
@@ -140,10 +148,10 @@ def batches(work, source, kind, numbers, choices, check, update, fingerprint):
             return
     middle = len(numbers) // 2
     for half in (numbers[:middle], numbers[middle:]):
-        yield from batches(work, source, kind, half, choices, check, update, fingerprint)
+        yield from batches(work, source, kind, half, choices, check, update, fingerprint, cache)
 
 
-def prepare(folder, state, check, update):
+def prepare(folder, state, check, update, cache=None):
     source = adapters.safe(folder / "input")
     kind = state["kind"]
     numbers = adapters.decode(folder, "plan", state["pages"], check) if kind == "pdf" else [1]
@@ -170,6 +178,7 @@ def prepare(folder, state, check, update):
             check,
             update,
             state["fingerprint"],
+            cache,
         ):
             check()
             if record.get("skipped"):
@@ -209,6 +218,16 @@ def prepare(folder, state, check, update):
                         "reason": "Audiveris が分けた楽章を接続。境界を確認してください",
                     }
                 )
+            for i in record.get("repaired", []):
+                issues.append({
+                    "index": count + i, "boundary": True, "repartitioned": True,
+                    "reason": "原譜の小節線と2回の再認識から区間を復元しました。音と区切りを確認してください",
+                })
+            if record.get("conflict") is not None:
+                issues.append({
+                    "index": count + record["conflict"], "layout": True,
+                    "reason": "小節線と認識区間が一致せず、分割を保留しました。後続の小節位置を確認してください",
+                })
             supplements.extend(count + i for i in record["extra"])
             mapped &= aligned_pages(initial, record["coords"], len(record["pages"]))
             for i, c in enumerate(record["coords"]):

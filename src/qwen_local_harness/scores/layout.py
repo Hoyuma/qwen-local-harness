@@ -195,7 +195,10 @@ def prepare(root, coords, crop, read):
                     item.attrib.pop(attr, None)
                 if i in starts:
                     item.set(starts[i], "yes")
-        if len(m.findall("note")) != 1 or m.find("note/rest[@measure='yes']") is None:
+        rest = m.find("note/rest")
+        if len(m.findall("note")) != 1 or rest is None:
+            if m.find(".//multiple-rest") is not None:
+                issues.append({"index": i, "reason": "長休符と音符の対応を確認してください", "layout": True})
             continue
         found = []
         mask = rest_number(crop(i), on_bar=lambda: found.append(True))
@@ -203,15 +206,20 @@ def prepare(root, coords, crop, read):
             if found or m.find("attributes/measure-style/multiple-rest") is not None:
                 issues.append({"index": i, "reason": "長休符の数字と次の小節位置を確認してください", "layout": True})
             continue
-        count = numeral(mask) or digit(mask) or read(mask, i)
+        template, contour = numeral(mask), digit(mask)
+        count = template or contour or read(mask, i)
         mark = m.find("attributes/measure-style/multiple-rest")
         if (
             not count
+            or (template and contour and template != contour)
+            or rest.get("measure") not in (None, "yes")
+            or m.get("implicit") == "yes"
+            or set(bar["issues"]) - {"長休符の小節数"}
             or not 2 <= count <= 99
             or bar["end"] != bar["expected"]
             or any(
                 n.tag
-                in ("backup", "forward", "grace", "tie", "chord", "time-modification", "lyric", "notations")
+                in ("backup", "forward", "grace", "tie", "chord", "time-modification", "lyric", "notations", "pitch", "unpitched")
                 for n in m.iter()
             )
             or (mark is not None and mark.text not in ("1", str(count)))
@@ -224,6 +232,7 @@ def prepare(root, coords, crop, read):
                 attr = ET.Element("attributes")
                 m.insert(int(m.find("print") is not None), attr)
             mark = ET.SubElement(ET.SubElement(attr, "measure-style"), "multiple-rest")
+        rest.set("measure", "yes")
         mark.text = str(count)
         m.find("note").attrib.pop("print-object", None)
         rests[str(i)] = count

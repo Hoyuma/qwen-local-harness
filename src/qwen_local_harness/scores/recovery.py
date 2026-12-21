@@ -7,7 +7,7 @@ import zipfile
 from fractions import Fraction as Q
 from xml.etree import ElementTree as ET
 
-from . import adapters, compare, music, notation, rescan
+from . import adapters, compare, geometry, music, notation, rescan
 from .music import require
 
 
@@ -122,6 +122,8 @@ def pages(folder, state, check):
                 require(archive.getinfo(name).file_size <= music.LIMIT)
                 sheet = music.parse(archive.read(name), geometry=True)
                 try:
+                    counts = {k: c["split_count"] for k, c in enumerate(actual) if "split_count" in c}
+                    geometry.split_stacks(sheet, boxes, counts)
                     omitted = {}
                     splits = {k: c["stem_split"] for k, c in enumerate(actual) if "stem_split" in c}
                     rows = graph_rows(sheet, boxes, omitted, splits)
@@ -418,7 +420,7 @@ def replacements(measures, bars, offset, rows, crop):
     return result
 
 
-def plan(folder, state, root, check, update=None, confirm=None):
+def plan(folder, state, root, check, update=None, confirm=None, cache=None):
     measures = root.findall("part/measure")
     bars = music.inspect(root)
     require(len(root.findall("part")) == 1 and len(measures) == state["measures"])
@@ -441,7 +443,9 @@ def plan(folder, state, root, check, update=None, confirm=None):
         changes.update(replacements(measures, bars, offset, rows, crop))
         if update and path.is_file():
             try:
-                readings = rescan.reads(path, state["choices"], check, update)
+                readings = cache.pop(path, None) if cache else None
+                if readings is None:
+                    readings = rescan.reads(path, state["choices"], check, update)
                 rescan.reconcile(readings, boxes, offset, measures, bars, changes, gaps, note_for, confirm)
             except (
                 ValueError,
@@ -461,6 +465,10 @@ def plan(folder, state, root, check, update=None, confirm=None):
     return changes, gaps
 
 
+def midi_pitch(p):
+    return 12 * (int(p[-1]) + 1) + "C D EF G A B".index(p[0]) + int("#" in p) - int("b" in p)
+
+
 def verify(before, after, changes):
     prior = before.findall("./Score/Staff/Measure")
     current = after.findall("./Score/Staff/Measure")
@@ -477,9 +485,7 @@ def verify(before, after, changes):
         for n in changes[i].findall("note"):
             p = music.pitch(n)
             if p != "rest":
-                expected.append(
-                    12 * (int(p[-1]) + 1) + "C D EF G A B".index(p[0]) + int("#" in p) - int("b" in p)
-                )
+                expected.append(midi_pitch(p))
         require(
             len(pitches) >= len(prior[i].findall(".//Note/pitch")) and sorted(pitches) == sorted(expected),
             "補完後の音高・音数が一致しません",
