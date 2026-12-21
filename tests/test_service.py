@@ -252,6 +252,24 @@ class GatewayTests(RuntimeFixture):
                 self.web.delete("/management/changes/" + cid, headers=headers).json()["status"], "cancelled"
             )
 
+    def test_chat_reports_invalid_markup_and_final_disables_tools(self):
+        request = {"op": "agent", "settings": {"mode": "ask", "web": True},
+                   "messages": [{"role": "user", "content": "summarize"}]}
+        message = {"content": "<tool_call><function=list_files></function></tool_call>"}
+        with (
+            patch("qwen_local_harness.service.context_usage", return_value=(10, 4096)),
+            patch.object(runtime, "http", return_value={"choices": [{"message": message}]}) as upstream,
+        ):
+            for final in (False, True):
+                result = self.web.post("/control", json={**request, "final": final}).json()
+                self.assertEqual(result["status"], "invalid_reply")
+                self.assertIn("a tool call written as text", result["problems"])
+                self.assertEqual("tools" in upstream.call_args.args[2], not final)
+            message["tool_calls"] = [{"function": {"name": "web_search", "arguments": "{}"}}]
+            self.assertIn("a tool call written as text", self.web.post("/control", json=request).json()["problems"])
+        self.assertEqual(self.service.sql("SELECT status FROM usage WHERE kind='chat'")[-1]["status"],
+                         "invalid_reply")
+
     def test_console_tools_ask_before_writing_and_apps_get_no_tools(self):
         work = self.root.parent / (self.root.name + "-work")
         work.mkdir()
@@ -285,7 +303,12 @@ class GatewayTests(RuntimeFixture):
                                                    "messages": [{"role": "user", "content": "hi"}]}).json()
             self.assertTrue(upstream.called, step)
             offered = [t["function"]["name"] for t in upstream.call_args.args[2]["tools"]]
-        self.assertEqual(offered, ["list_files", "read_file", "find_text"])
+            self.assertEqual(offered, ["list_files", "read_file", "find_text"])
+            both = self.web.post("/control", json={"op": "agent", "settings": dict(settings, web=True),
+                                                    "messages": [{"role": "user", "content": "hi"}]}).json()
+            names = {t["function"]["name"] for t in upstream.call_args.args[2]["tools"]}
+            self.assertTrue({"web_search", "web_fetch", "run_command"} <= names)
+            self.assertEqual(both["problems"], [])
         self.assertEqual(step["problems"], ["unknown tool run_command"])
         self.assertEqual(self.web.post("/control", json={"op": "agent", "tools": [], "settings": settings,
                                                          "messages": [{"role": "user", "content": "hi"}]}).status_code, 422)

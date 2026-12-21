@@ -241,6 +241,7 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         page.get_by_placeholder("メッセージを入力").fill("候補を提案")
         page.get_by_label("生成数").select_option("5")
         page.locator("#chat-send").click()
+        page.get_by_role("button", name="今の設定で送信").click()
         page.get_by_role("button", name="採用", exact=True).first.click()
         page.get_by_text("✓ 採用").wait_for()
         assert page.get_by_text("残りの生成を中止").count() == 1
@@ -278,6 +279,7 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         args = json.dumps({"path": "notes.md", "old": "old", "new": "new"})
         page.get_by_placeholder("メッセージを入力").fill("TOOL edit_file " + args)
         page.locator("#chat-send").click()
+        page.get_by_role("button", name="今の設定で送信").click()
         page.get_by_text("ファイルを書き換えます", exact=True).wait_for()
         assert page.get_by_placeholder("メッセージを入力").input_value() == ""
         assert "+new" in page.get_by_label("変更の差分").inner_text()
@@ -305,6 +307,7 @@ with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
         page.get_by_label("生成数").select_option("2")
         page.get_by_placeholder("メッセージを入力").fill("TOOL write_file " + json.dumps({"path": "plan.md", "content": "draft"}))
         page.locator("#chat-send").click()
+        page.get_by_role("button", name="今の設定で送信").click()
         page.get_by_text("2 / 2 案を生成済み").wait_for()
         assert not (work / "plan.md").exists()
         page.get_by_role("button", name="採用して反映").first.click()
