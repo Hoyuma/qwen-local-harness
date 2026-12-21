@@ -26,7 +26,7 @@ def option(name, default=None):
 CTX = int(option("-c", "4096"))
 BATCH = int(option("-b", "2048"))
 # Like llama.cpp b13016: -m reports the path as given (a full path), not the file name.
-MODEL = option("-hf") or option("-m", "model.gguf")
+MODEL = option("--alias") or option("-hf") or option("-m", "model.gguf")
 READY_AT = time.monotonic() + float(os.environ.get("FAKE_STARTUP_SECONDS", "0.3"))
 if CTX > int(os.environ.get("FAKE_MAX_CTX", "1000000")):
     time.sleep(0.2)
@@ -54,7 +54,8 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/health":
             return self.reply(200, {"status": "ok"})
         if self.path == "/props":
-            return self.reply(200, {"model_alias": MODEL, "build_info": "fake-b1", "total_slots": 1,
+            return self.reply(200, {"modalities": {"vision": os.environ.get("FAKE_VISION") == "1"},
+                                    "model_alias": MODEL, "build_info": "fake-b1", "total_slots": 1,
                                     "default_generation_settings": {"n_ctx": APPLIED}})
         self.reply(404, {})
 

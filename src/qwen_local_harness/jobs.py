@@ -7,8 +7,6 @@ because Windows reuses PIDs quickly.
 import json
 import os
 import signal
-import sqlite3
-from contextlib import closing
 import subprocess
 import sys
 import tempfile
@@ -357,36 +355,13 @@ def input_stamp(argv):
 
 
 def wait_for_development(path, job, owner, checkpoint):
-    """Order live runners by admission to the endpoint queue. Never hold SQLite while sleeping."""
-    lock = dev_lock_path()
-    lock.parent.mkdir(parents=True, exist_ok=True)
-    deadline = time.monotonic() + QUEUE_SECONDS
-    with closing(sqlite3.connect(lock.with_suffix(".queue.sqlite3"), isolation_level=None)) as db:
-        db.execute("CREATE TABLE IF NOT EXISTS waiting (id INTEGER PRIMARY KEY AUTOINCREMENT, owner TEXT)")
-        ticket = db.execute("INSERT INTO waiting(owner) VALUES (?)", (json.dumps(owner),)).lastrowid
-        try:
-            while True:
-                if stop_requested(checkpoint):
-                    return "cancelled"
-                if time.monotonic() >= deadline:
-                    return "queue_timeout"
-                rows = db.execute("SELECT id, owner FROM waiting WHERE id <= ? ORDER BY id", (ticket,)).fetchall()
-                ahead = 0
-                for number, record in rows:
-                    if number == ticket:
-                        break
-                    if alive(json.loads(record)):
-                        ahead += 1
-                    else:
-                        db.execute("DELETE FROM waiting WHERE id = ?", (number,))
-                if not ahead and acquire(lock, owner) is True:
-                    return None
-                if job.get("queue_position") != ahead + 1:
-                    job.update(status="queued", queue_position=ahead + 1)
-                    write_job(path, job)
-                time.sleep(0.25)
-        finally:
-            db.execute("DELETE FROM waiting WHERE id = ?", (ticket,))
+    from .demand import wait_for_slot
+
+    def report(position):
+        job.update(status="queued", queue_position=position)
+        write_job(path, job)
+
+    return wait_for_slot(None, owner, lambda: stop_requested(checkpoint), report, QUEUE_SECONDS)
 
 
 def start(run_dir, kind, argv, uses_model, extra=None, *, model_url=None):
