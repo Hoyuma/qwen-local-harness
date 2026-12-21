@@ -615,6 +615,7 @@ class ReviewTests(unittest.TestCase):
         result = self.finish()
         self.assertEqual(result["accepted"], 1, result)
         self.assertEqual(result["automatic"], 0)
+        self.assertNotIn(1, result["checked"])
         with self.assertRaises(ValueError):
             self.request("apply", s, item=0)
         self.assertEqual(self.opened.call_count, 1)

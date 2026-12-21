@@ -306,7 +306,7 @@ class Scores:
                     s.update(
                         focus=None,
                         reason="指定範囲の確認を終了しました",
-                        stage="確認待ち" if s["holds"] else "完了",
+                        stage="確認待ち" if s["holds"] or s.get("unchecked") else "完了",
                     )
                     self.save(s)
                     return self.public(s)
@@ -327,7 +327,7 @@ class Scores:
                         s["holds"].pop(index)
                     else:
                         item["deferred"] = True
-                    s["stage"] = "確認待ち" if s["holds"] else "完了"
+                    s["stage"] = "確認待ち" if s["holds"] or s.get("unchecked") else "完了"
                     self.save(s)
                 elif op in ("undo", "open", "initial", "resume", "recheck"):
                     if op == "recheck":
@@ -347,8 +347,16 @@ class Scores:
         result["layout"] = s.get("layout")
         result["focused"] = s.get("focused", [])
         result["skipped"] = s.get("skipped", [])
-        result["review_measures"] = len({h["index"] for h in s["holds"] if "index" in h})
+        result["review_measures"] = len({h["index"] for h in s["holds"] if "index" in h and h.get("scope") != "score"})
         if not s["busy"]:
+            if previous := s.get("previous_review"):
+                result["previous_review"] = {
+                    "best": previous["best"],
+                    "holds": [
+                        {key: h[key] for key in ("index", "reason", "scope") if key in h}
+                        for h in previous["holds"]
+                    ],
+                }
             if s.get("focus") and s["focus"]["base"] == s["best"]:
                 result["focus"] = {k: s["focus"][k] for k in ("start", "end", "messages", "changes")}
             result["directed"] = [
@@ -383,6 +391,7 @@ class Scores:
             initial=None,
             opened=None,
             history=[],
+            previous_review=None,
             layout=None,
             focused=[],
             skipped=[],

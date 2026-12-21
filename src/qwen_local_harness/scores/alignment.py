@@ -273,19 +273,18 @@ def build(folder, state, sources=None):
         rows.extend(symbols(*sources[page], boxes))
     rests = (state.get("layout") or {}).get("rests", {})
     intervals = []
-    start = 0
+    positions = layout.spans(len(bars), rests)
     for i, (m, bar, c, row) in enumerate(
         zip(root.find("part").findall("measure"), bars, coords, rows, strict=True)
     ):
         page = state["page"][c["page"] - 1]
         entry = interval(m, bar, c["box"], pages[page], row, i == 0 or i in starts)
         entry["region"]["page"] = page
-        count = rests.get(str(i), 1)
+        start, count = positions[i]
         entry.update(
             index=i, xmlStart=start, xmlCount=count, number=bar["number"], systemStart=i == 0 or i in starts
         )
         intervals.append(entry)
-        start += count
     return {
         "schema": 1,
         "revision": state["best"],

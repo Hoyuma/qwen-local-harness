@@ -181,7 +181,7 @@ def prepare(root, coords, crop, read):
     starts = systems(coords)
     if starts is None:
         return {}, [
-            {"index": 0, "layout": True, "reason": "原譜の段位置を確定できません。改行を確認してください"}
+            {"index": 0, "scope": "score", "layout": True, "reason": "原譜の段位置を確定できません。改行を確認してください"}
         ]
     rests, issues = {}, []
     for i, (m, bar) in enumerate(zip(part, music.inspect(root), strict=True)):
@@ -231,8 +231,8 @@ def prepare(root, coords, crop, read):
     require(total <= music.MAX_BARS, "長休符展開後に小節数上限を超えます")
     if (
         rests
-        and all(re.fullmatch(r"[0-9]{1,6}[a-z]?", m.get("number", "")) for m in part)
         and part[0].get("number") in ("0", "1")
+        and all(m.get("number") == str(int(part[0].get("number")) + i) for i, m in enumerate(part))
     ):
         number = int(part[0].get("number"))
         for i, m in enumerate(part):
@@ -243,6 +243,21 @@ def prepare(root, coords, crop, read):
         "rests": rests,
         "total": total,
     }, issues
+
+
+def spans(size, rests):
+    """Positions in the exported XML, independent of page geometry and printed labels."""
+    require(type(size) is int and 0 < size <= music.MAX_BARS and isinstance(rests, dict))
+    require(rests.keys() <= {str(i) for i in range(size)})
+    start = 0
+    positions = []
+    for index in range(size):
+        count = rests.get(str(index), 1)
+        require(type(count) is int and 1 <= count <= 99 and start + count <= music.MAX_BARS)
+        require(count > 1 or str(index) not in rests)
+        positions.append((start, count))
+        start += count
+    return positions
 
 
 def expand(root, rests):

@@ -149,6 +149,11 @@ class DocumentTests(unittest.TestCase):
         self.assertGreaterEqual(status["elapsed"], 99)
         state["busy"] = False
         self.assertEqual(len(scores.public(state, compact=True)["holds"]), 101)
+        state["holds"] = [{"index": 0, "scope": "score", "reason": "全体"}]
+        state["previous_review"] = {"best": "r0", "holds": [{"index": 1, "reason": "旧", "proposal": {}}]}
+        status = scores.public(state)
+        self.assertEqual(status["review_measures"], 0)
+        self.assertEqual(status["previous_review"]["holds"], [{"index": 1, "reason": "旧"}])
 
     def test_pdf_route_auth_size_and_metadata(self):
         console = Console(8090, Sources(self.home))

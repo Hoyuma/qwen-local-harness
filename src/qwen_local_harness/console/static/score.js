@@ -185,7 +185,7 @@ export function scoreUI({el,link,select,control,show,saveChat,render,visible}) {
           "（原本は保持）"):null,
         s.best && s.mapped && s.measures ? el("div",{},
           el("progress",{value:s.measures-s.unchecked,max:s.measures,"aria-label":"画像校正の進み具合"}),"　",
-          s.measures-s.unchecked," / ",s.measures," 区間照合済み") : null,
+          s.measures-s.unchecked," / ",s.measures," 区間で比較成立") : null,
         s.target.length?"　照合中　通し "+s.target.join(", "):"",
         s.layout?.rows?.length?el("div",{},"原譜 ",s.layout.rows.length," 段 ／ 展開後 ",s.layout.total,
           " 小節 ／ 長休符 ",Object.keys(s.layout.rests).length," か所"):null,
@@ -317,7 +317,17 @@ export function scoreUI({el,link,select,control,show,saveChat,render,visible}) {
             button(s.focus.changes.length?"見送る":"閉じる","focus_discard")));
           body.append(result);
         }
-        const gaps=s.holds.filter(h=>h.gap);
+        const prior=s.previous_review;
+        if (prior?.holds.length) {
+          const past=el("details",{},el("summary",{},"再校正前の指摘（"+prior.best+"・"+prior.holds.length+"件）"));
+          past.ontoggle=()=>{
+            if (!past.open || past.childElementCount>1) return;
+            for (const h of prior.holds) past.append(el("div",{},
+              h.scope==="score"?"全体":"通し "+(h.index+1),"　",h.reason));
+          };
+          body.append(past);
+        }
+        const gaps=s.holds.filter(h=>h.gap && h.scope!=="score");
         if (gaps.length) {
           const priority=el("details",{},el("summary",{},"音抜け検査の要確認（"+gaps.length+"件）"));
           for (const h of gaps) priority.append(el("div",{},jump(h.index),"　",h.reason));
@@ -355,7 +365,7 @@ export function scoreUI({el,link,select,control,show,saveChat,render,visible}) {
           for (let item=start;item<end;item++) {
             const h=s.holds[item];
             const p=h.proposal;
-            const row=el("div",{class:"score-issue"},link((h.index+1)+"小節目",()=>{field.value=h.index+1;inspect(h.index);}),
+            const row=el("div",{class:"score-issue"},h.scope==="score"?"全体":link("通し "+(h.index+1),()=>{field.value=h.index+1;inspect(h.index);}),
               h.deferred?" 保留中 ":" ",h.reason,p?"　"+p.event_id+" "+p.before+" → "+p.after+"　"+p.evidence:"");
             const choices=el("div",{class:"toolbar"});
             if (p?.revision===s.best && s.mapped) choices.append(button("候補を採用","apply",{item}));
@@ -364,7 +374,12 @@ export function scoreUI({el,link,select,control,show,saveChat,render,visible}) {
           }
         }
         showIssues(0);
-        for (const issue of s.rejected) panel.append(el("p", {class:"muted small"}, "却下　",issue.index+1,"小節目付近　",issue.reason));
+        for (const issue of s.rejected) panel.append(el("p", {class:"muted small"}, "却下　","通し ",issue.index+1," 付近　",issue.reason));
+        if (s.unchecked) {
+          const done=new Set(s.checked);
+          const pending=Array.from({length:s.measures},(_,i)=>i+1).filter(n=>!done.has(n));
+          panel.append(el("p",{}, "未評価の通し番号　",pending.join(", ")));
+        }
         if (s.checked.length) panel.append(el("small",{},"画像校正の通し番号　"+s.checked.join(", ")));
         body.append(panel);
       } else if (["失敗","中断"].includes(s.stage)) tools.append(button("再試行","retry"));
