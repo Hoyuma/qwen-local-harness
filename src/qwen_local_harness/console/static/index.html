@@ -13,11 +13,17 @@
   <span id="band-server" class="pill">サーバー：…</span>
   <span id="band-owner" class="pill">GPU：…</span>
   <span id="band-jobs" class="pill">実行中：…</span>
+  <button id="kanade-open" type="button" aria-haspopup="dialog" hidden>奏の進捗</button>
   <span id="band-attention" class="pill">注意：…</span>
   <a id="band-webui" target="_blank" rel="noopener noreferrer">Web UI</a>
   <span id="band-webui-note" class="warn" hidden></span>
   <span id="band-time" class="muted"></span>
 </header>
+<dialog id="kanade-dialog" aria-labelledby="kanade-title">
+  <form method="dialog"><h2 id="kanade-title">奏からの依頼</h2><button autofocus>閉じる</button></form>
+  <div id="kanade-body"></div>
+  <small>結果の確認と取り消しは奏で行えます。</small>
+</dialog>
 <nav id="tabs"><strong>Qwen Local</strong><small>WORKSPACE</small>
   <button data-view="overview">ホーム</button>
   <button data-view="server">モデル設定</button>

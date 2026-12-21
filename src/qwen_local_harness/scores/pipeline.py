@@ -23,6 +23,7 @@ from . import (
     recovery,
     review,
 )
+from .. import score_activity
 from .music import Problem, require
 
 
@@ -150,6 +151,10 @@ class Pipeline:
             return rev, coords
 
     def prepare(self):
+        with score_activity.progress(self):
+            return self._prepare()
+
+    def _prepare(self):
         self.update(stage="原譜を検査")
         root, coords, supplements, issues, aligned = batches.prepare(
             self.folder, self.s, self.check, self.update

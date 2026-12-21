@@ -235,3 +235,17 @@ nav#tabs {overflow-y:auto}
 .score-stage {grid-template-columns:minmax(0,1fr);background:var(--bg);display:grid;place-items:center;border:1px solid var(--line);min-height:100px}
 .score-stage canvas {display:block;background:white;max-width:100%;max-height:55vh;touch-action:none;cursor:crosshair}
 @media(max-width:900px){.score-workspace {grid-template-columns:1fr;gap:0}.score-list {max-height:180px}}
+
+header#band .pill.warn {color:white}
+#kanade-open, #kanade-dialog button {border:0;border-radius:8px;background:#e0f6ef;color:#125848;
+  padding:7px 12px;cursor:pointer;font:inherit;font-weight:600;min-height:34px}
+#kanade-open:hover, #kanade-dialog button:hover {background:#bdecdc}
+#kanade-dialog {width:min(36rem,94vw);max-height:85vh;padding:20px;border:0;border-radius:16px;
+  color:var(--text);box-shadow:0 15px 54px #14213b35;overflow-wrap:anywhere}
+#kanade-dialog::backdrop {background:#14213b66}
+#kanade-dialog form, .kanade-line {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+#kanade-dialog h2 {font-size:19px;margin:0}
+#kanade-dialog small, .kanade-line span {letter-spacing:0;color:var(--muted)}
+.kanade-meter {display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:10px;align-items:center;
+  margin:10px 0;font-size:13px;font-variant-numeric:tabular-nums}
+.kanade-meter progress {width:100%;accent-color:#13745f}

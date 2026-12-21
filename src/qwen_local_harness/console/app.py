@@ -30,7 +30,7 @@ from starlette.responses import FileResponse, JSONResponse, PlainTextResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
-from .. import tasks, project, jobs, runtime
+from .. import tasks, project, jobs, runtime, score_activity
 from ..workspace import atomic_write
 from . import data, manage
 
@@ -204,8 +204,14 @@ async def heartbeat(request):
 def inference_source(console, cfg, server, running):
     """Identify a request, never infer the caller solely from GPU ownership or a queued job."""
     holder = jobs.live_holder(jobs.model_lock_path(server["base_url"]))
+    return _source(console, cfg, server, running, holder)
+
+
+def _source(console, cfg, server, running, holder):
     service = getattr(console, "service", None)
     if holder:
+        if holder.get("kind") == "score":
+            return "奏 · 画像校正" if holder.get("job_id") == "inference" else "奏 · 画像校正用に確保"
         if holder.get("job_id") == "step":
             for row in running:
                 if row["task_id"] == holder.get("task_id"):
@@ -241,8 +247,14 @@ def overview(console):
     records = sources.records(cfg)
     running = [{key: row.get(key) for key in ("project", "title", "task_id", "status", "steps", "tier", "running_job")}
                for row in rows if row.get("running_job")]
+    holder = jobs.live_holder(jobs.model_lock_path(server["base_url"]))
+    scores = score_activity.snapshot(server["base_url"], holder)
+    source = _source(console, cfg, server, running, holder)
+    if source == "待機中" and any(job["phase"] == "shared" for job in scores):
+        source = "待機中 · 奏が画像校正中"
     return data.clip({
-        "inference_source": inference_source(console, cfg, server, running),
+        "inference_source": source,
+        "score_jobs": scores,
         "time": console.clock(), "server": server,
         "config": {"path": str(sources.runtime_config) if sources.runtime_config else None, "error": error,
                    "loaded": bool(cfg), "example": "examples/qwen-runtime.example.toml"},

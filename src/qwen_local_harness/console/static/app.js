@@ -79,6 +79,33 @@ function loginNeeded() {
 }
 
 // --- the band at the top ------------------------------------------------------------------------
+function scoreProgress(job) {
+  const p = job.progress || {};
+  const phase = {
+    recognition: "楽譜の打ち込み", queue: "Qwen の順番待ち ・ " + job.position + " 番目",
+    shared: "画像校正 ・ Qwen の利用枠を確保", exclusive: "画像校正 ・ Qwen を専用に確保",
+    inference: "画像校正 ・ Qwen で推論中"
+  }[job.phase];
+  const meter = (label, done, total) => el("div", {class:"kanade-meter"},
+    el("span", {}, label), el("progress", {value:done, max:total, "aria-label":label}),
+    el("span", {}, done + " / " + total));
+  return el("section", {class:"score-summary"},
+    el("div", {class:"kanade-line"}, el("strong", {}, phase), job.elapsed != null && el("span", {}, "経過 " + ago(job.elapsed))),
+    p.stage && el("p", {}, p.stage, p.span?.length ? "　p." + [...new Set(p.span)].join("–") : ""),
+    p.pages > 0 && meter("認識済みページ", p.completed, p.pages),
+    p.measures > 0 && p.checked != null && meter("照合済み区間", p.checked, p.measures),
+    p.target?.length > 0 && el("p", {}, "照合中　通し " + p.target.join(", ")),
+    p.measures > 0 && el("p", {}, p.measures + " 区間　推論 " + p.calls + " 回　要確認 " + p.holds + " 件"));
+}
+
+function refreshScores(scores) {
+  $("kanade-open").hidden = !scores.length;
+  $("kanade-open").textContent = "奏の進捗 " + scores.length + " 件";
+  $("kanade-body").replaceChildren(...(scores.length ? scores.map(scoreProgress) :
+    [el("p", {}, "現在、奏からの依頼はありません。")]));
+}
+$("kanade-open").onclick = () => $("kanade-dialog").showModal();
+
 function band(status) {
   const server = status.server;
   const up = server.status === "running";
@@ -92,15 +119,23 @@ function band(status) {
   else if (status.lifecycle === "start_failed") $("band-server").textContent = "起動失敗 · モデル設定を確認";
   $("band-server").className = "pill " + (up ? "ok" : "bad");
   $("band-owner").textContent = `GPU 利用元：${status.inference_source || "不明"}`;
-  $("band-owner").title = "モデルへのリクエストを表示。外部アプリなど識別できない利用は不明です。GPU 割当先　" + (server.gpu_owner || "不明");
-  const queued = status.running.filter(t=>t.running_job.status==="queued").length;
-  $("band-jobs").textContent = `実行中 ${status.running.length-queued} 件 · 待機 ${queued} 件`;
-  $("band-jobs").className = "pill" + (status.running.length ? " warn" : "");
+  $("band-owner").title = "モデルへのリクエストと奏の専用枠を表示。外部アプリなど識別できない利用は不明です。GPU 割当先　" + (server.gpu_owner || "不明");
+  const scores = status.score_jobs || [];
+  refreshScores(scores);
+  const total = status.running.length + scores.length;
+  const queued = status.running.filter(t=>t.running_job.status==="queued").length +
+    scores.filter(job=>job.status==="queued").length;
+  $("band-jobs").textContent = `実行中 ${total-queued} 件 · 待機 ${queued} 件`;
+  $("band-jobs").className = "pill" + (total ? " warn" : "");
+  if (server.status === "stopped" && scores.some(job => job.phase === "exclusive")) {
+    $("band-server").textContent = "通常サーバー停止 · 奏専用枠を使用中";
+    $("band-server").className = "pill warn";
+  }
   $("band-attention").textContent = `注意：${status.attention.length}`;
   $("band-attention").className = "pill" + (status.attention.length ? " bad" : " ok");
   $("band-webui").href = status.webui;
   $("band-webui").textContent = "llama.cpp の Web UI";
-  $("band-webui-note").hidden = !status.running.length;
+  $("band-webui-note").hidden = !up || !total;
   $("band-webui-note").textContent = "※ジョブの実行中です。Web UI で話すと、ジョブの速度とキャッシュに響きます";
   $("band-time").textContent = "更新 " + new Date(status.time * 1000).toLocaleTimeString("ja-JP");
 }
@@ -129,10 +164,11 @@ views.system = async () => {
       ["VRAM", server.vram ? `${server.vram.used_mib} / ${server.vram.total_mib} MiB` : null],
       ["最後の変更", server.last_change ? `${server.last_change.name}（${server.last_change.actor}、${when(server.last_change.at)}）` : null]])),
     card("GPU と設定", kv([
-      ["GPU の使用者", server.gpu_owner || "（gpu-owner.txt を読めません）"], ["使用者のファイル", status.owner_file],
+      ["GPU 利用元", status.inference_source], ["GPU 割当先", server.gpu_owner || "（gpu-owner.txt を読めません）"], ["使用者のファイル", status.owner_file],
       ["runtime の設定", config.path || "（なし）"], ["フォルダー", status.home],
       ["プロジェクト", status.counts.projects], ["タスク", status.counts.tasks]]))));
-  blocks.push(card(`実行中のジョブ（${status.running.length}）`, table([
+  if (status.score_jobs?.length) blocks.push(card("奏からの依頼", ...status.score_jobs.map(scoreProgress)));
+  blocks.push(card(`開発ジョブ（${status.running.length}）`, table([
     ["プロジェクト", (r) => r.project], ["タスク", (r) => r.task_id.slice(0, 8)], ["種類", (r) => r.running_job.kind],
     ["段", (r) => r.tier], ["ステップ", (r) => r.running_job.progress.steps ?? r.steps],
     ["経過", (r) => ago(r.running_job.progress.elapsed_seconds)],
@@ -219,12 +255,13 @@ function development(rows) {
 }
 
 views.overview = async () => {
-  const {attention, counts, running, server} = state.status || await api("/api/status");
+  const {attention, counts, running, server, score_jobs = []} = state.status || await api("/api/status");
   const {tasks} = await api("/api/tasks");
   const queue = state.status?.service ? await control("queue") : null;
   const active = tasks.filter(t => t.running_job || (!t.archived && !done(t) && t.status!=="cancelled"));
   return [el("small", {}, "ホーム　 /　 すべてのプロジェクト"),
     el("h1", {}, attention.length ? "あなたの確認が " + attention.length + " 件あります" : "確認事項なし"),
+    score_jobs.length > 0 && card("奏からの依頼", ...score_jobs.map(scoreProgress)),
     ...attention.map(n => el("section", {class:"notice"}, tag("要確認"),
       el("strong", {}, n.project || n.kind, "　", tasks.find(t => t.task_id === n.task_id)?.title),
       el("p", {}, n.text === "needs_guidance" ? "次の指示が必要です。変更内容を確認してください。" : n.text), link("詳細を確認　→", () => n.task_id ? openTask(n.task_id) :
@@ -232,7 +269,8 @@ views.overview = async () => {
     !counts.projects && card("最初のプロジェクトを登録", el("p", {}, "登録簿に作業フォルダーを追加し、README の接続手順で Claude Code または Codex に MCP を登録します。"), link("登録方法を見る", () => show("projects"))),
     card("進行中の開発　" + active.length, development(active.slice(0,6)), link("開発一覧へ　→", () => show("tasks"))),
     card("モデルの利用状況", tag(server.status), "　", server.props?.model,
-      el("p", {}, "実行中のジョブ　", running.map(t => t.project + " / " + titleOf(t)).join("、") || "なし"),
+      el("p", {}, "実行中のジョブ　", running.filter(t => !queued(t)).map(t => t.project + " / " + titleOf(t))
+        .concat(score_jobs.filter(j => j.status === "running").map(j => j.progress ? "奏 / 楽譜の打ち込み" : "奏 / 画像校正")).join("、") || "なし"),
       queue && el("p", {}, "生成中　",queue.active || "なし","　次の順番　", queue.waiting.join(" → ") || "なし"),
       queue?.development && el("p", {class:"muted small"}, "開発ジョブの実行中です。チャットとアプリは、開発のステップの合間に 1 件ずつ答えます（開発が優先）。"),
       link("モデル設定を見る", () => show("server")))];
@@ -598,6 +636,7 @@ views.projects = async () => {
 // --- navigation and refresh -------------------------------------------------------------------
 let revision = 0;
 function offline() {
+  $("kanade-body").replaceChildren("進捗を取得できません。再接続を待っています。");
   $("error").hidden = false;
   $("error").replaceChildren("取得できません。最終確認 " + ($("band-time").textContent || "未確認"), link("再取得", async () => { await refreshBand(); render(); }));
 }
