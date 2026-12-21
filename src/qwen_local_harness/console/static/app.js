@@ -1,3 +1,4 @@
+import { budget, purposes, investigate } from "./chat-run.js";
 import { scoreUI } from "./score.js";
 import { renderMarkdown } from "./markdown.js";
 
@@ -763,6 +764,7 @@ async function control(op, fields={}) {
   let data;
   try { data = await reply.json(); } catch { throw new Error(reply.status + " 応答を読めません"); }
   if (data.status==="context_length_exceeded") {
+    if (op === "agent") return data;
     throw new Error(`入力 ${data.prompt_tokens} ＋ 出力枠 ${data.max_tokens} が上限 ${data.context_limit} トークンを超えます。履歴を短くするか、モデル設定で長文用の設定を選んでください。`);
   }
   if (!reply.ok) throw new Error(data.message || ERRORS[data.status] || data.status || "取得失敗");
@@ -969,14 +971,14 @@ const MODE_HELP = {
   ask: "読み取りは自動。インターネット、書き込み、コマンドは毎回確認します。",
   full: "すべて自動で使います。ただし危険なコマンドと、複数案の生成中のコマンドは確認します。モデルが書いたスクリプトの実行も自動になります。",
 };
-const STEP_LIMIT = 12;
+const limitsWaiting = new Map();
 const DEFAULTS = {mode: "off", folder: null, web: false, allow: [], temperature: 0.7, max_tokens: 1024, system: "", language: "ja", style: "standard", count: 1};
-let chat, run = null, chatError = "", folders = null, chatUsage = null;
+let chat, run = null, chatError = "", folders = null;
 const approvals = new Map();   // answer id -> resolve(true | false | "always")
 
 function conversation(turns=[], temporary=false, settings=chat?.settings) {
   return {id: crypto.randomUUID(), temporary, turns: structuredClone(turns), draft: "",
-    settings: {...DEFAULTS, ...structuredClone(settings || {})}};
+    settings: {...DEFAULTS, ...structuredClone(settings || {}), allow: []}};
 }
 function opened(saved) {
   // Generation and approvals live in this window only: an answer left running is interrupted.
@@ -1020,6 +1022,10 @@ function systemMessage(settings, drafting) {
       (settings.web ? " Search the web when you do not know something and cite the URLs you used." : "") +
       " A person may refuse a tool call; then continue without it.");
   }
+  if (settings.mode !== "off") parts.push("Available tools for the investigation only: " +
+    (settings.folder && ["ask","full"].includes(settings.mode) ? "run_command enabled. " : "No shell commands. ") +
+    (settings.web ? "web_search and web_fetch enabled. " : "No web search or web fetch. ") +
+    "Use the available functions when needed. Only report operations that returned results.");
   return parts.length ? [{role: "system", content: parts.join("\n\n")}] : [];
 }
 
@@ -1032,56 +1038,93 @@ async function step(answer, messages, settings, final=false) {
   } finally { if (run) run.ticket = null; }
 }
 
-async function answerOnce(turn, answer, base, settings) {
-  const messages = [...base];
-  const started = performance.now();
-  for (let n = 0; ; n++) {
-    if (n && run?.cancel) throw new Error(ERRORS.cancelled);
-    const final = n >= STEP_LIMIT;
-    answer.status = "running"; refreshChat();
-    const r = await step(answer, messages, settings, final);
-    chatUsage = {used: r.prompt_tokens, limit: r.context_limit};
-    const message = r.message;
-    messages.push(message);
-    const calls = message.tool_calls || [];
-    if (!calls.length || final) {
-      answer.text = message.content || "";
-      answer.stop = r.finish_reason;
-      break;
+async function executeCall(answer, settings, call) {
+  if (run.cancel) throw new Error(ERRORS.cancelled);
+  const fields = {settings: toolSettings(settings), answer: answer.id, draft: answer.drafting, call};
+  let result = await control("tool", fields);
+  const record = {name: call.function.name, summary: result.summary, category: result.category, reasons: result.reasons || [],
+    preview: result.preview};
+  answer.steps.push(record);
+  if (result.status === "needs_approval") {
+    if (run.cancel) throw new Error(ERRORS.cancelled);
+    record.status = "waiting"; answer.status = "waiting";
+    const verdict = await new Promise(resolve => { approvals.set(answer.id, resolve); refreshChat(); waitingNotice(); });
+    approvals.delete(answer.id);
+    waitingNotice();
+    answer.status = "running";
+    if (verdict === "always" && !settings.allow.includes(record.category)) {
+      settings.allow.push(record.category);
+      if (chat.settings !== settings && chat.settings.mode === settings.mode && chat.settings.folder === settings.folder)
+        chat.settings.allow = [...settings.allow];
     }
-    for (const call of calls) {
-      if (r.problems.length) {
-        answer.steps.push({name: call.function.name, summary: "", status: "error", result: r.problems.join("; ")});
-        messages.push({role: "tool", tool_call_id: call.id, content: JSON.stringify({error: "Tool call rejected: " + r.problems.join("; ") + ". Call it again with valid JSON arguments."})});
-        continue;
-      }
-      const fields = {settings: toolSettings(settings), answer: answer.id, draft: answer.drafting, call};
-      let result = await control("tool", fields);
-      const record = {name: call.function.name, summary: result.summary, category: result.category, reasons: result.reasons || [],
-        preview: result.preview};
-      answer.steps.push(record);
-      if (result.status === "needs_approval") {
-        record.status = "waiting"; answer.status = "waiting";
-        const verdict = await new Promise(resolve => { approvals.set(answer.id, resolve); refreshChat(); waitingNotice(); });
-        approvals.delete(answer.id);
-        waitingNotice();
-        answer.status = "running";
-        if (verdict === "always" && !settings.allow.includes(record.category)) {
-          settings.allow.push(record.category);
-          if (chat.settings !== settings) chat.settings.allow = [...settings.allow];
-        }
-        result = verdict ? await control("tool", {...fields, approved: true}) :
-          {status: "refused", result: {error: "The user refused this tool call."}};
-        record.approved = !!verdict;
-      }
-      record.status = result.status;
-      record.result = JSON.stringify(result.result ?? {}, null, 1).slice(0, 4000);
-      messages.push({role: "tool", tool_call_id: call.id, content: JSON.stringify(result.result ?? {}).slice(0, 8000)});
-      refreshChat();
-    }
+    result = verdict ? await control("tool", {...fields, approved: true}) :
+      {status: "refused", result: {error: "The user refused this tool call."}};
+    record.approved = !!verdict;
   }
-  answer.elapsed = Math.round((performance.now() - started) / 100) / 10;
-  answer.status = "done";
+  record.status = result.status;
+  record.result = JSON.stringify(result.result ?? {}, null, 1).slice(0, 4000);
+  return JSON.stringify(result.result ?? {}).slice(0, 8000);
+}
+
+async function answerOnce(turn, answer, base, settings, decision) {
+  const started = performance.now();
+  let waiting = 0;
+  await investigate(answer, [...base], settings, {
+    check() { if (run.cancel) throw new Error(ERRORS.cancelled); },
+    refresh() { refreshChat(); },
+    request: (messages, final) => step(answer, messages, settings, final),
+    async continued() {
+      // Invalidate the persisted pause before the next operation can have side effects.
+      await saveChat(run.chat);
+    },
+    execute: call => executeCall(answer, settings, call),
+    async ask() {
+      const since = performance.now();
+      try { await saveChat(run.chat); }
+      catch (e) { chatError = "確認待ちを保存できませんでした。画面を閉じずに続けてください。 " + e.message; }
+      if (run.cancel) throw new Error(ERRORS.cancelled);
+      const choice = await new Promise(resolve => {
+        limitsWaiting.set(answer.id, resolve);
+        refreshChat();
+        waitingNotice();
+        if (state.view === "chat") document.querySelector(".budget-question")?.scrollIntoView({block:"nearest"});
+      });
+      limitsWaiting.delete(answer.id);
+      waitingNotice();
+      waiting += performance.now() - since;
+      return choice;
+    },
+  }, decision);
+  answer.elapsed = Math.round(((answer.elapsed || 0) * 1000 + performance.now() - started - waiting) / 100) / 10;
+}
+
+function canResume(answer) {
+  const r = answer.resume, s = chat.settings;
+  return r && !answer.copied && !answer.applied && !answer.reverted &&
+    r.folder === s.folder && r.mode === s.mode && r.web === s.web;
+}
+
+async function resumeAnswer(turn, answer, decision) {
+  if (run || turn !== chat.turns.at(-1) || !canResume(answer)) return;
+  if (decision === "continue" && answer.text) answer.previousSummary = answer.text;
+  const settings = structuredClone(chat.settings);
+  const base = [...systemMessage(settings, answer.drafting), ...context(chat.turns.slice(0,-1)),
+    {role:"user", content:turn.prompt}];
+  run = {chat, turn, increment:budget(settings).limit, cancel:false, total:1, done:0, ticket:null, offset:turn.answers.length-1};
+  chatError = "";
+  try {
+    await answerOnce(turn, answer, base, settings, decision);
+    if (turn.answers.length === 1) turn.pick = 0;
+  } catch (e) {
+    answer.status = run.cancel ? "cancelled" : "error";
+    answer.error = e.message;
+    if (turn.pick === turn.answers.indexOf(answer)) turn.pick = null;
+  } finally {
+    await saveChat().catch(e => { chatError = "保存できませんでした　" + e.message; });
+    run = null;
+    waitingNotice();
+    render();
+  }
 }
 
 // Image bytes stay in the current window, outside the persisted chat record.
@@ -1127,14 +1170,71 @@ function help(label) {
   return button;
 }
 
+function availability(s, image) {
+  if (image) return ["画像付きの発言ではコマンドとインターネットは使えません。"];
+  const folder = folders?.find(f=>f.id === s.folder && f.exists);
+  const permission = key => s.mode === "full" || s.allow.includes(key) ? "自動" : "実行前に確認";
+  const command = s.mode === "off" ? "ツールなし" : s.mode === "read" ? "読み取り専用" :
+    !folder ? "作業フォルダー未選択" : permission("command");
+  const web = s.mode === "off" ? "ツールなし" : !s.web ? "無効" : permission("web");
+  return ["コマンド　" + command, "インターネット　" + web];
+}
+
+function preflight(target, image, prompt) {
+  const s = target.settings;
+  const signature = () => JSON.stringify([s.mode, s.folder, s.web]);
+  const needsWeb = !s.web || s.mode === "off";
+  const needsCommand = !["ask","full"].includes(s.mode) || !s.folder;
+  const missing = s.folder && !folders?.some(f=>f.id === s.folder && f.exists);
+  if (!image && !missing && target.confirmedTools === signature() &&
+      !(needsWeb && /検索|ネット|ウェブ|最新|https?:|web|search/i.test(prompt)) &&
+      !(needsCommand && /コマンド|実行|powershell|ターミナル|\b(git|npm|pnpm|cargo|run|command|shell)\b/i.test(prompt)))
+    return Promise.resolve(true);
+  return new Promise(resolve => {
+    const dialog = el("dialog", {class:"preflight", "aria-label":"送信前のツール確認"});
+    const folder = select("今回の作業フォルダー", [["","フォルダーを選択"],
+      ...(folders || []).filter(f=>f.exists).map(f=>[f.id, f.name])], missing ? "" : s.folder);
+    const remember = el("input", {type:"checkbox"});
+    const finish = ok => {
+      if (ok && !image) target.confirmedTools = signature();
+      dialog.close(); dialog.remove(); resolve(ok);
+    };
+    const both = el("button", {type:"button", onclick:()=>{
+      s.folder = folder.value;
+      s.mode = "ask";
+      s.web = true;
+      s.allow = remember.checked ? ["command","web"] : [];
+      finish(true);
+    }}, "両方を有効にして送信");
+    folder.onchange = () => { both.disabled = !folder.value; };
+    folder.onchange();
+    dialog.append(el("h2", {}, "送信前のツール確認"),
+      el("p", {}, availability(s, image).join("　／　")),
+      el("p", {class:"small"}, image ? "ツールも必要なときは画像を外し、別の発言で依頼してください。" :
+        "現在の権限　" + MODE_LABEL[s.mode] + "　作業先　" + (missing ? "見つかりません" : folders?.find(f=>f.id===s.folder)?.name || "未選択")),
+      el("div", {class:"toolbar"},
+        el("button", {type:"button", class:"primary", disabled:!!missing && !image, onclick:()=>finish(true)}, "今の設定で送信"),
+        el("button", {type:"button", onclick:()=>{state.toolsOpen=true;finish(false);render().then(()=>$("view").querySelector(".tools")?.scrollIntoView());}}, "設定に戻る")));
+    if (!image) dialog.append(el("hr"), el("strong", {}, "コマンドとインターネットを併用"),
+      el("p", {class:"small"}, "「確認して実行」に切り替えます。検索語や URL は外部へ送信されます。読み取りは自動、直接の書き込みと危険なコマンドは確認します。"),
+      el("label", {}, "作業先 ", folder),
+      el("p", {}, el("label", {}, remember, " この会話では通常のコマンドと Web を確認なしで許可")),
+      both, el("p", {class:"small muted"}, "作業先がない場合は「設定に戻る」からフォルダーを登録してください。"));
+    dialog.oncancel = e => { e.preventDefault(); finish(false); };
+    document.body.append(dialog);
+    dialog.showModal();
+  });
+}
+
 async function generate(count, retry=false) {
   if (run) return;
   const target = chat;
   const last = target.turns.at(-1);
   const image = attachments.get(retry ? last : target);
-  if (retry && last?.score) return;
+  if (retry && (last?.score || last?.answers.some(a => a.status === "limit"))) return;
   if (retry && last?.hadImage && !image) {alert("再生成するには画像をもう一度添付して新しく送信してください。");return;}
   if (!retry && !target.draft.trim() && !image) return;
+  if (!await preflight(target, image, retry ? last.prompt : target.draft) || run || target !== chat) return;
   if (!retry && !target.draft.trim()) target.draft="画像の文字を正確に書き起こしてください。";
   const turn = retry ? last : {prompt: target.draft, answers: [], pick: null};
   if (!retry) {
@@ -1150,9 +1250,10 @@ async function generate(count, retry=false) {
   const settings = structuredClone(target.settings);
   if (image) Object.assign(settings, {mode:"off", web:false, allow:[]});
   const drafting = count > 1 || turn.answers.length > 0;
+  render();
   const content = image ? [{type:"text",text:turn.prompt},{type:"image_url",image_url:{url:image.url}}] : turn.prompt;
   const base = [...systemMessage(settings, drafting), ...context(target.turns.slice(0, -1)), {role: "user", content}];
-  run = {chat: target, turn, cancel: false, total: count, done: 0, ticket: null, offset: turn.answers.length};
+  run = {chat: target, turn, increment:budget(settings).limit, cancel: false, total: count, done: 0, ticket: null, offset: turn.answers.length};
   chatError = "";
   refreshChat();
   try {
@@ -1187,7 +1288,7 @@ async function generate(count, retry=false) {
 // A question about a tool must not go unseen on another screen: a bar above every screen, a mark on
 // the chat tab and the window title say that the chat is waiting, until it is answered.
 function waitingNotice() {
-  const n = approvals.size;
+  const n = approvals.size + limitsWaiting.size;
   const tab = document.querySelector('nav#tabs button[data-view="chat"]');
   if (tab) {
     tab.classList.toggle("waiting", n > 0);
@@ -1200,7 +1301,7 @@ function waitingNotice() {
     $("error").before(bar);
   }
   bar.hidden = !n || state.view === "chat";
-  bar.replaceChildren(...(n ? [el("strong", {}, "確認待ち"), `　チャットでツールの使用が許可を待っています（${n} 件）。`,
+  bar.replaceChildren(...(n ? [el("strong", {}, "確認待ち"), `　チャットでツールの使用または続行の確認を待っています（${n} 件）。`,
     link("チャットで確認する　→", () => show("chat"))] : []));
 }
 
@@ -1209,6 +1310,7 @@ function stopRun() {
   run.cancel = true;
   if (run.ticket) control("abandon", {ticket: run.ticket}).catch(() => {});
   for (const resolve of approvals.values()) resolve(false);
+  for (const resolve of limitsWaiting.values()) resolve("stop");
   refreshChat();
   waitingNotice();
 }
@@ -1220,7 +1322,7 @@ async function adopt(turn, index) {
 }
 
 function stepView(s) {
-  const label = {ok: "実行", error: "失敗", denied: "使えません", refused: "拒否", waiting: "確認待ち", needs_approval: "確認待ち"}[s.status] || s.status;
+  const label = {repeat: "重複を省略", ok: "実行", error: "失敗", denied: "使えません", refused: "拒否", waiting: "確認待ち", needs_approval: "確認待ち"}[s.status] || s.status;
   return el("details", {class: "step"},
     el("summary", {}, el("span", {class: "tag " + (s.status === "ok" ? "ok" : ["error", "denied", "refused"].includes(s.status) ? "bad" : "warn")}, label),
       "　", el("code", {}, s.name), "　", el("span", {class: "small"}, String(s.summary || "").slice(0, 160))),
@@ -1268,12 +1370,13 @@ function changesBox(turn, answer, index) {
       const r = await control("apply", {answer: answer.id});
       if (r.status === "conflict") throw new Error("下書きの後に変更されたファイルがあります: " + r.conflicts.join(", "));
       answer.applied = true;
+      for (const a of turn.answers) delete a.resume;
       turn.pick = index;
       await control("discard", {answers: turn.answers.filter(a => a !== answer).map(a => a.id)});
       await saveChat(); refreshChat();
     }, {class: "primary"}));
   }
-  if ((!answer.drafting || answer.applied) && !answer.reverted && answer.status !== "running") {
+  if ((!answer.drafting || answer.applied) && !answer.reverted && !["running","waiting","limit"].includes(answer.status)) {
     buttons.push(action("この案の変更を元に戻す", out, async () => {
       if (!confirm("この案で書き換えたファイルを元の内容に戻します。")) return;
       const r = await control("revert", {answer: answer.id});
@@ -1287,17 +1390,55 @@ function changesBox(turn, answer, index) {
 
 let markdownDisplay = true;
 
+function progressLine(answer) {
+  const {used, limit} = answer.usage || {};
+  const count = answer.steps.length;
+  const parts = [
+    answer.total && (count || answer.status === "running") ? `ツール ${count} / ${answer.total} 回（残り ${answer.total-count} 回）` : "",
+    limit ? `入力 ${used.toLocaleString()} / ${limit.toLocaleString()} トークン（${Math.round(100*used/limit)}%）` : "",
+    answer.compactions && `履歴圧縮 ${answer.compactions} 回`,
+    answer.retries && `形式の再試行 ${answer.retries} 回`,
+  ].filter(Boolean);
+  return parts.length ? el("div", {class:"small muted progress-line"}, parts.join("　·　")) : null;
+}
+
+function budgetQuestion(turn, answer) {
+  const live = limitsWaiting.get(answer.id);
+  const waiting = answer.status === "limit";
+  if (!answer.resume || (run && !live) || answer.copied || answer.reverted || answer.applied) return null;
+  if (!canResume(answer)) return el("div", {class:"budget-question warn small"},
+    "再開するには元のフォルダーとツール権限に戻してください。",
+    !live && waiting && el("button", {type:"button", onclick:()=>{
+      answer.status = "interrupted"; settingsChanged();
+    }}, "確認を終了"));
+  const choose = choice => live ? live(choice) : resumeAnswer(turn, answer, choice);
+  const increment = live ? run.increment : budget(chat.settings).limit;
+  return el("div", {class:waiting ? "note warn approval budget-question" : "toolbar", role:waiting ? "alert" : null},
+    waiting && el("strong", {}, "ツールの上限に達しました。調査を続けますか？"),
+    waiting && el("p", {class:"small"}, "選ぶまで次の操作は実行しません。続行しても権限は変わりません。",
+      chat.temporary ? " 一時会話は画面を閉じると失われます。" : ""),
+    el("div", {class:"toolbar"},
+      el("button", {type:"button", class:"primary", onclick:()=>choose("continue")},
+        (waiting ? "続ける" : "続きを実行") + `（＋${increment} 回）`),
+      waiting && el("button", {type:"button", onclick:()=>choose("summary")}, "ここまでをまとめる")));
+}
+
 function answerCard(turn, answer, index, isLast) {
   const chosen = turn.pick === index;
-  const status = {running: "生成中", waiting: "確認待ち", error: "失敗", cancelled: "中止", interrupted: "中断"}[answer.status];
+  const status = {limit:"続行確認待ち", running: answer.summarizing ? "結果を整理中" : "生成中", waiting: "確認待ち", error: "失敗", cancelled: "中止", interrupted: "中断"}[answer.status];
   return el("section", {class: "answer" + (turn.answers.length === 1 ? " single" : chosen ? " chosen" : ""), "aria-label": "案 " + (index + 1)},
     el("header", {}, turn.answers.length > 1 && el("strong", {}, "案 " + (index + 1)), chosen && turn.answers.length > 1 ? el("span", {class: "tag ok"}, "✓ 採用") : null,
       status ? el("span", {class: "tag " + (["error", "interrupted"].includes(answer.status) ? "bad" : "warn")}, status) : null,
       answer.drafting && answer.steps.some(s => s.category === "write") ? el("span", {class: "tag"}, "下書き") : null),
-    answer.steps.length ? el("div", {class: "steps"}, answer.steps.map(stepView)) : null,
+    answer.steps.length > 6 ? el("details", {class:"steps"},
+      el("summary", {}, `実行履歴 ${answer.steps.length} 件　最新　${answer.steps.at(-1).name}`), answer.steps.map(stepView)) :
+      answer.steps.length ? el("div", {class: "steps"}, answer.steps.map(stepView)) : null,
+    progressLine(answer),
     answer.status === "waiting" && approvals.has(answer.id) ? approvalBox(answer) : null,
     answer.text ? (markdownDisplay ? renderMarkdown(answer.text) : el("div", {class: "text"}, answer.text)) : answer.status === "running" ? el("p", {class: "muted"}, "生成中…") : null,
+    answer.previousSummary ? el("details", {}, el("summary", {}, "前回のまとめ"), el("div", {class:"text"}, answer.previousSummary)) : null,
     answer.error ? el("p", {class: "bad small"}, answer.error) : null,
+    isLast && budgetQuestion(turn, answer),
     changesBox(turn, answer, index),
     el("footer", {}, answer.elapsed != null ? el("small", {class: "muted"}, answer.elapsed + " 秒　" + (answer.stop || "")) : null,
       answer.status === "done" && isLast && !chosen ? el("button", {type: "button", class: "primary", onclick: () => adopt(turn, index)}, "採用") : null,
@@ -1310,7 +1451,7 @@ function branch(turn, index) {
   next.turns[n].pick = index;
   next.turns = next.turns.filter(t=>!t.score);
   // A branch keeps the candidates for comparison; applying or reverting their files stays with the original.
-  for (const t of next.turns) for (const a of t.answers) a.copied = true;
+  for (const t of next.turns) for (const a of t.answers) { a.copied = true; delete a.resume; if (a.status === "limit") a.status = "interrupted"; }
   next.title = (chat.title || chat.turns[0]?.prompt.slice(0, 20) || "会話") + " の分岐";
   openChat(next);
   saveChat(next).catch(e => { chatError = e.message; });
@@ -1318,7 +1459,7 @@ function branch(turn, index) {
 
 function openChat(next) {
   if (run) { chatError = "生成中は会話を切り替えられません。中止してから切り替えてください。"; refreshChat(); return; }
-  chat = next; chatError = ""; chatUsage = null; render();
+  chat = next; chatError = ""; render();
 }
 
 function turnsView() {
@@ -1348,7 +1489,11 @@ function refreshChat() {
   turns.replaceChildren(...turnsView());
   status.replaceChildren(...statusLine());
   const send = $("chat-send");
-  if (send) send.textContent = run ? "残りを中止して送信" : "送信 ↑";
+  if ($("chat-tools")) $("chat-tools").disabled = !!run;
+  if (send) send.textContent = pendingLimit() ? "続行確認へ" : run ? "残りを中止して送信" : "送信 ↑";
+}
+function pendingLimit() {
+  return chat.turns.at(-1)?.answers.some(a => a.status === "limit");
 }
 function statusLine() {
   const parts = [];
@@ -1365,11 +1510,35 @@ async function loadFolders() {
   return r;
 }
 
+function budgetPanel(s) {
+  const {key, limits} = budget(s);
+  const picker = select("ツールの用途", Object.entries(purposes).map(([id, [label]]) => [id, label]), key);
+  const hint = el("span", {class:"tag ok"});
+  const update = () => { hint.textContent = `1 案 ${budget(s).limit} 回ごとに確認`; };
+  const save = () => { update(); saveChat().catch(e => {chatError = e.message; refreshChat();}); };
+  picker.onchange = () => { s.purpose = picker.value; save(); };
+  update();
+  return el("div", {class:"budget"},
+    el("div", {class:"toolbar"}, el("label", {}, "用途 ", picker), hint),
+    el("details", {open:state.budgetOpen || undefined, ontoggle:e=>{state.budgetOpen=e.target.open;}},
+      el("summary", {}, "用途別の上限を設定"),
+      el("div", {class:"budget-inputs"}, Object.entries(purposes).map(([id,[label]]) =>
+        el("label", {}, label, el("input", {type:"number", min:1, max:256, step:1, value:limits[id],
+          "aria-label":label + "の上限", onchange:e=>{
+            const n = e.target.valueAsNumber;
+            if (!Number.isInteger(n) || n < 1 || n > 256) { e.target.value = limits[id]; return; }
+            limits[id] = n;
+            s.limits = {...limits};
+            save();
+          }})))),
+      el("p", {class:"muted small"}, "各 1〜256 回。次の生成から適用します。上限に達するたび、続行するか結果をまとめるか選べます。")));
+}
+
 function toolPanel() {
   const s = chat.settings;
   const out = el("div", {role: "status", class: "small"});
   const folderSelect = select("フォルダー", [["", "（なし）"], ...(folders || []).map(f => [f.id, f.name + (f.exists ? "" : "（見つかりません）")])], s.folder || "");
-  folderSelect.onchange = () => { s.folder = folderSelect.value || null; settingsChanged(); };
+  folderSelect.onchange = () => { s.folder = folderSelect.value || null; s.allow = []; settingsChanged(); };
   const modes = el("div", {class: "choices", role: "radiogroup", "aria-label": "ツールの権限"}, Object.entries(MODE_LABEL).map(([value, label]) =>
     el("label", {}, el("input", {type: "radio", name: "mode", value, checked: s.mode === value || undefined,
       onchange: () => { s.mode = value; if (value === "full" && !confirm("フルアクセスでは、確認なしでファイルを書き換え、コマンドを実行します（危険なコマンドは確認します）。よろしいですか？")) { s.mode = "ask"; } settingsChanged(); }}), label)));
@@ -1379,7 +1548,7 @@ function toolPanel() {
   const path = el("input", {placeholder: "フォルダーの絶対パス", "aria-label": "フォルダーのパス", class: "wide"});
   return el("details", {class: "tools", open: (state.toolsOpen ?? s.mode !== "off") || undefined, ontoggle: (e) => { state.toolsOpen = e.target.open; }},
     el("summary", {}, "ツールと権限　", el("span", {class: "tag " + (s.mode === "full" ? "bad" : s.mode === "off" ? "" : "warn")}, MODE_LABEL[s.mode])),
-    modes, el("p", {class: "muted small"}, MODE_HELP[s.mode]),
+    modes, el("p", {class: "muted small"}, MODE_HELP[s.mode]), budgetPanel(s),
     el("label", {}, "作業フォルダー ", folderSelect), "　", web,
     s.allow?.length ? el("p", {class: "small"}, "この会話で以後も許可：", s.allow.map(c => chat_tools_label(c)).join("、"), "　",
       el("button", {type: "button", onclick: () => { s.allow = []; settingsChanged(); }}, "取り消す")) : null,
@@ -1438,6 +1607,9 @@ views.chat = async () => {
   const count = select("生成数", [1, 2, 3, 4, 5].map(n => [n, n === 1 ? "1 回生成" : n + " 案を比較"]), s.count);
   count.onchange = () => { s.count = Number(count.value); };
   async function send() {
+    if (pendingLimit()) {
+      document.querySelector(".budget-question")?.scrollIntoView({block:"center"}); return;
+    }
     if (run) { stopRun(); while (run) await new Promise(r => setTimeout(r, 200)); }
     if (!chat.draft.trim() && !attachments.has(chat)) { input.focus(); return; }
     generate(s.count);
@@ -1452,11 +1624,12 @@ views.chat = async () => {
     el("p", {class: "muted"}, [s.mode === "off" ? "ツールなし" : MODE_LABEL[s.mode], n_ctx ? kilo(n_ctx) : null,
       folder ? "フォルダー " + folder.name : "ファイル操作なし", s.mode !== "off" && s.web ? "検索語と URL は外部へ" : "外部への送信なし",
       chat.temporary ? "一時会話" : "ローカル保存"].filter(Boolean).join("　·　")),
+    el("p", {class:"small muted"}, availability(s, attachments.get(chat)).join("　·　")),
     el("div", {class: "chat"},
       el("aside", {class: "card conversations"}, el("h2", {}, "会話"),
         chats.length ? chats.map(c => el("button", {type: "button", class: "conversation" + (c.id === chat.id ? " active" : ""),
           "aria-current": c.id === chat.id ? "true" : null, onclick: () => openChat(opened(c))},
-          c.title || c.turns[0]?.prompt.slice(0, 24) || "会話")) : el("p", {class: "muted small"}, "保存した会話はありません"),
+          (c.turns.at(-1)?.answers.some(a=>a.status==="limit") ? "【続行確認待ち】" : "") + (c.title || c.turns[0]?.prompt.slice(0, 24) || "会話"))) : el("p", {class: "muted small"}, "保存した会話はありません"),
         el("p", {class: "muted small"}, "保存先　ホームフォルダー内 clients.sqlite3（平文）"),
         !run && chat.turns.length ? action("この会話を削除", null, async () => {
           if (!confirm("会話を削除しますか？（下書きも消えます。反映済みのファイルは変わりません）")) return;
@@ -1471,12 +1644,12 @@ views.chat = async () => {
           el("div", {id: "chat-status"}, ...statusLine()),
           attachImage(chat,input), input,
           el("div", {class: "toolbar composer-bar"}, count,
-            chatUsage ? el("span", {class: "muted small"}, `履歴の使用量 ${Math.round(100 * chatUsage.used / chatUsage.limit)}%`) : null,
+
             el("span", {class: "muted small"}, "Ctrl + Enter で送信"),
             el("span", {class: "spacer"}),
-            last && !run && last.answers.length ? el("button", {type: "button", onclick: () => generate(s.count, true)}, "同じ質問で再生成") : null,
-            el("button", {type: "button", class: "primary", id: "chat-send", onclick: send}, run ? "残りを中止して送信" : "送信 ↑")),
-          genPanel(), toolPanel())))];
+            last && !run && !pendingLimit() && last.answers.length ? el("button", {type: "button", onclick: () => generate(s.count, true)}, "同じ質問で再生成") : null,
+            el("button", {type: "button", class: "primary", id: "chat-send", onclick: send}, pendingLimit() ? "続行確認へ" : run ? "残りを中止して送信" : "送信 ↑")),
+          genPanel(), el("fieldset", {id:"chat-tools", disabled:!!run}, toolPanel()))))];
 };
 // Register the tabs in the order of the design: workspace first, then the system screens.
 start();

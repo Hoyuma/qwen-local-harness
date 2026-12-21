@@ -115,12 +115,14 @@ def reply_message(choice, allowed):
         calls.append({"id": str(call.get("id") or "call_" + uuid.uuid4().hex[:12]), "type": "function",
                       "function": {"name": str(function.get("name", "")), "arguments": arguments}})
     problems = []
+    if len(calls) > 1:
+        problems.append("multiple tool calls")
     for call in calls:
         if call["function"]["name"] not in allowed:
             problems.append("unknown tool " + call["function"]["name"])
         elif TOOL_MARKUP.search(call["function"]["arguments"]):
             problems.append("misparsed arguments")
-    if not calls and isinstance(content, str) and TOOL_CALL_TEXT.search(content):
+    if isinstance(content, str) and TOOL_CALL_TEXT.search(content):
         problems.append("a tool call written as text")
     out = {"role": "assistant", "content": content if isinstance(content, str) else None}
     if calls:
@@ -888,7 +890,9 @@ class Service:
             choice = result["choices"][0]
             if tools is not None:
                 message, problems = reply_message(choice, names)
-                status = "completed"
+                if not message.get("tool_calls") and not (message["content"] or "").strip():
+                    problems.append("empty answer")
+                status = "invalid_reply" if problems else "completed"
                 return response(
                     status,
                     elapsed=round(time.monotonic() - started, 2),
