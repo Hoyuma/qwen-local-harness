@@ -108,7 +108,7 @@ def pitch(note):
 
 
 def inspect(root):
-    from .notation import marks
+    from .notation import marks, repetition_evidence
 
     bars = []
     parts = root.findall("part")
@@ -211,6 +211,10 @@ def inspect(root):
             )
             if not events:
                 issues.append("音符・休符の欠落")
+            hints, problems = repetition_evidence(measure)
+            issues.extend(problems)
+            if hints or problems:
+                complex_bar = True
             rest = measure.findtext(".//multiple-rest")
             rest_count = int(rest) if rest and re.fullmatch(r"[2-9]|[1-9][0-9]", rest) else 1
             if rest is not None and (rest_count == 1 or len(events) != 1 or events[0]["pitch"] != "rest"):
@@ -240,6 +244,7 @@ def inspect(root):
                     "divisions": str(div),
                     "events": events,
                     "marks": marks(measure),
+                    **({"repeat_evidence": hints} if hints else {}),
                     "expected": str(expected),
                     "end": str(end),
                     "issues": issues,

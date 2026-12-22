@@ -38,5 +38,5 @@ def window(bars, indices, ctx):
                 continue
             b = bars[i]
             if b.get("marks") or b.get("rest_count", 1) > 1:
-                take(i, {k: b.get(k) for k in ("measure_index", "part", "marks", "rest_count")})
+                take(i, {k: b.get(k) for k in ("measure_index", "part", "marks", "rest_count", "repeat_evidence") if k in b})
     return json.dumps([chosen[i] for i in sorted(chosen)], ensure_ascii=False, separators=(",", ":"))
