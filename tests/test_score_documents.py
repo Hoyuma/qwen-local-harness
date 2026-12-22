@@ -119,6 +119,34 @@ class DocumentTests(unittest.TestCase):
         with self.assertRaises(music.Problem):
             assembly.append_score(music.parse(fragment([1])), music.parse(fragment([2], "P2")), True)
 
+    def test_reject_empty_and_truncated_books_and_corrupt_side_entries(self):
+        for suffix in ("omr", "mxl"):
+            with self.subTest(suffix=suffix):
+                path = self.home / ("private." + suffix)
+                def read():
+                    if suffix == "omr":
+                        return assembly.read_book(path, [], 2)
+                    return music.read_score(path)
+                with zipfile.ZipFile(path, "w"):
+                    pass
+                self.assertEqual(path.stat().st_size, 22)
+                with self.assertRaisesRegex(music.Problem, "ZIP"):
+                    read()
+                with zipfile.ZipFile(path, "w") as z:
+                    if suffix == "omr":
+                        z.writestr("book.xml", BOOK)
+                    else:
+                        z.writestr("META-INF/container.xml", '<container><rootfile full-path="x.xml"/></container>')
+                        z.writestr("x.xml", fragment([1]))
+                    z.writestr("private.bin", b"test-bits")
+                raw = path.read_bytes()
+                for damaged in (raw[:-10], raw.replace(b"test-bits", b"tyst-bits")):
+                    path.write_bytes(damaged)
+                    with self.assertRaisesRegex(music.Problem, "ZIP") as error:
+                        read()
+                    self.assertNotIn("private", str(error.exception))
+                    self.assertEqual(path.read_bytes(), damaged)
+
     def test_equal_totals_do_not_imply_page_alignment(self):
         root = music.parse(fragment([1, 2]))
         self.assertTrue(batches.aligned_pages(root, [{"page": 1}, {"page": 2}], 2))
