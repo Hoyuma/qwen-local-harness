@@ -180,6 +180,23 @@ class ClefReturn(unittest.TestCase):
             self.assertFalse(plan(pending=[{"index": 2}]))
             self.assertFalse(plan(best="r1"))
 
+    def test_rendered_candidate_includes_native_and_every_verified_crop(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name).resolve()
+            job = pipeline.Pipeline(None, folder, {"choices": {}}, lambda **_: None, threading.Event(), None)
+            dest = folder/"r1"
+            dest.mkdir()
+            for i, image in self.images.items():
+                image.save(dest/f"bar{i}.png")
+            (dest/"score.musicxml").write_bytes(ET.tostring(self.root))
+            (dest/"score.mscz").write_bytes(b"synthetic")
+            stamp = job.clef_candidate_id("r1", self.images)
+            for file in dest.iterdir():
+                raw = file.read_bytes()
+                file.write_bytes(raw+b"x")
+                self.assertNotEqual(stamp, job.clef_candidate_id("r1", self.images))
+                file.write_bytes(raw)
+
     def test_comparison_tracks_every_original_and_redrawn_crop(self):
         with tempfile.TemporaryDirectory() as name:
             folder = Path(name).resolve()

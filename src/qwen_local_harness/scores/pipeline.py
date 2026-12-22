@@ -394,7 +394,10 @@ class Pipeline:
                     ),
                     "音符補完後に拍数が一致しません",
                 )
-                candidate = self.validated_render(root, set(changes))
+                if returns:
+                    candidate, reviews, stamp = self.validated_render(root, set(changes), clef_review=True)
+                else:
+                    candidate = self.validated_render(root, set(changes))
                 rendered = proof.native(self.folder / candidate)
                 recovery.verify(prior, rendered, changes)
                 labels = {}
@@ -445,7 +448,10 @@ class Pipeline:
                             {"index": i, "structure": True, "reason": "、".join(updated[i]["issues"])}
                         )
                 require(labels)
-                self.accept(candidate, min(labels), {"recovered": labels}, False, remaining())
+                if returns:
+                    require(stamp == self.clef_candidate_id(candidate, returns), "照合後の候補が変わりました")
+                self.accept(candidate, min(labels), {"recovered": labels}, False, remaining(),
+                            reviews=reviews if returns else None)
                 checked = [n for n in self.s["checked"] if n - 1 not in changes]
                 self.update(checked=checked, unchecked=len(bars) - len(checked), pending=[])
                 return updated
@@ -724,12 +730,24 @@ class Pipeline:
             holds=self.s["holds"] + [{"index": i, "reason": reason, "proposal": p}],
         )
 
-    def validated_render(self, new, index):
+    def clef_candidate_id(self, revision, indices):
+        folder = self.folder / revision
+        files = ['score.musicxml', 'score.mscz'] + [f'bar{i}.png' for i in sorted(indices)]
+        digests = []
+        for name in files:
+            self.check()
+            with adapters.safe(folder / name).open("rb") as stream:
+                digests.append(hashlib.file_digest(stream, "sha256").digest())
+        return tuple(digests)
+
+    def validated_render(self, new, index, *, clef_review=False):
         before = score(self.folder / self.s["best"])
         bars = music.inspect(new)
         if techniques.present(before) or any(b.get("playing") for b in bars):
             techniques.guard(music.inspect(before), bars)
         candidate, coords = self.draw(new)
+        if clef_review:
+            stamp = self.clef_candidate_id(candidate, index)
         if (self.folder / self.s["best"] / "layout.ok").exists():
             require((self.folder / candidate / "layout.ok").exists(), "再描画で原譜の段割りが変わりました")
         actual = score(self.folder / candidate)
@@ -738,7 +756,7 @@ class Pipeline:
             "対象外の変更または小節対応の不一致",
         )
         targets = index if isinstance(index, set) else {index}
-        expression.guard(self.folder, self.s, self.check, candidate, targets)
+        reviews = expression.guard(self.folder, self.s, self.check, candidate, targets, clef_review=clef_review)
         if any(b.get("playing") for b in bars):
             changes = techniques.readback(self.folder / candidate, bars, self.choices, self.check)
             known = {h["index"]: h["reason"] for h in self.s["holds"] if h.get("technical")}
@@ -753,7 +771,7 @@ class Pipeline:
         for j, (before, after) in enumerate(zip(old_features, new_features)):
             if j not in targets and before[1] is not None:
                 require(after[1] == before[1], "対象外の記号が変化しました")
-        return candidate
+        return (candidate, reviews, stamp) if clef_review else candidate
 
     def protected_duration(self, i):
         """This edit-history check applies to pitch and accidental offers too."""
@@ -888,13 +906,31 @@ class Pipeline:
         ]
         self.accept(candidate, i, p, manual, holds)
 
-    def accept(self, candidate, i, p, manual, holds):
+    def accept(self, candidate, i, p, manual, holds, *, reviews=None):
         self.check()
+        prior_holds = self.s["holds"]
+        if reviews is not None:
+            require(not manual and p.get("recovered") and not self.s["history"])
+
+            def with_review(items, warnings):
+                merged = list(items)
+                seen = {(h["index"], h["reason"]) for h in items if h.get("expression")}
+                for item in warnings:
+                    key = item["index"], item["reason"]
+                    if key not in seen:
+                        merged.append(item)
+                        seen.add(key)
+                return merged
+
+            # Save both sets in the same revision update. A later mapping
+            # read can fail, and undo must restore a protected source too.
+            prior_holds = with_review(prior_holds, reviews[0])
+            holds = with_review(holds, reviews[1])
         rev = self.s["best"]
         history = self.s["history"] + [
             {
                 "rev": rev,
-                "holds": self.s["holds"],
+                "holds": prior_holds,
                 "index": i,
                 "proposal": p,
                 "manual": manual,

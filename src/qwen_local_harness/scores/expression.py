@@ -298,7 +298,7 @@ def collect(offset, sheet, boxes, page, destination):
         return
 
 
-def holds(folder, state, check, *, observations=None):
+def holds(folder, state, check, *, observations=None, strict_context=False):
     from . import pipeline, proof, recovery, staff_context
 
     if not (state.get("mapped") and state.get("page") and (folder.parent/"segments").is_dir()):
@@ -316,6 +316,7 @@ def holds(folder, state, check, *, observations=None):
                 pending.append(dict(index=i, reason=reason, expression=True, deferred=True))
         except (OSError, ValueError, IndexError, ArithmeticError, TypeError, KeyError, ET.ParseError):
             check()
+            require(not strict_context, "段頭と移調を照合できません")
     try:
         rows = {}
         for _ in recovery.pages(folder, state, check, expression_rows=rows):
@@ -343,16 +344,33 @@ def holds(folder, state, check, *, observations=None):
     return pending
 
 
-def guard(folder, state, check, candidate, targets):
+def guard(folder, state, check, candidate, targets, *, clef_review=False):
     """A saved offer may predate the audit. Check both versions before use."""
     registered = [h for h in state["holds"] if h.get("expression")]
     before, after = {}, {}
-    original = holds(folder, state, check, observations=before)
-    require(not any(h["index"] in targets for h in registered + original),
+    original = holds(folder, state, check, observations=before, strict_context=clef_review)
+    # Only the first, independently re-rendered clef-return draft can
+    # coexist with a pending part label. Never clear a registered hold.
+    from . import staff_context
+    if clef_review:
+        require(state.get("initial") == state["best"] and not state.get("notes_audited")
+                and not state.get("history") and not state.get("previous_review")
+                and not state.get("checked") and not state.get("pending")
+                and state.get("operation") not in ("resume", "recheck")
+                and not any(h.get("scope") == "score" for h in state["holds"]))
+    def independent(item):
+        return clef_review and item["reason"] == staff_context.PART
+    require(not any(h["index"] in targets for h in registered)
+            and not any(h["index"] in targets and not independent(h) for h in original),
             "原譜の記号と再描画を確認してください")
-    revised = holds(folder, dict(state, best=candidate), check, observations=after)
+    revised = holds(folder, dict(state, best=candidate), check, observations=after, strict_context=clef_review)
     require(all(items <= after.get(i, set()) for i, items in before.items()),
             "再描画後に原譜の記号を再照合できません")
     known = {(h["index"], h["reason"]) for h in original}
-    require(all(h["index"] not in targets and (h["index"], h["reason"]) in known for h in revised),
+    if clef_review:
+        require({h["index"] for h in revised if independent(h)}
+                == {h["index"] for h in original if independent(h)}, "移調の確認範囲が変わりました")
+    require(all((h["index"] not in targets or independent(h))
+                and (h["index"], h["reason"]) in known for h in revised),
             "再描画後の記号と原譜が一致しません")
+    return original, revised
