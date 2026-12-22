@@ -207,14 +207,35 @@ def load(path):
         return im.convert("L")
 
 
-def prepare_image(image):
+def ruled_page(coords, page):
+    # A thin staff need not be strengthened if black verticals are already
+    # continuous. Count only systems with detected interior boundaries.
+    systems = {}
+    for item in coords:
+        if item["page"] != page:
+            continue
+        left, top, right, bottom = item["box"]
+        if bottom - top < 12 * 16 or right - left < (bottom - top) / 3:
+            return 0
+        systems.setdefault(top, []).append((left, right))
+    if not all(len(row) >= 2 and all(a[1] == b[0] for a, b in itertools.pairwise(row))
+               for row in systems.values()):
+        return 0
+    return len(systems)
+
+
+def prepare_image(image, systems=0):
     """Thicken fine rules only. Dilating an already bold staff can merge symbols and barlines."""
     im = ImageOps.autocontrast(image)
     if im.width >= 2200:
         rows = im.resize((1, im.height), Image.Resampling.BOX).tobytes()
         widths = [len(g) for g in compare.groups(i for i, v in enumerate(rows) if v < 145)]
         if len(widths) >= 5 and statistics.median(widths) <= 2:
-            im = im.filter(ImageFilter.MinFilter(3))
+            # Short final staves can fall below the normal width threshold.
+            # Keep the original fallback if a weaker pass sees other rules.
+            bands = compare.groups(i for i, v in enumerate(rows) if v < 210)
+            if len(bands) != 5 * systems:
+                im = im.filter(ImageFilter.MinFilter(3))
     return im
 
 
@@ -271,7 +292,8 @@ def recognize(folder, pages, choices, check):
         if isinstance(pages[i], dict):
             for top, bottom in pages[i].get("blank_bands", []):
                 image.paste(255, (0, top, image.width, bottom))
-        images.append(prepare_image(image))
+        systems = pages[i].get("ruled_systems", 0) if isinstance(pages[i], dict) else 0
+        images.append(prepare_image(image, systems))
     source = folder / ("book.png" if len(images) == 1 else "book.tif")
     if len(images) == 1:
         images[0].save(source)

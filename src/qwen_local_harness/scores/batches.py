@@ -56,6 +56,9 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update, cache
     paths = [folder / f"p{i}.png" for i in range(len(pages))]
     update(stage="五線と小節線を検出")
     coords = compare.map_pages((adapters.load(p) for p in paths), folder / "source", check)
+    if kind == "pdf":
+        pages = [dict(row, ruled_systems=adapters.ruled_page(coords, i))
+                 for i, row in enumerate(pages, 1)]
     update(stage="Audiveris で認識")
     export_only = False
     try:

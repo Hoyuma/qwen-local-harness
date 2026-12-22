@@ -36,6 +36,35 @@ _LABEL = re.compile(
 )
 
 
+def isolated_count(text, line, matches, content):
+    # A PDF text run can contain a page number, every notehead on a page
+    # and one repeat count, in drawing order. Accept only known glyphs
+    # and distant digits. Qualifiers, adjacent numbers and words veto it.
+    if len(matches) != 1 or not matches[0].group().startswith("×"):
+        return False
+    m = matches[0]
+    tail = line.group()[m.end():]
+    prefix = line.group()[:m.start()]
+    if tail.strip() or "\ue0a4" not in prefix or re.search(r"[^0-9\s\ue044\ue050\ue0a4]", prefix):
+        return False
+    x, y, u, v = text.get_charbox(line.start()+m.start())
+    right = text.get_charbox(line.start()+m.end()-1)[2]
+    gap = 5 * max(u-x, v-y)
+    # PDF extraction order and line breaks do not imply visual distance.
+    # A suffix or extra digit may be stored as a separate text run.
+    if len(content) > 4096:
+        return False
+    for j, char in enumerate(content):
+        if line.start()+m.start() <= j < line.start()+m.end():
+            continue
+        if char.isspace() or char in "\ue044\ue050\ue0a4":
+            continue
+        a, b, c, d = text.get_charbox(j)
+        if not (a < c and b < d and (c < x-gap or a > right+gap or d < y-gap or b > v+gap)):
+            return False
+    return True
+
+
 def printed_labels(page, image, height, scale, row=None):
     if page.get_rotation() or tuple(page.get_bbox()[:2]) != (0, 0):
         return []
@@ -53,7 +82,7 @@ def printed_labels(page, image, height, scale, row=None):
             if not matches:
                 continue
             # A suffix like "more times" changes the meaning of a count.
-            if _LABEL.sub("", line.group()).strip():
+            if _LABEL.sub("", line.group()).strip() and not isolated_count(text, line, matches, content):
                 return [["uncertain", 0, 0, 0]]
             spans.extend((m.group(), line.start()+m.start(), line.start()+m.end()) for m in matches)
         if row is not None and len(spans) <= 128:
