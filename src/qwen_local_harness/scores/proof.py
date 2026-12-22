@@ -328,6 +328,8 @@ class Proof:
             raise reader.Incomplete(reason)
         if any(h["index"] == i and h.get("technical") for h in self.s["holds"]):
             raise reader.Incomplete("MuseScoreの奏法と原譜の照合を確認してください")
+        if any(h["index"] == i and h.get("expression") for h in self.s["holds"]):
+            raise reader.Incomplete("原譜の記号と再描画を確認してください")
         source = self.views.source(i)
         small = crop(self.p.source, i)
         if i and self.tails.get(i):

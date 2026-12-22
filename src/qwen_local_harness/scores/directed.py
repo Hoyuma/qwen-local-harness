@@ -435,6 +435,9 @@ class Directed(proof.Proof):
         messages = {}
         for i in self.span:
             self.p.check()
+            if any(h.get("expression") and h["index"] == i for h in self.s["holds"]):
+                messages[i] = "原譜の記号と再描画を確認してください"
+                continue
             try:
                 self.examine(i, bars[i])
             except (reader.Incomplete, music.Problem) as exc:
@@ -543,7 +546,7 @@ def deferred(p, indices):
 
 
 def approve(p):
-    from . import techniques
+    from . import expression, techniques
     from .pipeline import score
 
     report = p.s.get("focus")
@@ -562,8 +565,9 @@ def approve(p):
     techniques.guard(prior, bars)
     if any(b.get("playing") for b in bars):
         require(not techniques.holds(after, bars, p.choices, p.check), "奏法を再照合してください")
-        require(digest(before) == report["original"] and digest(after) == report["candidate"],
-                "照合中に版が変わりました")
+    expression.guard(p.folder, p.s, p.check, report["rev"], changed)
+    require(digest(before) == report["original"] and digest(after) == report["candidate"],
+            "照合中に版が変わりました")
     for row in report["changes"]:
         i = row["index"]
         if not row["marks"]:

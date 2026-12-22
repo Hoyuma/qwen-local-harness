@@ -15,6 +15,7 @@ from . import (
     compare,
     detail,
     directed,
+    expression,
     geometry,
     grace,
     layout,
@@ -451,6 +452,19 @@ class Pipeline:
         checked = [n for n in self.s.get("checked", []) if n not in blocked]
         self.update(holds=holds, checked=checked, unchecked=len(bars)-len(checked))
 
+    def recheck_expressions(self):
+        holds = list(self.s["holds"])
+        known = {(h["index"], h["reason"]) for h in holds if h.get("expression")}
+        for item in expression.holds(self.folder, self.s, self.check):
+            key = item["index"], item["reason"]
+            if key not in known:
+                holds.append(item)
+                known.add(key)
+        blocked = {h["index"] + 1 for h in holds if h.get("expression")}
+        if blocked:
+            checked = [n for n in self.s.get("checked", []) if n not in blocked]
+            self.update(holds=holds, checked=checked, unchecked=self.s["measures"]-len(checked))
+
     def audit(self, bars, *, resumed=False):
         if any(h.get("division_repair") for h in self.s.get("holds", ())):
             self.update(holds=self.clear_offers(), reason="音価単位を換算した候補です。自動変更を停止しました")
@@ -460,6 +474,7 @@ class Pipeline:
         if not self.s.get("notes_audited"):
             bars = self.recover(bars, new_import=not resumed)
             self.update(notes_audited=True)
+        self.recheck_expressions()
         fresh = not resumed and not any(self.s.get(key) for key in (
             "calls", "survey_rev", "pending", "checked", "history", "holds", "rejected", "previous_review"
         )) and self.s.get("operation") not in ("resume", "recheck")
@@ -514,7 +529,7 @@ class Pipeline:
         remaining = set(range(len(bars))) - {n - 1 for n in evaluated}
         # A structural contradiction needs a human check, not a model call.
         blocked = {i for i in remaining if techniques.hold(bars[i])}
-        blocked.update(h["index"] for h in self.s["holds"] if h.get("technical"))
+        blocked.update(h["index"] for h in self.s["holds"] if h.get("technical") or h.get("expression"))
         remaining.difference_update(blocked)
         priorities = {index: n for n, index in enumerate(order)}
         groups = [
@@ -602,6 +617,8 @@ class Pipeline:
         # A model suggestion for an old revision must never be replayed on a changed bar.
         for i, p in list(proposals.items())[: limit("CANDIDATES", len(proposals))]:
             self.check()
+            if i in blocked:
+                continue
             if i in advisory and assisted:
                 self.offer(i, p)
                 continue
@@ -691,6 +708,7 @@ class Pipeline:
             "対象外の変更または小節対応の不一致",
         )
         targets = index if isinstance(index, set) else {index}
+        expression.guard(self.folder, self.s, self.check, candidate, targets)
         if any(b.get("playing") for b in bars):
             changes = techniques.readback(self.folder / candidate, bars, self.choices, self.check)
             known = {h["index"]: h["reason"] for h in self.s["holds"] if h.get("technical")}
@@ -740,6 +758,8 @@ class Pipeline:
 
     def change(self, i, p, manual, *, advisory=None):
         rev = self.s["best"]
+        require(not any(h.get("expression") and h["index"] == i for h in self.s["holds"]),
+                "原譜の記号と再描画を確認してください")
         require(p["revision"] == rev, "古い版の提案です")
         timing = p["action"] == "set_duration"
         require(not timing or (manual and advisory is not None), "音価は再照合後に個別に採用してください")
@@ -824,6 +844,8 @@ class Pipeline:
         ]
         affected = p.get("directed") or p.get("recovered") or ([] if i is None else [i])
         changed = {int(index) + 1 for index in affected}
+        require(not any(h.get("expression") and h["index"] + 1 in changed for h in self.s["holds"]),
+                "原譜の記号と再描画を確認してください")
         checked = [n for n in self.s.get("checked", []) if n not in changed]
         # Never expose a previous edition's suggestion as an actionable item.
         holds = self.clear_offers(remaining=holds)
@@ -841,6 +863,8 @@ class Pipeline:
 
     def work(self, operation, item=None):
         self.check()
+        if operation in ("focus", "focus_accept", "apply"):
+            self.recheck_expressions()
         if operation in ("focus", "focus_accept", "apply", "recheck"):
             require(not any(h.get("division_repair") for h in self.s.get("holds", ())),
                     "換算後の音価を原譜と確認し、換算の保留をすべて解消してください")
@@ -891,6 +915,7 @@ class Pipeline:
             self.recheck_techniques(bars)
             bars = self.recover(bars)
             self.update(notes_audited=True)
+            self.recheck_expressions()
             proof.Proof(self, cfg).run(bars)
         elif operation == "resume":
             self.audit(music.inspect(score(self.folder / self.s["best"])), resumed=True)

@@ -82,6 +82,45 @@ def isolated_count(text, line, matches, content, nearby=None):
         for m in matches if count_label(m.group()))
 
 
+# SMuFL marks with unambiguous roles only. Never retain page text.
+_SIGNS = {
+    "\ue4a0": "accent", "\ue4a1": "accent", "\ue4a2": "staccato", "\ue4a3": "staccato",
+    "\ue4a4": "tenuto", "\ue4a5": "tenuto", "\ue4c0": "fermata", "\ue4c1": "fermata",
+    "\ue566": "trill-mark", "\ue610": "down-bow", "\ue612": "up-bow", "\ue614": "harmonic",
+    "\ue520": "p", "\ue522": "f", "\ue52b": "pp", "\ue52c": "mp", "\ue52d": "mf", "\ue52f": "ff",
+}
+_EXPRESSION = re.compile(
+    r"(?<!\S)(?:[" + "".join(_SIGNS) + r"]|dolce|cantabile|arco|pizz\.|con sord\.|senza sord\."
+    r"|\ueca5 ?= ?([2-9][0-9]|[12][0-9]{2}|300))(?=\s|$)"
+)
+
+
+def expression_spans(text, content):
+    matches = list(_EXPRESSION.finditer(content))
+    if not 1 <= len(matches) <= 128:
+        return []
+    nearby = neighbours(text, content)
+    if nearby is None:
+        return []
+    spans = []
+    for match in matches:
+        value = match.group()
+        if match[1]:
+            value = "quarter=" + match[1]
+        else:
+            value = _SIGNS.get(value, value)
+        # An adjacent word, dotted tempo unit, extra digit or second
+        # dynamic can change the meaning, including across PDF text runs.
+        x, y, u, v = text.get_charbox(match.start())
+        right = text.get_charbox(match.end()-1)[2]
+        gap = 0 if match.group() in _SIGNS and value not in ("p", "pp", "mp", "mf", "f", "ff") else max(v-y, u-x)
+        if any((j < match.start() or j >= match.end()) and x-gap < c and a < right+gap
+               and y < d and b < v for j,(a,b,c,d) in nearby.items()):
+            continue
+        spans.append((value, match.start(), match.end()))
+    return spans
+
+
 def printed_labels(page, image, height, scale, row=None):
     if page.get_rotation() or tuple(page.get_bbox()[:2]) != (0, 0):
         return []
@@ -114,6 +153,17 @@ def printed_labels(page, image, height, scale, row=None):
                          for m in matches)
         if row is not None and len(spans) <= 128:
             row["navigation_read"] = True
+        if not spans and row is not None:
+            # Do not alter the navigation checks or remove any other
+            # objects from the working page before their visibility test.
+            try:
+                marks = expression_spans(text, content)
+                if marks:
+                    visible = visible_labels(page, image, height, scale, text, content, marks, signs=True)
+                    if visible and visible[0][0] != "uncertain":
+                        row["expressions"] = visible
+            except (ValueError, IndexError, TypeError, AttributeError, OverflowError, RuntimeError):
+                pass
         if not spans or len(spans) > 128:
             return []
         return visible_labels(page, image, height, scale, text, content, spans, row)
@@ -121,7 +171,7 @@ def printed_labels(page, image, height, scale, row=None):
         text.close()
 
 
-def visible_labels(page, image, height, scale, text, content, spans, row=None):
+def visible_labels(page, image, height, scale, text, content, spans, row=None, *, signs=False):
     # Remove the candidate PDF objects in this ephemeral decoder only. A
     # hidden text layer over staff lines must not be treated as visible ink.
     import ctypes
@@ -161,6 +211,10 @@ def visible_labels(page, image, height, scale, text, content, spans, row=None):
                 diff = ImageChops.subtract(other.crop(box).convert("L"), image.crop(box).convert("L"))
                 if sum(diff.histogram()[80:]) < max(2, diff.width*diff.height//25):
                     return uncertain
+            if signs:
+                result.append([value, boxes[0][0], min(z[1] for z in boxes),
+                               boxes[-1][2], max(z[3] for z in boxes)])
+                continue
             result.append([value, boxes[0][0], min(z[1] for z in boxes), boxes[-1][2]])
             # Audiveris can read the 8 in "8 times" as an open ottava.
             # Only mask this glyph in the OMR copy if the independent render
