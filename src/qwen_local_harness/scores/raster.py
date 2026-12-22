@@ -185,10 +185,16 @@ def printed_labels(page, image, height, scale, row=None):
     text = page.get_textpage()
     try:
         count = text.count_chars()
+        if row is not None:
+            row["image_only"] = count == 0
         if not 1 <= count <= 24000:
             return []
         content = text.get_text_range(0, count)
         if len(content) != count:
+            return []
+        if not content.strip():
+            if row is not None:
+                row["image_only"] = True
             return []
         if row is not None:
             label = part_label(page, image, height, scale, text, content)
