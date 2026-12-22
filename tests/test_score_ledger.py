@@ -77,6 +77,55 @@ class Ledger(unittest.TestCase):
             dict(e, duration="2") for e in self.bar["events"][:2]
         ]), half, [(40, "half", False), half[1]]))
 
+    def test_wide_treble_requires_staff_position_and_an_isolated_loop(self):
+        for case in ("standard", "bass", "close", "block", "line", "extra"):
+            with self.subTest(case=case):
+                im = Image.new("L", (460, 192), 255)
+                im.paste(self.left, (30 if case == "close" else 80, 0))
+                pen = ImageDraw.Draw(im)
+                pen.line((13, 14, 27, 154), 0, 4)
+                pen.ellipse((0, 72, 52, 120), outline=0, width=4)
+                if case != "line":
+                    pen.ellipse((11, 93, 41, 111), fill=0)
+                if case == "block":
+                    pen.rectangle((0, 14, 52, 154), fill=0)
+                if case == "extra":
+                    pen.ellipse((72, 75, 80, 102), fill=0)
+                bar = dict(self.bar, clef="F4") if case == "bass" else self.bar
+                got = compare.feature(im, bar)
+                if case == "standard":
+                    self.assertEqual(got, compare.feature(self.left, bar))
+                else:
+                    self.assertIsNone(got)
+
+    def test_joined_note_or_flat_cannot_be_hidden_by_treble(self):
+        for extra in ("note", "note_gap", "flat", "flat_short"):
+            im = Image.new("L", (460, 192), 255)
+            im.paste(self.left, (80, 0))
+            pen = ImageDraw.Draw(im)
+            for y in range(64, 129, 16):
+                pen.line((0, y, 79, y), 0, 2)
+            pen.line((12, 14, 22, 154), 0, 4)
+            pen.ellipse((0, 72, 32 if extra.startswith("note") else 44, 120), outline=0, width=4)
+            pen.ellipse((5, 93, 27, 111), fill=0)
+            if extra.startswith("note"):
+                pen.ellipse((33, 104, 53, 120), fill=0)
+                pen.line((52, 112, 52, 59), 0, 2)
+                if extra == "note_gap":
+                    pen.line((51, 88, 53, 88), 255, 1)
+            else:
+                pen.line((45, 75 if extra == "flat_short" else 72, 45, 104), 0, 2)
+                pen.ellipse((45, 91, 53, 103), outline=0, width=2)
+            self.assertIsNone(compare.feature(im, self.bar))
+
+    def test_focused_comparison_preserves_the_staff_and_both_heights(self):
+        for i in range(4):
+            for src in (self.left, self.right):
+                region = compare.focused_head(src, 4, i)
+                self.assertEqual(region.height, 192)
+                self.assertEqual(compare.glyph(region, 1), [compare.glyph(src, 4)[i]])
+        self.assertIsNone(compare.focused_head(self.left, 5, 3))
+
     def test_flat_near_left_edge_cannot_be_ignored(self):
         im = self.left.crop((20, 0, 360, 192))
         draw = ImageDraw.Draw(im)
