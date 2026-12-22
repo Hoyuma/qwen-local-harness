@@ -12,6 +12,7 @@ from xml.etree import ElementTree as ET
 from . import (
     adapters,
     batches,
+    clef_return,
     compare,
     detail,
     directed,
@@ -359,8 +360,9 @@ class Pipeline:
                 except (proof.Budget, reader.Incomplete):
                     return False
 
+            returns = {}
             changes, gaps = recovery.plan(self.folder, self.s, root, self.check, self.update, confirm, self.readings,
-                                          new_import=new_import)
+                                          new_import=new_import, returns=returns)
             prior = proof.native(self.folder / rev)
             native_bars = prior.findall("./Score/Staff/Measure")
             require(len(native_bars) == len(bars), "MSCZ の小節対応を確認できません")
@@ -371,6 +373,10 @@ class Pipeline:
                     gaps[i] = f"書き出しで音抜けの疑い　MusicXML {xml} ／ MSCZ {count} 音"
             tried = self.s.get("tried", 0)
             if changes and tried < limit("CANDIDATES", float("inf")):
+                if returns:
+                    require(set(returns) == set(changes))
+                    prior_holds = copy.deepcopy(self.s["holds"])
+                    revision_id = self.comparison_id(min(returns), None, also=returns)
                 self.update(
                     stage="音符を補完して再描画", tried=tried + 1, target=[i + 1 for i in sorted(changes)]
                 )
@@ -391,13 +397,31 @@ class Pipeline:
                 candidate = self.validated_render(root, set(changes))
                 rendered = proof.native(self.folder / candidate)
                 recovery.verify(prior, rendered, changes)
+                labels = {}
+                if returns:
+                    native_after = rendered.findall("./Score/Staff/Measure")
+                    for i in sorted(returns):
+                        labels[i] = clef_return.verify(
+                            native_after[i], updated[i], bars[i], crop(self.source, i),
+                            crop(self.folder / candidate, i), returns[i],
+                        )
+                    self.verify_original()
+                    if (self.s["best"] != rev or self.s.get("history") or self.s.get("checked")
+                            or prior_holds != self.s["holds"] or self.s.get("previous_review")
+                            or revision_id != self.comparison_id(min(returns), None, also=returns)):
+                        self.update(target=[], reason="拍子の照合中に対象版または保留内容が変わりました")
+                        return bars
                 holds = [
                     h
                     for h in holds
                     if h.get("deferred") or h["index"] not in changes or not h.get("structure")
                 ]
-                labels = {}
                 for i in sorted(changes):
+                    if i in returns:
+                        gaps.pop(i, None)
+                        holds.append({"index": i, "deferred": True,
+                                      "reason": "音部記号と拍子の切替候補です。原譜の音高・拍数・移調を確認してください"})
+                        continue
                     added = recovery.additions(bars[i], updated[i])
                     if changes[i].find("note/grace") is not None:
                         grace.verify(native_bars[i], rendered.findall("./Score/Staff/Measure")[i],
@@ -661,11 +685,15 @@ class Pipeline:
             label = f"Qwen 画像校正　現行版で比較成立 {len(bars) - remaining} 区間"
         self.update(pending=[], unchecked=remaining, reason=reason, vision=label, target=[])
 
-    def comparison_id(self, i, proposal):
+    def comparison_id(self, i, proposal, *, also=()):
         """Bind one local suggestion to both crops, its edition and exact event."""
         root = self.folder / self.s["best"]
         values = [self.s["fingerprint"], i, proposal]
         required = [self.source / f"bar{i}.png", root / f"bar{i}.png", root / "score.musicxml"]
+        for j in sorted(also):
+            if j != i:
+                values.append(j)
+                required.extend([self.source / f"bar{j}.png", root / f"bar{j}.png"])
         optional = [root / "intervals.musicxml"]
         if i and self.s.get("kind") == "pdf":
             optional.extend((self.folder / "mapping.json", self.source / "map.json"))
@@ -749,12 +777,16 @@ class Pipeline:
         return holds
 
     def verify_offer(self, i, p, advisory):
-        from . import signature
         require(not self.protected_duration(i), "手修正または保留のある小節です")
         require(any(h.get("index") == i and h.get("proposal") == p and h.get("advisory") == advisory
                     for h in self.s["holds"]), "候補は取り下げられています")
         require(p["revision"] == self.s["best"] and advisory == self.comparison_id(i, p),
                 "候補または比較対象が変わっています")
+        self.verify_original()
+
+    def verify_original(self):
+        from . import signature
+
         for path in (self.folder.parent / "original", self.folder / "input"):
             with adapters.safe(path).open("rb") as saved:
                 value = hashlib.file_digest(saved, lambda: signature(self.s["kind"], self.s["pages"]))

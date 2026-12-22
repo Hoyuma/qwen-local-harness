@@ -535,7 +535,7 @@ def replacements(measures, bars, offset, rows, crop, *, new_import=False, held=(
     return result
 
 
-def plan(folder, state, root, check, update=None, confirm=None, cache=None, *, new_import=False):
+def plan(folder, state, root, check, update=None, confirm=None, cache=None, *, new_import=False, returns=None):
     measures = root.findall("part/measure")
     bars = music.inspect(root)
     require(len(root.findall("part")) == 1 and len(measures) == state["measures"])
@@ -594,6 +594,19 @@ def plan(folder, state, root, check, update=None, confirm=None, cache=None, *, n
             ):
                 check()
                 gaps.setdefault(offset, "別解像度の照合を完了できません")
+
+        if (returns is not None and fresh and not changes and offset+len(rows) == len(bars)
+                and not omitted and not state.get("rejected") and not state.get("pending")
+                and not state.get("calls") and not state.get("survey_rev") and not state.get("focus")
+                and not (state.get("layout") or {}).get("rests")):
+            from . import clef_return
+
+            try:
+                proposed, evidence = clef_return.plan(measures, bars, rows, boxes, crop, state["holds"])
+                changes.update(proposed)
+                returns.update(evidence)
+            except (ValueError, TypeError, KeyError, ArithmeticError, IndexError):
+                pass
 
     for i, m in enumerate(measures):
         if m.find("note/rest[@measure='yes']") is not None and m.find("note/pitch") is not None:
