@@ -140,7 +140,8 @@ def plain_note(note):
         return False
     names = [child.tag for child in value]
     return (len(names) == len(set(names)) and set(names) in ({"step", "octave"}, {"step", "alter", "octave"})
-            and not any(child.attrib or len(child) for child in note if child.tag != "pitch")
+            and not any(len(child) or child.attrib.keys() - ({"default-x", "default-y"} if child.tag == "stem" else set())
+                        for child in note if child.tag != "pitch")
             and not value.attrib and not any(child.attrib or len(child) for child in value))
 
 
@@ -159,6 +160,7 @@ def inspect(root):
             pos = end = last = Q()
             events, issues = [], []
             styled = bool(active_styles)
+            opening_clef = None
             complex_bar = any(
                 n.tag
                 in {
@@ -226,6 +228,8 @@ def inspect(root):
                 if item.tag == "forward":
                     pos += length
                 else:
+                    if opening_clef is None:
+                        opening_clef = clef
                     if item.find("chord") is None:
                         last, pos = pos, pos + length
                     end = max(end, last + length)
@@ -303,12 +307,14 @@ def inspect(root):
                     "number": measure.get("number"),
                     "rest_count": rest_count,
                     "meter": meter,
-                    "clef": clef,
+                    # A final courtesy clef belongs to the next notes.
+                    "clef": opening_clef if opening_clef is not None else clef,
                     "key": key,
                     "transpose": transpose,
                     "divisions": str(div),
                     "events": events,
                     "marks": marks(measure),
+                    **({"alternate_staff": True} if staves != 1 or special_staff or octave_clef else {}),
                     **({"protected_pitch": True} if protected_pitch else {}),
                     **({"repeat_evidence": hints} if hints else {}),
                     "expected": str(expected),
