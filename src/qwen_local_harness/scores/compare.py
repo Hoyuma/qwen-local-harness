@@ -248,13 +248,51 @@ def solid_edge(crop, box):
     return crop.crop((x, top, end, bottom)).getextrema()[1] < 145
 
 
+def narrow_sharp(crop, boxes, heads, fragments):
+    """Recover two uprights whose crossbars lie on neighbouring staff rules.
+
+    Check the unmasked diagonal ink on BOTH rules. Two isolated strokes
+    straddling a pair of horizontal staff lines are not a sharp.
+    """
+    sharp = [i for i, (_, _, marked) in enumerate(heads) if marked]
+    if len(sharp) != 1 or len(boxes) != len(heads) or len(heads) < 3:
+        return boxes
+    i = sharp[0]
+    center = heads[i][0]
+    if not (72 <= center <= 120 and center % 16 == 8):
+        return boxes
+    if len(fragments) != 2:
+        return boxes
+    (x, top, a, bottom), (b, high, end, low) = fragments
+    if (min(a-x, end-b) < 4 or not 2 <= b-a <= 5 or not 3 <= boxes[i][0]-end <= 10
+            or x < 4
+            or (i and boxes[i-1][2] >= x-3) or not 12 <= end-x <= 16
+            or not all(16 <= h <= 23 for h in (center-top, center-high, bottom-center, low-center))):
+        return boxes
+
+    def ink(start, stop, y):
+        return sum(crop.getpixel((u, y)) < 145 for u in range(start, stop))
+
+    # A sharp rises to the right. Require ink outside the blanked bands
+    # and through the gap between strokes, in opposite diagonal corners.
+    for y in (center-8, center+8):
+        if (ink(x, a, y+3) < 4 or ink(b, end, y-3) < 4
+                or ink(x, a, y-3) > 2 or ink(b, end, y+3) > 2
+                or any(ink(x-3, x-1, row) or ink(end+1, end+3, row) for row in (y-2, y+2))
+                or ink(a, b, y-2) + ink(a, b, y+2) < b-a):
+            return boxes
+    return boxes[:i] + fragments + boxes[i:]
+
+
 def feature(crop, bar):
     if not crop or not bar["events"] or bar["complex"]:
         return None
     crop = first_staff(crop, bar)
     heads = glyph(crop, len(bar["events"]))
     if heads and pitch_check(bar):
-        boxes = [box for box in symbols(crop, edges=True) if not solid_edge(crop, box)]
+        ink = list(symbols(crop, edges=True, min_width=3))
+        boxes = [box for box in ink if box[2]-box[0] >= 6 and not solid_edge(crop, box)]
+        fragments = [b for b in ink if b[2]-b[0] < 6 and b[0] > 0 and b[2] < crop.width]
         if len(boxes) > len(heads):
             x, top, end, bottom = boxes[0]
             if bar.get("clef") == "G2" and wide_treble(crop, boxes):
@@ -271,6 +309,14 @@ def feature(crop, bar):
                 boxes.pop(0)
         # Removing staff lines can split a sharp into two narrow uprights.
         # Account for those immediately before the matching head only.
+        # A split sharp at the wrong height must not turn into an
+        # apparently unchanged neighbour of an octave correction.
+        if fragments:
+            anchors = [(box[0], y) for (y, _, sharp), box in zip(heads, head_boxes(crop)) if sharp]
+            for _, top, end, low in fragments:
+                if low-top >= 25 and not any(0 < x-end <= 24 and abs((top+low)/2-y) <= 5 for x, y in anchors):
+                    return None
+        boxes = narrow_sharp(crop, boxes, heads, fragments)
         offset = 0
         for j, (center, _, sharp) in enumerate(heads):
             if not sharp:

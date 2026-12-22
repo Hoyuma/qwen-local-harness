@@ -382,6 +382,8 @@ class Proof:
                     raise reader.Incomplete("音高候補を採用後に再照合してください")
                 self.p.change(i, proposal, False)
                 if self.s["best"] == rev:
+                    if any(h.get("proposal") == proposal and h.get("advisory") for h in self.s["holds"]):
+                        raise reader.Incomplete("音高候補を採用後に再照合してください")
                     raise reader.Incomplete("修正候補を再描画で確認できません")
                 from .pipeline import score
                 bars = music.inspect(score(self.p.folder / self.s["best"]))

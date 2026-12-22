@@ -88,6 +88,42 @@ class Rhythm(unittest.TestCase):
                 self.assertIsNone(rhythm.delta(bar, left, left))
                 self.assertIsNone(rhythm.delta(bar, right, left))
 
+    def test_independent_rest_shapes_required_on_both_sides(self):
+        service = Mock()
+        service.sources.config.return_value = ({"host": "127.0.0.1"}, None)
+        with patch.object(review.runtime, "props", return_value={"vision": True, "n_ctx": 65536}):
+            for before, after, expected, other in (("1", "2", "block", "zigzag"), ("2", "1", "zigzag", "block")):
+                root, left, right = pair("rest", before, after)
+                bars = music.inspect(root)
+                for a, b in ((expected, "unknown"), ("other", other), (other, expected),
+                             (expected, expected), (expected, other)):
+                    raw = '{"source":"' + a + '","render":"' + b + '"}'
+                    service.generate.return_value = response("completed", choices=[{"message": {"content": raw}}])
+                    got, why = review.infer(service, [(1, left, right)], bars, "r0", lambda: None)
+                    if (a, b) == (expected, other):
+                        self.assertFalse(why)
+                        self.assertEqual(len(got), 1)
+                        self.assertEqual((got[0][0], got[0][1]["event_id"], got[0][1]["after"]), (1, "n2", after))
+                    else:
+                        self.assertFalse(got)
+                        self.assertTrue(why)
+        self.assertEqual(service.generate.call_count, 10)
+
+    def test_rests_at_edges_with_missing_ink_and_other_notes(self):
+        for pos, before, after in ((0, "2", "1"), (3, "2", "1"), (0, "1", "2"), (2, "1", "2")):
+            def notes(length):
+                line = [("A4", "1"), ("D5", "1"), ("B4", "1")][:4-int(after)]
+                line.insert(pos, ("rest", length))
+                return line
+            root, right = fixture(notes(before))
+            _, left = fixture(notes(after))
+            bar = music.inspect(root)[1]
+            delta = rhythm.delta(bar, left, right)
+            self.assertEqual(delta[:4], (pos, before, after, "rest"))
+            a, b = delta[4]
+            left.paste(255, (a, 55, b, 144))
+            self.assertIsNone(rhythm.delta(bar, left, right))
+
     def test_reject_wrong_pitch_measure_voice_ink_and_style(self):
         for child in ("<voice>2</voice>", "<tie type='start'/>", "<staff>2</staff>",
                       "<lyric/>", "<dot/>", "<notations/>", "<time-modification/>"):
