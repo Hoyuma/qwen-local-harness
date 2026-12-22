@@ -4,9 +4,9 @@ import unittest
 from unittest.mock import Mock, patch
 from xml.etree import ElementTree as ET
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageDraw, ImageFont
 
-from qwen_local_harness.scores import printed, raster
+from qwen_local_harness.scores import counts, printed, raster
 
 
 def score():
@@ -24,6 +24,99 @@ class Printed(unittest.TestCase):
         self.im = Image.new("L", (200, 192), 255)
         for y in (88, 104):
             ImageDraw.Draw(self.im).ellipse((177, y-3, 183, y+3), 0)
+
+    @staticmethod
+    def scanned(label, font=None, end=445):
+        im = Image.new("L", (620, 192), 255)
+        pen = ImageDraw.Draw(im)
+        font = font or ImageFont.load_default(size=32)
+        pen.text((end-int(font.getlength(label)), 49), label, font=font, fill=0, anchor="ls")
+        pen.line((438, 64, 438, 128), fill=0, width=2)
+        pen.line((447, 64, 447, 128), fill=0, width=2)
+        for y in (88, 104):
+            pen.ellipse((425, y-3, 431, y+3), 0)
+        return im
+
+    def test_scanned_words_are_bound_to_the_page_dots_and_existing_repeat(self):
+        box = [0, 0, 448, 192]
+        coords = [dict(page=i//2+1, box=box if i%2 == 0 else [448, 0, 680, 192]) for i in range(4)]
+        for text, total in (("5 times", 5), ("24 volte", 24)):
+            with self.subTest(text=text):
+                im = self.scanned(text, end=464)
+                before = im.tobytes()
+                (label, area), = counts.scan_page(im, [box], lambda: None)
+                self.assertEqual(label[0], f"×{total}")
+                self.assertGreater(area[2], 448)
+                self.assertLess(area[3], 64)
+                self.assertEqual(im.tobytes(), before)
+                labels = printed.page_labels([dict(page=5, scanned_counts=[label])], [4, 5])
+                self.assertEqual(printed.placement(coords, labels[0]), 2)
+                for existing in (None, "4", "absent"):
+                    root = score()
+                    bar = root.find("part")[2]
+                    ET.SubElement(bar, "print", {"new-page": "yes"})
+                    if existing != "absent":
+                        repeat = ET.SubElement(ET.SubElement(bar, "barline"), "repeat", direction="backward")
+                        if existing:
+                            repeat.set("times", existing)
+                    holds = printed.recover(root, coords, labels, lambda _: im.crop(box))
+                    self.assertEqual([i for i, _ in holds], [2])
+                    if existing == "absent":
+                        self.assertIsNone(root.find(".//repeat"))
+                    else:
+                        self.assertEqual(repeat.get("times"), existing or str(total))
+
+    def test_extra_words_unclear_characters_and_incomplete_rules_are_not_totals(self):
+        def check(im):
+            self.assertFalse(counts.scan_page(im, [[0, 0, 448, 192]], lambda: None))
+
+        for text in ("8 more times", "8 times + 2", "8 times?", "+8 times", "8 tempi",
+                     "08 times", "1 times", "S times", "8O times", "l2 volte", "8s times"):
+            with self.subTest(text=text):
+                check(self.scanned(text))
+        for patch_area in ((421, 80, 432, 94), (436, 64, 440, 129), (446, 64, 448, 129)):
+            im = self.scanned("8 times")
+            im.paste(255, patch_area)
+            check(im)
+        im = self.scanned("8 times")
+        im.paste(0, (170, 30, 193, 48))
+        check(im)
+        im = self.scanned("8 times")
+        im.paste(0, (465, 30, 480, 48))
+        check(im)
+
+    def test_ordinals_and_similar_english_words_do_not_set_counts(self):
+        for face in (None, "arial.ttf", "times.ttf", "calibri.ttf", "meiryo.ttc"):
+            try:
+                font = ImageFont.truetype(face, 32) if face else ImageFont.load_default(size=32)
+            except OSError:
+                continue
+            for text in ("8 volta", "8 tunes", "8 volts", "8 miles", "8 tones", "8 timed", "8 timer",
+                         "8 voIte", "8 v0lte"):
+                with self.subTest(face=face, text=text):
+                    im = self.scanned(text, font)
+                    self.assertFalse(counts.scan_page(im, [[0, 0, 448, 192]], lambda: None))
+
+    def test_japanese_total_requires_both_prefix_and_counter(self):
+        try:
+            font = ImageFont.truetype("meiryo.ttc", 32)
+        except OSError:
+            self.skipTest("No local Japanese reference font")
+        for text in ("合計6回", "あと6回", "合計6回目", "合計6", "追加6回"):
+            with self.subTest(text=text):
+                matches = counts.scan_page(self.scanned(text, font), [[0, 0, 448, 192]], lambda: None)
+                self.assertEqual([label[0] for label, _ in matches], ["×6"] if text == "合計6回" else [])
+
+    def test_japanese_competing_glyphs_must_not_change_the_count(self):
+        for face in ("meiryo.ttc", "YuGothR.ttc", "msgothic.ttc", "msmincho.ttc"):
+            try:
+                font = ImageFont.truetype(face, 32)
+            except OSError:
+                continue
+            for text in ("余計8回", "合計8口", "合計8図", "合計8団", "合計8目", "合計8日", "合計8田"):
+                with self.subTest(face=face, text=text):
+                    im = self.scanned(text, font)
+                    self.assertFalse(counts.scan_page(im, [[0, 0, 448, 192]], lambda: None))
 
     def test_vertical_alignment_reuses_coordinates_only_on_the_correct_page(self):
         root = score()
