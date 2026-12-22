@@ -269,9 +269,27 @@ def feature(crop, bar):
                         boxes.pop(0)
             if len(boxes) > len(heads) and time_digits(crop, boxes[0]):
                 boxes.pop(0)
-        # Count all unexplained components, even flats too narrow to be heads.
-        # A detected sharp is handled separately by evidence().
-        if len(boxes) != len(heads) and not any(sharp for _, _, sharp in heads):
+        # Removing staff lines can split a sharp into two narrow uprights.
+        # Account for those immediately before the matching head only.
+        offset = 0
+        for j, (center, _, sharp) in enumerate(heads):
+            if not sharp:
+                continue
+            if j + offset + 1 >= len(boxes):
+                return None
+            x, top, end, bottom = boxes[j + offset]
+            offset += 1
+            if end - x <= 8:
+                u, v, r, s = boxes[j + offset]
+                if (j + offset + 1 < len(boxes) and r - u <= 8 and 0 <= u - end <= 5
+                        and abs(top-v) <= 5 and abs(bottom-s) <= 5):
+                    end = r
+                    offset += 1
+            gap = boxes[j + offset][0] - end
+            if not (0 <= gap <= 14 and 6 <= end-x <= 20
+                    and 10 <= center-top <= 26 and 10 <= bottom-center <= 26):
+                return None
+        if len(boxes) != len(heads) + offset:
             return None
     return heads
 
@@ -294,9 +312,20 @@ def uncertainty(bar, source, drawn):
 
 def octave_delta(bar, source, drawn):
     """One octave, one event, with independent anchors and known written clef."""
+    return _staff_change(bar, source, drawn, octave_only=True)
+
+
+def advisory_delta(bar, source, drawn):
+    """One within-octave displacement or isolated sharp. Never an automatic edit."""
+    return _staff_change(bar, source, drawn, octave_only=False)
+
+
+def _staff_change(bar, source, drawn, *, octave_only):
     if (not pitch_check(bar) or bar.get("clef") not in ("G2", "F4") or bar.get("transpose")
             or bar.get("issues") or bar.get("key") != "0" or bar.get("marks")
             or not source or not drawn or not 2 <= len(source) == len(drawn) == len(bar["events"])):
+        return
+    if bar.get("protected_pitch") or (not octave_only and len(source) < 3):
         return
     change = None
     for n, (a, b, event) in enumerate(zip(source, drawn, bar["events"])):
@@ -304,20 +333,33 @@ def octave_delta(bar, source, drawn):
         if event["duration"] != "1":
             return
         shape = "filled"
-        if (a[1:] != (shape, False) or b[1:] != a[1:] or event["accidental"]
+        if (a[1] != shape or b[1:] != (shape, False) or event["accidental"] or event.get("staff", "1") != "1"
                 or event["alter"] != "0" or event.get("links") or event.get("chord")):
+            return
+        if any(y % 8 or not 16 <= y <= 176 for y in (a[0], b[0])):
             return
         octave, step = divmod((34 if bar["clef"] == "G2" else 22) - (b[0] - 96) // 8, 7)
         name = "CDEFGAB"[step]
         if name + str(octave) != event["pitch"]:
             return
         if a != b:
-            if change or abs(a[0] - b[0]) != 56:
+            if change:
                 return
-            target = octave + (b[0] - a[0]) // 56
+            steps = (b[0] - a[0]) // 8
+            if a[2]:
+                if (octave_only or steps or
+                        sum(e["pitch"][0] == name for e in bar["events"]) != 1):
+                    return
+                change = n, "set_alter", "0", "1", "同じ高さの符頭の左にシャープの縦線と横線を検出"
+                continue
+            if not (abs(steps) == 7 if octave_only else 1 <= abs(steps) < 7):
+                return
+            target, new_step = divmod(octave * 7 + step + steps, 7)
             if not 0 <= target <= 8:
                 return
-            change = n, "set_pitch", event["pitch"], name + str(target), "符頭が五線上で七段階ずれ、他の音と音価が一致"
+            target_pitch = "CDEFGAB"[new_step] + str(target)
+            change = (n, "set_pitch", event["pitch"], target_pitch,
+                      f"符頭が五線上で{abs(steps)}段階ずれ、他の音と音価が一致")
     return change
 
 
@@ -334,6 +376,10 @@ def evidence(bar, source, drawn):
             continue
         if (
             original[2]
+            and not bar.get("protected_pitch")
+            and not bar.get("marks") and not bar.get("complex") and not bar.get("issues")
+            and len(source) == len(drawn) == len(bar["events"])
+            and all(a == b for j, (a, b) in enumerate(zip(source, drawn)) if j != index)
             and not printed[2]
             and original[1] == printed[1]
             and not event["accidental"]

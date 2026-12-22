@@ -1,6 +1,8 @@
 """Synthetic 16px staves. Never depend on private scores or a model."""
+import json
 import tempfile
 import unittest
+from threading import Event
 from xml.etree import ElementTree as ET
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -76,6 +78,245 @@ class Ledger(unittest.TestCase):
         self.assertIsNone(compare.octave_delta(dict(self.bar, events=[
             dict(e, duration="2") for e in self.bar["events"][:2]
         ]), half, [(40, "half", False), half[1]]))
+
+    def test_pitch_suggestion_requires_matching_clef_neighbours_and_one_displacement(self):
+        b = compare.feature(self.right, self.bar)
+        for y, pitch in [(32, "C6"), (48, "A5"), (72, "E5"), (88, "C5")]:
+            a = [(y, "filled", False)] + b[1:]
+            self.assertEqual(compare.advisory_delta(self.bar, a, b)[:4], (0, "set_pitch", "B5", pitch))
+            self.assertFalse(list(compare.evidence(self.bar, a, b)))
+        for bad in [None, b, b[:2], [(96, "filled", False)] + b[1:], [(72, "filled", True)] + b[1:],
+                    [(72, "filled", False), (72, "filled", False)] + b[2:]]:
+            self.assertIsNone(compare.advisory_delta(self.bar, bad, b))
+        for attrs in [dict(clef="F4"), dict(key="1"), dict(transpose=2), dict(marks=["tempo:quarter=99"]),
+                      dict(issues=["不明"]), dict(complex=True)]:
+            self.assertIsNone(compare.advisory_delta(dict(self.bar, **attrs), a, b))
+        sharp = [(40, "filled", True)] + b[1:]
+        self.assertEqual(compare.advisory_delta(self.bar, sharp, b)[:4], (0, "set_alter", "0", "1"))
+        dup = dict(self.bar, events=self.bar["events"][:3] + [dict(self.bar["events"][3], pitch="B4")])
+        self.assertIsNone(compare.advisory_delta(dup, sharp, b))
+        # A geometric sharp is not sufficient for an assisted proposal.
+        for decision in ("unknown", "flat", "none", "natural", "sharp"):
+            ask = Mock(return_value={"source": decision})
+            args = ask, (0, self.right, self.right), self.bar, "r0", sharp, b, compare.advisory_delta(self.bar, sharp, b)
+            if decision == "sharp":
+                self.assertEqual(review.confirmed_delta(*args)["after"], "1")
+            else:
+                with self.assertRaises(review.reader.Incomplete):
+                    review.confirmed_delta(*args)
+
+    def test_no_model_pitch_for_normal_obscured_or_multiple_changes(self):
+        service = Mock()
+        service.sources.config.return_value = ({"host": "127.0.0.1"}, None)
+        with patch.object(review.runtime, "props", return_value={"vision": True, "n_ctx": 65536}):
+            for action, before, after in (("set_pitch", "B5", "A5"), ("set_alter", "0", "1")):
+                p = review.propose(self.bar, "r0", self.bar["events"][0], action, before, after, "モデル")
+                service.generate.return_value = response("completed", choices=[{"message": {"content": json.dumps(p)}}])
+                for im in (self.right, Image.new("L", self.right.size, 255), crop([72, 72, 128, 112])):
+                    got, reason = review.infer(service, [(0, im, self.right)], [self.bar], "r0", lambda: None)
+                    self.assertFalse(got)
+                    self.assertTrue(reason)
+
+    def test_no_staff_pitch_change_with_tuning_hidden_or_unmodelled_marks(self):
+        a, b = [compare.feature(im, self.bar) for im in (crop([72, 80, 128, 112]), self.right)]
+        p = review.propose(self.bar, "r0", self.bar["events"][0], "set_pitch", "B5", "E5", "画像")
+        for extra in [
+            '<notations><technical><string>1</string><fret>19</fret></technical></notations>',
+            '<notations><articulations><staccato/></articulations></notations>',
+            '<notations><fermata/></notations>', '<notations><other-notation/></notations>',
+            '<instrument id="P1-I1"/>', '<staff>2</staff>', '<lyric><text>la</text></lyric>',
+            '<notehead>x</notehead>', 'hidden', 'tuning',
+        ]:
+            with self.subTest(extra=extra):
+                root = ET.fromstring(ET.tostring(self.root))
+                note = root.find(".//note")
+                if extra == "hidden":
+                    note.set("print-object", "no")
+                elif extra == "tuning":
+                    root.find(".//attributes").append(ET.fromstring(
+                        "<staff-details><staff-tuning line='1'><tuning-step>E</tuning-step>"
+                        "<tuning-octave>4</tuning-octave></staff-tuning></staff-details>"))
+                    root.find("part").append(ET.fromstring(ET.tostring(self.root.find(".//measure"))))
+                else:
+                    note.append(ET.fromstring(extra))
+                bars = music.inspect(root)
+                for bar in bars:
+                    self.assertTrue(bar.get("protected_pitch"))
+                    self.assertIsNone(compare.advisory_delta(bar, a, b))
+                    self.assertIsNone(compare.octave_delta(bar, compare.feature(self.left, self.bar), b))
+                with self.assertRaises(music.Problem):
+                    music.apply(root, bars, 0, p, unmarked=True)
+
+    def test_custom_barlines_clefs_and_measure_styles_suppress_pitch_evidence(self):
+        a = compare.feature(crop([72, 80, 128, 112]), self.bar)
+        b = compare.feature(self.right, self.bar)
+        sharp = [(40, "filled", True)] + b[1:]
+        for tag in ("fermata", "coda", "segno", "clef", "measure-repeat", "slash", "beat-repeat"):
+            with self.subTest(tag=tag):
+                root = ET.fromstring(ET.tostring(self.root))
+                attrs = root.find(".//attributes")
+                if tag in ("fermata", "coda", "segno"):
+                    ET.SubElement(ET.SubElement(root.find(".//measure"), "barline"), tag)
+                elif tag == "clef":
+                    attrs.append(ET.fromstring("<clef><sign>TAB</sign><line>5</line></clef>"))
+                else:
+                    ET.SubElement(ET.SubElement(attrs, "measure-style"), tag, type="start").text = "1"
+                    root.find("part").append(ET.fromstring(ET.tostring(self.root.find(".//measure"))))
+                for bar in music.inspect(root):
+                    self.assertTrue(bar.get("protected_pitch"))
+                    self.assertIsNone(compare.advisory_delta(bar, a, b))
+                    self.assertFalse(list(compare.evidence(bar, sharp, b)))
+
+    def test_disputed_sharp_never_falls_back_to_a_geometric_edit(self):
+        from qwen_local_harness.scores import pipeline
+        b = compare.feature(self.right, self.bar)
+        sharp = [(40, "filled", True)] + b[1:]
+        for style in ("measure-repeat", "slash", "beat-repeat", "plain", "single", "single-resume"):
+            with self.subTest(style=style), tempfile.TemporaryDirectory() as d:
+                root = ET.fromstring(ET.tostring(self.root))
+                if style.startswith("single"):
+                    m = root.find(".//measure")
+                    for note in m.findall("note")[1:]:
+                        m.remove(note)
+                    m.find("attributes/time/beats").text = "1"
+                elif style != "plain":
+                    attrs = root.find(".//attributes")
+                    ET.SubElement(ET.SubElement(attrs, "measure-style"), style, type="start").text = "1"
+                bar, = music.inspect(root)
+                n = len(bar["events"])
+                state = dict(choices={}, best="r0", calls=0, holds=[], checked=[], rejected=[], notes_audited=True)
+                error = "臨時記号の種類と計測が一致しません"
+                if style == "single-resume":
+                    old = review.propose(bar, "r0", bar["events"][0], "set_alter", "0", "1", "旧候補")
+                    state.update(survey_rev="r0", pending=[[0, old]], operation="resume")
+                    error = "モデル未接続"
+                job = pipeline.Pipeline(Mock(), Path(d), state, state.update, Event(), None)
+                with (patch.object(job, "features", return_value=[(sharp[:n], b[:n])]),
+                      patch.object(review, "infer", return_value=([], error)),
+                      patch.object(pipeline, "crop", return_value=self.right),
+                      patch.object(pipeline, "score", return_value=root),
+                      patch.object(job, "change") as change):
+                    job.audit([bar])
+                    change.assert_not_called()
+                    self.assertEqual(state["best"], "r0")
+                    self.assertFalse(state["pending"])
+                    self.assertFalse(any(h.get("proposal") for h in state["holds"]))
+
+    def test_isolated_sharp_does_not_hide_another_accidental(self):
+        im = self.right.copy()
+        pen = ImageDraw.Draw(im)
+        for x in (95, 103):
+            pen.line((x, 61, x, 99), 0, 2)
+        for y in (73, 85):
+            pen.line((91, y+2, 107, y-2), 0, 3)
+        a, b = compare.feature(im, self.bar), compare.feature(self.right, self.bar)
+        self.assertEqual(compare.advisory_delta(self.bar, a, b)[:4], (1, "set_alter", "0", "1"))
+        pen.line((172, 107, 172, 136), 0, 2)
+        pen.ellipse((172, 122, 180, 136), outline=0, width=2)
+        self.assertIsNone(compare.feature(im, self.bar))
+        split = self.right.copy()
+        pen = ImageDraw.Draw(split)
+        for x in (96, 105):
+            pen.line((x, 61, x, 99), 0, 2)
+        pen.rectangle((93, 79, 109, 81), fill=0)
+        for x in (93, 103):
+            pen.rectangle((x, 74, x+6, 76), fill=0)
+        self.assertEqual(len(list(compare.symbols(split))), 6)
+        self.assertEqual(compare.feature(split, self.bar), a)
+
+    def test_full_survey_holds_pitch_and_rejects_other_findings(self):
+        from qwen_local_harness.scores import pipeline, proof, reader
+        near = crop([72, 80, 128, 112])
+        for finding, correction, direction, offered in [
+            ("pitch", "n1=E5", "lower", True), ("uncertain", "", "lower", True),
+            ("pitch", "n1=G5", "lower", False), ("rhythm", "", "lower", False),
+            ("notes", "", "lower", False), ("match", "", "higher", False),
+        ]:
+            p = Mock(source=Path("source"), folder=Path("render"))
+            reviewer = Mock(p=p, s={"best": "r0", "holds": []}, cfg={})
+            reviewer.heading.return_value = []
+            reviewer.ask.side_effect = [{"finding": finding, "missing": [], "correction": correction},
+                                        {"source": direction}]
+            with (patch.object(pipeline, "crop", side_effect=[near, self.right]),
+                  patch("qwen_local_harness.scores.directed.linked", return_value=False),
+                  patch.object(reader, "survey", return_value=()), self.assertRaises(reader.Incomplete)):
+                proof.Proof.measure(reviewer, 0, [self.bar])
+            p.change.assert_not_called()
+            self.assertEqual(p.offer.called, offered)
+            if offered:
+                self.assertEqual(p.offer.call_args.args[1]["after"], "E5")
+
+    def test_offer_needs_explicit_accept_bound_sources_rerender_and_readback(self):
+        from qwen_local_harness.scores import pipeline, proof, signature
+        near = crop([72, 80, 128, 112])
+        service = Mock()
+        service.sources.config.return_value = ({"host": "127.0.0.1"}, None)
+        service.generate.return_value = response("completed", choices=[{"message": {"content": '{"source":"lower"}'}}])
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d).resolve() / "1"
+            for name in ("r0", "r1", "source"):
+                (folder / name).mkdir(parents=True)
+            near.save(folder / "source/bar0.png")
+            self.right.save(folder / "r0/bar0.png")
+            (folder / "r0/score.musicxml").write_bytes(ET.tostring(self.root))
+            digest = signature("png", "")
+            raw = (folder / "source/bar0.png").read_bytes()
+            digest.update(raw)
+            for file in (folder / "input", folder.parent / "original"):
+                file.write_bytes(raw)
+            state = dict(choices={}, best="r0", calls=0, holds=[], checked=[], notes_audited=True,
+                         kind="png", pages="", fingerprint=digest.hexdigest(), measures=1, history=[], rejected=[])
+            job = pipeline.Pipeline(service, folder, state, state.update, Event(), None)
+            with patch.object(review.runtime, "props", return_value={"vision": True, "n_ctx": 65536}):
+                job.audit([self.bar])
+            item, = [h for h in state["holds"] if h.get("advisory")]
+            p = item["proposal"]
+            self.assertEqual((p["before"], p["after"], p["revision"]), ("B5", "E5", "r0"))
+            explicit = music.apply(self.root, [self.bar], 0, p)
+            self.assertEqual(explicit.findtext(".//accidental"), "natural")
+            self.assertEqual((state["history"], state["best"], state["unchecked"]), ([], "r0", 1))
+            for file in (folder / "input", folder.parent / "original", folder / "source/bar0.png",
+                         folder / "r0/bar0.png", folder / "r0/score.musicxml"):
+                saved = file.read_bytes()
+                file.write_bytes(saved + b" ")
+                with self.assertRaises(music.Problem):
+                    job.work("apply", item)
+                file.write_bytes(saved)
+            for change in (dict(after="A5"), dict(revision="r1"), dict(event_id="n2")):
+                with self.assertRaises(music.Problem):
+                    job.work("apply", dict(item, proposal=dict(p, **change)))
+            def render(new, i):
+                (folder / "r1/score.musicxml").write_bytes(ET.tostring(new))
+                return "r1"
+            def native(directory):
+                pitches = [83 if directory.name == "r0" else heard, 74, 64, 67]
+                notes = "".join(f"<Note><pitch>{pitch}</pitch></Note>" for pitch in pitches)
+                return ET.fromstring(f"<museScore><Score><Staff><Measure>{notes}</Measure></Staff></Score></museScore>")
+            with patch.object(job, "validated_render", render), patch.object(proof, "native", native):
+                for heard, frame in [(77, near), (76, self.right)]:
+                    frame.save(folder / "r1/bar0.png")
+                    with self.assertRaises(music.Problem):
+                        job.work("apply", item)
+                    self.assertEqual((state["best"], state["history"]), ("r0", []))
+                near.save(folder / "r1/bar0.png")
+                for path in (folder / "input", folder.parent / "original"):
+                    def swap_during_render(new, i):
+                        path.write_bytes(b"different")
+                        return render(new, i)
+                    with patch.object(job, "validated_render", swap_during_render), self.assertRaises(music.Problem):
+                        job.work("apply", item)
+                    self.assertEqual((state["best"], state["history"]), ("r0", []))
+                    path.write_bytes(raw)
+                job.work("apply", item)
+                self.assertEqual(state["best"], "r1")
+                self.assertIsNone(pipeline.score(folder / "r1").find(".//accidental"))
+                self.assertTrue(state["history"][-1]["manual"])
+                self.assertEqual(state["unchecked"], 1)
+                job.work("undo")
+                self.assertEqual(state["best"], "r0")
+                self.assertIn(item, state["holds"])
+                job.work("apply", item)
+                self.assertEqual(state["best"], "r1")
 
     def test_wide_treble_requires_staff_position_and_an_isolated_loop(self):
         for case in ("standard", "bass", "close", "block", "line", "extra"):
@@ -278,6 +519,23 @@ class Ledger(unittest.TestCase):
                     self.assertEqual(proof.Proof.measure(reviewer, 0, [self.bar])[0]["events"][0]["pitch"], "B4")
                     self.assertEqual(reviewer.ask.call_count, 3)
 
+    def test_octave_cannot_override_another_correction_or_skip_height_confirmation(self):
+        from qwen_local_harness.scores import pipeline, proof, reader
+        for finding, correction, calls in [("pitch", "n1=G5", 1), ("pitch", "n2=E5", 1),
+                                            ("rhythm", "", 1), ("notes", "", 1),
+                                            ("match", "", 2), ("pitch", "n1=B4", 2)]:
+            p = Mock(source=Path("source"), folder=Path("render"))
+            reviewer = Mock(p=p, s={"best": "r0", "holds": []}, cfg={})
+            reviewer.heading.return_value = []
+            reviewer.ask.side_effect = [{"finding": finding, "missing": [], "correction": correction},
+                                        {"source": "same"}]
+            with (patch.object(pipeline, "crop", side_effect=[self.left, self.right]),
+                  patch("qwen_local_harness.scores.directed.linked", return_value=False),
+                  patch.object(reader, "survey", return_value=()), self.assertRaises(reader.Incomplete)):
+                proof.Proof.measure(reviewer, 0, [self.bar])
+            p.change.assert_not_called()
+            self.assertEqual(reviewer.ask.call_count, calls)
+
     def test_rejected_height_cannot_be_replayed_by_geometry_or_resume(self):
         from threading import Event
         from qwen_local_harness.scores import pipeline
@@ -305,6 +563,19 @@ class Ledger(unittest.TestCase):
                     self.assertFalse(state["pending"])
                     if changes:
                         self.assertIn("モデル", change.call_args.args[1]["evidence"])
+
+    def test_offline_resume_never_replays_an_octave_even_before_first_model_call(self):
+        from qwen_local_harness.scores import pipeline
+        state = dict(choices={}, best="r0", calls=0, holds=[], checked=[], notes_audited=True,
+                     rejected=[], operation="0123456789abcdef" * 2)
+        with tempfile.TemporaryDirectory() as d:
+            job = pipeline.Pipeline(None, Path(d), state, state.update, Event(), None)
+            with (patch.object(pipeline, "score", return_value=self.root),
+                  patch.object(pipeline, "crop", side_effect=[self.left, self.right] * 2),
+                  patch.object(job, "change") as change):
+                job.work("resume")
+                change.assert_not_called()
+                self.assertEqual((state["best"], state["unchecked"]), ("r0", 1))
 
     def test_zip_error_is_actionable_without_exposing_log(self):
         with tempfile.TemporaryDirectory() as folder:
