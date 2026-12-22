@@ -104,7 +104,7 @@ class Ledger(unittest.TestCase):
 
     def test_zip_error_is_actionable_without_exposing_log(self):
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder)
+            path = Path(folder).resolve()
             self.left.save(path / "p0.png")
             def failed(*args):
                 (path / "omr/book.log").write_bytes(b"private ReadOnlyFileSystemException ZipFileSystem.checkWritable")
