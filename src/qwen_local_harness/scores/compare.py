@@ -100,16 +100,35 @@ def isolated_box(crop, box):
     return left, top, right, bottom
 
 
-def glyph(crop, count):
-    """Only classify isolated heads. Clefs and time signatures are not note events."""
-
-    shapes = [
+def head_boxes(crop):
+    return [
         box
         for box in (isolated_box(crop, raw) for raw in symbols(crop))
         if 14 <= box[2] - box[0] <= 27
         and not (box[2] - box[0] <= 17 and 37 <= box[3] - box[1] <= 45)
         and not time_digits(crop, box)
     ]
+
+
+def focused_head(crop, count, index):
+    shapes = head_boxes(crop)
+    if len(shapes) != count or not 0 <= index < count:
+        return None
+    x, _, end, _ = shapes[index]
+    mid = (x+end)//2
+    previous = shapes[index-1][2] if index else 0
+    following = shapes[index+1][0] if index+1 < count else crop.width
+    # Use horizontal position only. Both images retain the entire staff and
+    # ledger region, so the crop does not encode the expected height.
+    a, b = max(mid-60, (previous+x)//2), min(mid+60, (following+end)//2)
+    if x-a < 6 or b-end < 6:
+        return None
+    return crop.crop((a, 0, b, crop.height))
+
+
+def glyph(crop, count):
+    """Only classify isolated heads. Clefs and time signatures are not note events."""
+    shapes = head_boxes(crop)
     if not count or len(shapes) != count:
         return None
     heads = shapes
@@ -164,6 +183,35 @@ def glyph(crop, count):
     return out
 
 
+def wide_treble(crop, boxes):
+    # A complete treble clef at a system start can span 3.3 staff spaces.
+    # Only accept the extended width at the crop edge, with isolated ink,
+    # a narrow ascender and a substantially wider loop around the G line.
+    x, top, end, bottom = boxes[0]
+    if not (len(boxes) > 1 and x <= 3 and 50 < end-x <= 56
+            and 6 <= top <= 30 and 146 <= bottom <= 170 and boxes[1][0]-end >= 16):
+        return False
+
+    def width_at(y):
+        return sum(crop.getpixel((i, y)) < 145 for i in range(x, end))
+
+    # Reject a stem or flat merged with a narrower clef.
+    for i in range(end-25, end):
+        # Two small gaps in a scan must not turn a stem into part of a clef.
+        span = 29 if i >= end-9 else 35 if i >= end-15 else 45
+        run = 0
+        for y in range(top, bottom):
+            run += crop.getpixel((i, y)) < 145
+            if y >= top+span:
+                run -= crop.getpixel((i, y-span)) < 145
+            if run >= span-2:
+                return False
+    high = [width_at(y) for y in range(30, 57)]
+    loop = [width_at(y) for y in range(99, 110)]
+    return (max(high) <= 19 and sum(n >= 3 for n in high) >= 14
+            and sum(20 <= n <= 43 for n in loop) >= 4 and 1 <= width_at(135) <= 12)
+
+
 def feature(crop, bar):
     if not crop or not bar["events"] or bar["complex"]:
         return None
@@ -172,7 +220,9 @@ def feature(crop, bar):
         boxes = list(symbols(crop, edges=True))
         if len(boxes) > len(heads):
             x, top, end, bottom = boxes[0]
-            if x <= 32 and 30 <= end - x <= 50:
+            if bar.get("clef") == "G2" and wide_treble(crop, boxes):
+                boxes.pop(0)
+            elif x <= 32 and 30 <= end - x <= 50:
                 if bar.get("clef") == "G2" and top < 55 and bottom > 135:
                     boxes.pop(0)
                 elif bar.get("clef") == "F4" and 62 <= top <= 72 and 110 <= bottom <= 126:

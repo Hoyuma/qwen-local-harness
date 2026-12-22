@@ -6,7 +6,7 @@ import unicodedata
 
 from .. import runtime, vision
 from . import music, reader
-from .compare import pair_image, feature, uncertainty, octave_delta
+from .compare import pair_image, feature, uncertainty, octave_delta, focused_head
 from .context import window, output_tokens
 from .music import require
 
@@ -33,7 +33,13 @@ def response_format(revision, indices):
     return {"type": "json_schema", "json_schema": {"name": "score_review", "strict": True, "schema": schema}}
 
 
-def height_check(pair, n):
+def height_check(pair, n, count=None):
+    if count:
+        i, left, right = pair
+        source = focused_head(left, count, n)
+        render = focused_head(right, count, n)
+        if source is not None and render is not None:
+            pair, n = (i, source, render), 0
     # No inferred pitches in the prompt. Only the caller binds the event and revision.
     ordinal = ["FIRST", "SECOND", "THIRD", "FOURTH"][n] if n < 4 else f"number {n+1}"
     prompt = (f"Examine only the {ordinal} black notehead on each of two five-line staves. "
@@ -74,7 +80,7 @@ def infer(service, pairs, bars, revision, check):
             if len(pairs) == 1:
                 try:
                     value = reader.ask(service, dict(cfg, _score_ctx=ctx), check,
-                                       *height_check((i, left, right), n))["source"]
+                                       *height_check((i, left, right), n, len(a)))["source"]
                 except reader.Incomplete as exc:
                     return [], str(exc)
                 if value != ("higher" if a[n][0] < b[n][0] else "lower"):
