@@ -16,6 +16,7 @@ from . import (
     detail,
     directed,
     geometry,
+    grace,
     layout,
     music,
     notation,
@@ -395,6 +396,12 @@ class Pipeline:
                 labels = {}
                 for i in sorted(changes):
                     added = recovery.additions(bars[i], updated[i])
+                    if changes[i].find("note/grace") is not None:
+                        grace.verify(native_bars[i], rendered.findall("./Score/Staff/Measure")[i],
+                                     bars[i], updated[i], crop(self.source, i), crop(self.folder / candidate, i))
+                        added = ["斜線付き前打音 " + updated[i]["events"][0]["pitch"]]
+                        holds.append({"index": i, "deferred": True,
+                                      "reason": "前打音を補いました。斜線・音高・拍数を原譜と確認してください"})
                     if (len(bars[i]["events"]) == 4 and len(updated[i]["events"]) == 5
                             and changes[i].find("backup") is not None and not bars[i]["complex"]
                             and changes[i].findall("note")[-1].findtext("type") == "whole"):

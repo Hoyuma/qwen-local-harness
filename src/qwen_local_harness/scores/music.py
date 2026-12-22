@@ -126,11 +126,11 @@ def pitch(note):
     return step + {"0": "", "1": "#", "-1": "b"}.get(alt, "?") + note.findtext("pitch/octave", "")
 
 
-def plain_note(note, *, rhythm=False):
+def plain_note(note, *, rhythm=False, grace=False):
     """Exclude pitch-dependent notation not represented by our event summary."""
     if (note.attrib.keys() - {"id", "default-x", "default-y", "relative-x", "relative-y"}
             or note.findtext("staff", "1") != "1" or note.findtext("stem", "up") not in ("up", "down")
-            or note.findtext("type") not in (("quarter", "half") if rhythm else ("quarter",))):
+            or note.findtext("type") not in (("eighth",) if grace else ("quarter", "half") if rhythm else ("quarter",))):
         return False
     tags = [child.tag for child in note]
     allowed = {"pitch", "duration", "voice", "type", "staff", "stem"}
@@ -151,6 +151,29 @@ def plain_note(note, *, rhythm=False):
     names = [child.tag for child in value]
     return (len(names) == len(set(names)) and set(names) in ({"step", "octave"}, {"step", "alter", "octave"})
             and not value.attrib and not any(child.attrib or len(child) for child in value))
+
+
+def grace_notes(measure):
+    """Only one optional trill over the principal, no other marks or timing directives."""
+    if measure.attrib.keys() - {"number", "width", "id"} or any(n.tag != "note" for n in measure):
+        return False
+    eighth = measure.findtext("note/type") == "eighth"
+    for i, note in enumerate(measure):
+        if note.find("notations") is not None:
+            if i != int(eighth):
+                return False
+            note = copy.deepcopy(note)
+            marks = note.find("notations")
+            trill = marks.find("ornaments/trill-mark")
+            if (trill is None or len(list(marks.iter())) != 3 or marks.attrib or marks[0].attrib
+                    or trill.attrib.keys() - {"placement"}):
+                return False
+            note.remove(marks)
+        if note.find("pitch") is None or note.find("dot") is not None:
+            return False
+        if not plain_note(note, rhythm=True, grace=eighth and i == 0):
+            return False
+    return True
 
 
 def inspect(root):
@@ -317,6 +340,13 @@ def inspect(root):
                 and all(item.tag == "print" or item.tag == "note" and plain_note(item, rhythm=True)
                         for item in measure)
             )
+            grace_check = (
+                index > 1 and not (complex_bar or special_staff or styled or pickup) and staves == 1
+                and clef == "G2" and key == "0" and 3 <= len(events) <= 5
+                and meter in ([("4", "4")], [("3", "4")])
+                and all(e["alter"] == "0" and e["voice"] == "1" for e in events)
+                and grace_notes(measure)
+            )
             bars.append(
                 {
                     "part": part.attrib["id"],
@@ -332,6 +362,7 @@ def inspect(root):
                     "events": events,
                     "marks": marks(measure),
                     **({"rhythm_check": True} if rhythm_check else {}),
+                    **({"grace_check": True} if grace_check else {}),
                     **({"alternate_staff": True} if staves != 1 or special_staff or octave_clef else {}),
                     **({"protected_pitch": True} if protected_pitch else {}),
                     **({"repeat_evidence": hints} if hints else {}),
