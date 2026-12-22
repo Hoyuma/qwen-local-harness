@@ -66,6 +66,25 @@ class DocumentTests(unittest.TestCase):
             self.assertEqual(result.getpixel((500, 39)), 0 if thickness == 2 else 255)
             self.assertEqual(image.getpixel((500, 39)), 255)
 
+    def test_preserve_rules_only_with_verified_internal_boundaries_on_each_system(self):
+        boxes = [{"page": 1, "box": [i*360, top, (i+1)*360, top+240]}
+                 for top in (10, 400) for i in range(2)]
+        self.assertEqual(adapters.ruled_page(boxes, 1), 2)
+        image = Image.new("L", (2400, 480), 250)
+        for y in range(40, 140, 20):
+            image.paste(10, (100, y, 2300, y+1))
+        clean = adapters.prepare_image(image, 1)
+        self.assertEqual((clean.getpixel((500, 39)), clean.getpixel((500, 40))), (255, 0))
+        for y in range(240, 340, 20):
+            image.paste(10, (100, y, 1030, y+1))
+        self.assertEqual(adapters.prepare_image(image, 1).getpixel((500, 239)), 0)
+        self.assertFalse(adapters.ruled_page(boxes, 2))
+        self.assertFalse(adapters.ruled_page(boxes[:-1], 1))
+        for edge, value in [(0, 361), (3, 500), (2, 390)]:
+            bad = [dict(row, box=list(row["box"])) for row in boxes]
+            bad[-1]["box"][edge] = value
+            self.assertFalse(adapters.ruled_page(bad, 1))
+
     def test_movements_sharing_a_sheet(self):
         book = self.home / "book.omr"
         with zipfile.ZipFile(book, "w") as archive:

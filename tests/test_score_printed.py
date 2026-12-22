@@ -162,6 +162,20 @@ class Printed(unittest.TestCase):
         page.get_rotation.return_value = 90
         self.assertFalse(raster.printed_labels(page, image, 100, 1))
 
+    def test_page_number_and_score_glyphs_need_separation_from_visible_count(self):
+        import re
+        text = Mock()
+        def check(raw, digit):
+            text.get_charbox.side_effect = lambda j: digit if j == 0 else (110+j*6, 20, 115+j*6, 30)
+            line = re.search(r".+", raw)
+            return raster.isolated_count(text, line, list(raster._LABEL.finditer(line.group())), raw)
+        far = (15, 20, 20, 30)
+        self.assertTrue(check("2 \ue044 \ue0a4 \ue050 ×8", far))
+        self.assertFalse(check("2 \ue044 \ue0a4 \ue050 ×8", (151, 18, 158, 25)))
+        for s in ["2 \ue0a4 ×8 more", "2 \ue0a4 ×8 + 2", "2 \ue0a4 ×8 ×8",
+                  "2 \ue0a4 ×8 Fine", "2 \ue0a4 追加 ×8", "2 ×8", "2 \ue0a4 ×8\r\n0", "2 \ue0a4 ×8\r\nmore times"]:
+            self.assertFalse(check(s, far))
+
     def test_right_edge_and_native_readback_are_mandatory(self):
         from qwen_local_harness.scores.music import Problem
         for side in ["middle", "left", "right"]:
