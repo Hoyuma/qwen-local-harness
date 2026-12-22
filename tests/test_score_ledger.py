@@ -1,0 +1,115 @@
+"""Synthetic 16px staves. Never depend on private scores or a model."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from PIL import Image, ImageDraw
+
+from qwen_local_harness.scores import adapters, compare, music, review
+from qwen_local_harness.service import response
+
+
+def crop(centers):
+    im = Image.new("L", (360, 192), 255)
+    draw = ImageDraw.Draw(im)
+    for y in range(64, 129, 16):
+        draw.line((0, y, 359, y), 0, 2)
+    for x, y in zip((44, 123, 202, 281, 332), centers):
+        for line in range(48, y - 1, -16) if y < 64 else range(144, y + 1, 16):
+            draw.line((x - 15, line, x + 15, line), 0, 2)
+        draw.ellipse((x - 10, y - 8, x + 10, y + 8), 0)
+        stem = x - 10 if y <= 96 else x + 9
+        draw.line((stem, y, stem, y + (53 if y <= 96 else -53)), 0, 2)
+    return im
+
+
+class Ledger(unittest.TestCase):
+    def setUp(self):
+        notes = "".join(
+            f"<note><pitch><step>{p[0]}</step><octave>{p[1]}</octave></pitch>"
+            "<duration>1</duration><type>quarter</type></note>" for p in ("B5", "D5", "E4", "G4")
+        )
+        self.root = music.parse(('<score-partwise><part id="P1"><measure number="1">'
+            '<attributes><divisions>1</divisions><time><beats>4</beats><beat-type>4</beat-type></time>'
+            '<clef><sign>G</sign><line>2</line></clef></attributes>'
+            + notes + '</measure></part></score-partwise>').encode())
+        self.bar = music.inspect(self.root)[0]
+        self.left = crop([96, 80, 128, 112])
+        self.right = crop([40, 80, 128, 112])
+
+    def test_octave_requires_anchors_and_readback(self):
+        a, b = [compare.feature(im, self.bar) for im in (self.left, self.right)]
+        self.assertEqual((a[0][0], b[0][0]), (96, 40))
+        self.assertEqual(a[1:], b[1:])
+        n, action, before, after, why = compare.octave_delta(self.bar, a, b)
+        self.assertEqual((n, action, before, after), (0, "set_pitch", "B5", "B4"))
+        proposal = review.propose(self.bar, "r0", self.bar["events"][n], action, before, after, why)
+        new = music.apply(self.root, [self.bar], 0, proposal)
+        self.assertEqual(music.inspect(new)[0]["events"][0]["pitch"], "B4")
+        self.assertIsNone(new.find(".//accidental"))
+        self.assertEqual(music.inspect(self.root)[0], self.bar)
+        for bad in (None, a[1:], [(48, "filled", False)] + a[1:], [a[0]] * 4):
+            self.assertIsNone(compare.octave_delta(self.bar, bad, b))
+        self.assertIsNone(compare.octave_delta(dict(self.bar, clef="F4"), a, b))
+        self.assertIsNone(compare.octave_delta(dict(self.bar, complex=True), a, b))
+
+    def test_extra_note_accidental_chord_beam_and_clipping_are_not_pitch_evidence(self):
+        for case in ("extra", "flat", "chord", "beam", "clipped"):
+            with self.subTest(case=case):
+                im = self.left.copy()
+                draw = ImageDraw.Draw(im)
+                if case == "extra":
+                    im = crop([96, 80, 128, 112, 104])
+                elif case == "flat":
+                    draw.line((98, 60, 98, 88), 0, 2)
+                    draw.ellipse((98, 76, 106, 87), outline=0, width=2)
+                elif case == "chord":
+                    draw.ellipse((34, 104, 54, 120), 0)
+                elif case == "beam":
+                    draw.rectangle((34, 130, 114, 137), 0)
+                else:
+                    im = crop([184, 80, 128, 112])
+                self.assertIsNone(compare.feature(im, self.bar))
+        half = [(96, "half", False), (88, "half", False)]
+        self.assertIsNone(compare.octave_delta(dict(self.bar, events=[
+            dict(e, duration="2") for e in self.bar["events"][:2]
+        ]), half, [(40, "half", False), half[1]]))
+
+    def test_flat_near_left_edge_cannot_be_ignored(self):
+        im = self.left.crop((20, 0, 360, 192))
+        draw = ImageDraw.Draw(im)
+        draw.line((3, 72, 3, 104), 0, 2)
+        draw.ellipse((3, 91, 11, 103), outline=0, width=2)
+        self.assertIsNone(compare.feature(im, self.bar))
+
+    def test_recognized_meter_does_not_count_as_extra_head(self):
+        im = Image.new("L", (420, 192), 255)
+        im.paste(self.left, (50, 0))
+        draw = ImageDraw.Draw(im)
+        for y in (67, 99):
+            draw.rectangle((11, y, 29, y + 26), fill=0)
+        self.assertEqual(compare.feature(im, self.bar), compare.feature(self.left, self.bar))
+
+    def test_model_pass_cannot_confirm_conflict_or_missing_heads(self):
+        service = Mock()
+        service.sources.config.return_value = ({"host": "127.0.0.1"}, None)
+        service.generate.return_value = response("completed", choices=[{"message": {"content": '{"decision":"pass"}'}}])
+        with patch.object(review.runtime, "props", return_value={"vision": True, "n_ctx": 65536}):
+            for im in (self.left, Image.new("L", self.left.size, 255)):
+                result, reason = review.infer(service, [(0, im, self.right)], [self.bar], "r0", lambda: None)
+                self.assertFalse(result)
+                self.assertTrue(reason)
+            self.assertEqual(review.infer(service, [(0, self.right, self.right)], [self.bar], "r0", lambda: None), ([], ""))
+
+    def test_zip_error_is_actionable_without_exposing_log(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder).resolve()
+            self.left.save(path / "p0.png")
+            def failed(*args):
+                (path / "omr/book.log").write_bytes(b"private ReadOnlyFileSystemException ZipFileSystem.checkWritable")
+                return 1
+            with patch.object(adapters, "run", failed), patch.object(adapters, "executable", return_value="omr"):
+                with self.assertRaisesRegex(music.Problem, "ZIP") as error:
+                    adapters.recognize(path, [{}], {}, lambda: None)
+                self.assertNotIn("private", str(error.exception))

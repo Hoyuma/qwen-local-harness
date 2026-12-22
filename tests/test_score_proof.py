@@ -217,13 +217,37 @@ class ProofTests(unittest.TestCase):
         (self.source / "map.json").write_text("[{},{}]")
         Image.new("L", (300, 300), 255).save(self.source / "detail0.png")
         self.revision(fragment(), "r0")
+        self.notes(self.source)
         self.enterContext(patch.dict(os.environ, {"QWEN_SCORE_PASSES": "3", "QWEN_SCORE_INFERENCES": ""}))
         self.mock = self.enterContext(patch.object(reader, "ask"))
         self.pipe.draw = lambda root: self.revision(root, "r1")
 
+    def notes(self, folder):
+        im = Image.new("L", (260, 192), 255)
+        pen = ImageDraw.Draw(im)
+        for y in range(64, 129, 16):
+            pen.line((0, y, 259, y), 0, 2)
+        for x in (25, 85, 145, 205):
+            for y in (16, 32, 48):
+                pen.line((x - 5, y, x + 25, y), 0, 2)
+            pen.ellipse((x, 16, x + 20, 32), 0)
+            pen.line((x, 24, x, 80), 0, 2)
+        im.save(folder / "bar0.png")
+
+    def test_missing_head_overrides_model_match(self):
+        self.mock.return_value = self.match
+        Image.new("L", (260, 192), 255).save(self.source / "bar0.png")
+        self.proof.run(self.bars)
+        self.assertEqual(self.state["checked"], [2])
+        self.assertTrue(self.state["holds"][0]["retry"])
+        self.notes(self.source)
+        self.proof.run(self.bars)
+        self.assertEqual(self.state["checked"], [1, 2])
+
     def revision(self, root, name):
         destination = self.folder / name
         destination.mkdir()
+        self.notes(destination)
         (destination / "score.musicxml").write_bytes(ET.tostring(root, encoding="utf-8"))
         coords = [
             {"page": 1, "box": [0, 100, 200, 292]},
@@ -255,6 +279,7 @@ class ProofTests(unittest.TestCase):
 
     def test_disagreement_retains_specific_review_and_no_write(self):
         self.mock.side_effect = [self.missing, {"marks": ["words:rit."]}]
+        self.enterContext(patch.dict(os.environ, {"QWEN_SCORE_PASSES": "1"}))
         self.proof.run(self.bars)
         self.assertEqual(self.state["best"], "r0")
         self.assertEqual(self.state["checked"], [1, 2])
@@ -348,6 +373,7 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(self.state["unchecked"], 2)
         self.assertEqual(self.state["stage"], "確認待ち")
         self.assertEqual({h["index"] for h in self.state["holds"] if h.get("retry")}, {0, 1})
+        self.pipe.features = lambda *_: [([(24, "filled", False)] * 4,) * 2, (None, None)]
         with patch.object(pipeline.review, "infer", return_value=([], "")):
             self.pipe.work("resume")
         self.assertEqual(self.state["checked"], [1, 2])

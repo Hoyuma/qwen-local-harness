@@ -47,7 +47,7 @@ def locate(im):
             yield box, crop.resize((width, 192), Image.Resampling.LANCZOS)
 
 
-def symbols(crop):
+def symbols(crop, *, edges=False):
     """Vertical ink runs after removing only the narrow bands at staff lines."""
     clean = crop.copy()
     draw = ImageDraw.Draw(clean)
@@ -57,7 +57,7 @@ def symbols(crop):
     cols = clean.resize((clean.width, 1), Image.Resampling.BOX).tobytes()
     for g in groups((i for i, b in enumerate(cols) if b >= 2), 2):
         x, end = g[0], g[-1] + 1
-        if x < 4 or end > clean.width - 4 or end - x < 6:
+        if end - x < 6 or (not edges and (x < 4 or end > clean.width - 4)):
             continue
         box = clean.crop((x, 0, end, 192)).getbbox()
         if box:
@@ -75,21 +75,44 @@ def time_digits(crop, box):
     )
 
 
+def isolated_box(crop, box):
+    """Trim only thin ledger overhangs, on the normalized 16-pixel staff grid."""
+    x, top, end, bottom = box
+    if not (26 <= end - x <= 43 and (top < 52 or bottom > 140)):
+        return box
+    # A ledger extends on BOTH sides of a head. Discard staff/ledger ink
+    # for segmentation only. Preserve the original for density and sharps.
+    def body(i):
+        return [j for j in range(top, bottom) if 2 < j % 16 < 14 and crop.getpixel((i, j)) < 145]
+
+    columns = [i for i in range(x, end) if len(body(i)) >= 3]
+    if not columns or len(groups(columns, 2)) != 1:
+        return box
+    left, right = columns[0], columns[-1] + 1
+    if not (2 <= left - x <= 11 and 2 <= end - right <= 11 and 15 <= right - left <= 24):
+        return box
+    if not any(
+        all(any(crop.getpixel((i, j)) < 145 for j in range(y - 2, y + 3))
+            for i in (left - 2, right + 1))
+        for y in (16, 32, 48, 144, 160, 176)
+    ):
+        return box
+    return left, top, right, bottom
+
+
 def glyph(crop, count):
     """Only classify isolated heads. Clefs and time signatures are not note events."""
 
     shapes = [
         box
-        for box in symbols(crop)
+        for box in (isolated_box(crop, raw) for raw in symbols(crop))
         if 14 <= box[2] - box[0] <= 27
         and not (box[2] - box[0] <= 17 and 37 <= box[3] - box[1] <= 45)
         and not time_digits(crop, box)
     ]
-    if len(shapes) < count:
+    if not count or len(shapes) != count:
         return None
-    heads = shapes[-count:]
-    if len(shapes) != count and heads[0][0] < 65:
-        return None
+    heads = shapes
     out = []
     for x, top, end, bottom in heads:
         mid = (x + end) // 2
@@ -99,18 +122,27 @@ def glyph(crop, count):
             return sum(crop.getpixel((i, j)) < 145 for i in range(a, b) for j in range(y, z))
 
         if bottom - top >= 50:
-            up = ink(end - 4, end, top, bottom) > ink(x, x + 4, top, bottom)
+            left, right = ink(x, x + 4, top, bottom), ink(end - 4, end, top, bottom)
+            if max(left, right) < 35 or abs(right - left) < 15:
+                return None
+            up = right > left
             center = bottom - 8 if up else top + 8
             center = round(center / 8) * 8
-            if not 24 <= center <= 160:
+            if not 16 <= center <= 176 or top == 0 or bottom == 192:
                 return None
             density = ink(mid - 5, mid + 5, center - 6, center + 7) / 130
+            # A second dense head on this stem is not an isolated note.
+            if density < 0.2 or any(
+                ink(mid - 5, mid + 5, y - 5, y + 6) > 75
+                for y in range(8, 185, 8) if abs(y - center) >= 16
+            ):
+                return None
             hollow = density < 0.77
             cols = []
             for i in range(max(2, x - 24), x - 1):
                 column = [
                     j
-                    for j in range(center - 22, center + 23)
+                    for j in range(max(0, center - 22), min(192, center + 23))
                     if (j < 61 or j > 131 or 2 < j % 16 < 14) and crop.getpixel((i, j)) < 145
                 ]
                 if len(column) >= 16 and min(column) < center - 9 and max(column) > center + 9:
@@ -133,11 +165,81 @@ def glyph(crop, count):
 
 
 def feature(crop, bar):
-    return glyph(crop, len(bar["events"])) if crop and bar["events"] and not bar["complex"] else None
+    if not crop or not bar["events"] or bar["complex"]:
+        return None
+    heads = glyph(crop, len(bar["events"]))
+    if heads and pitch_check(bar):
+        boxes = list(symbols(crop, edges=True))
+        if len(boxes) > len(heads):
+            x, top, end, bottom = boxes[0]
+            if x <= 32 and 30 <= end - x <= 50:
+                if bar.get("clef") == "G2" and top < 55 and bottom > 135:
+                    boxes.pop(0)
+                elif bar.get("clef") == "F4" and 62 <= top <= 72 and 110 <= bottom <= 126:
+                    boxes.pop(0)
+                    a, b, c, d = boxes[0]
+                    if a - end <= 8 and c - a <= 10 and 65 <= b < d <= 96:
+                        boxes.pop(0)
+            if len(boxes) > len(heads) and time_digits(crop, boxes[0]):
+                boxes.pop(0)
+        # Count all unexplained components, even flats too narrow to be heads.
+        # A detected sharp is handled separately by evidence().
+        if len(boxes) != len(heads) and not any(sharp for _, _, sharp in heads):
+            return None
+    return heads
+
+
+def pitch_check(bar):
+    return not bar.get("complex") and bool(bar.get("events")) and all(
+        e["pitch"] != "rest" and e["duration"] in ("1", "2") for e in bar["events"]
+    )
+
+
+def uncertainty(bar, source, drawn):
+    if pitch_check(bar) and (not source or not drawn or any(
+        shape not in ("half", "filled") for _, shape, _ in source + drawn
+    )):
+        return "原譜または再描画の符頭を分離できません"
+    if source and drawn and source != drawn:
+        return "原譜と描画で記号の位置または形が異なります"
+    return ""
+
+
+def octave_delta(bar, source, drawn):
+    """One octave, one event, with independent anchors and known written clef."""
+    if (not pitch_check(bar) or bar.get("clef") not in ("G2", "F4") or bar.get("transpose")
+            or bar.get("issues") or bar.get("key") != "0" or bar.get("marks")
+            or not source or not drawn or not 2 <= len(source) == len(drawn) == len(bar["events"])):
+        return
+    change = None
+    for n, (a, b, event) in enumerate(zip(source, drawn, bar["events"])):
+        # Hollow chords can share a stem without a second dense ink peak.
+        if event["duration"] != "1":
+            return
+        shape = "filled"
+        if (a[1:] != (shape, False) or b[1:] != a[1:] or event["accidental"]
+                or event["alter"] != "0" or event.get("links") or event.get("chord")):
+            return
+        octave, step = divmod((34 if bar["clef"] == "G2" else 22) - (b[0] - 96) // 8, 7)
+        name = "CDEFGAB"[step]
+        if name + str(octave) != event["pitch"]:
+            return
+        if a != b:
+            if change or abs(a[0] - b[0]) != 56:
+                return
+            target = octave + (b[0] - a[0]) // 56
+            if not 0 <= target <= 8:
+                return
+            change = n, "set_pitch", event["pitch"], name + str(target), "符頭が五線上で七段階ずれ、他の音と音価が一致"
+    return change
 
 
 def evidence(bar, source, drawn):
-    """Independent, intentionally narrow corroboration for an explicit sharp or half note."""
+    """Independent corroboration for one octave, an explicit sharp or a half note."""
+    octave = octave_delta(bar, source, drawn)
+    if octave:
+        yield octave
+        return
     if not source or not drawn or bar["key"] != "0":
         return
     for index, (original, printed, event) in enumerate(zip(source, drawn, bar["events"])):
@@ -167,7 +269,22 @@ def evidence(bar, source, drawn):
             yield index, "set_duration", "1", "2", "原譜の白い符頭と小節の拍不足が一致"
 
 
-def pair_image(pairs):
+def pair_image(pairs, *, focus=False):
+    if focus and len(pairs) == 1:
+        index, left, right = pairs[0]
+        width = max(left.width, right.width)
+        # Retain the full ledger area. Center both staves and use available
+        # image tokens for the note heads instead of blank right margins.
+        factor = min(2, 700 / width)
+        h, w = round(192 * factor), round(width * factor)
+        sheet = Image.new("L", (2 * w + 36, h + 36), 255)
+        draw = ImageDraw.Draw(sheet)
+        for x, im, title in ((12, left, "SOURCE"), (24 + w, right, "RENDER")):
+            draw.text((x, 5), f"{title}   #{index + 1}", fill=0)
+            sheet.paste(im.resize((max(1, round(im.width * factor)), h), Image.Resampling.LANCZOS), (x, 24))
+        buf = io.BytesIO()
+        sheet.save(buf, format="PNG")
+        return buf.getvalue()
     sheet = Image.new("L", (1440, len(pairs) * 220), 255)
     draw = ImageDraw.Draw(sheet)
     for row, (index, left, right) in enumerate(pairs):

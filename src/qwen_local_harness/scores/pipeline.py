@@ -444,7 +444,8 @@ class Pipeline:
                     break
                 continue
             unavailable = False
-            evaluated = sorted(set(evaluated) | {i + 1 for i in indices})
+            uncertain = {i: reason for i in indices if (reason := compare.uncertainty(bars[i], *features[i]))}
+            evaluated = sorted(set(evaluated) | {i + 1 for i in indices if i not in uncertain})
             for i, p in suggested:
                 proposals.setdefault(i, p)
             self.update(
@@ -452,7 +453,7 @@ class Pipeline:
                 holds=[
                     h for h in self.s["holds"]
                     if h["index"] not in indices or h.get("deferred") or not h.get("retry")
-                ],
+                ] + [{"index": i, "reason": why, "retry": True} for i, why in uncertain.items()],
                 checked=evaluated,
                 unchecked=len(bars) - len(evaluated),
                 survey_rev=rev,
@@ -552,6 +553,16 @@ class Pipeline:
             and str(p["after"]) == after
             for n, action, _, after, _ in compare.evidence(bar, source, drawn)
         )
+        if not manual and verified and p["action"] == "set_pitch":
+            # A successful export alone says nothing about the pitches imported by Studio.
+            for version, expected in ((rev, bar), (candidate, actual[i])):
+                native = proof.native(self.folder / version)
+                measure = native.findall("./Score/Staff/Measure")[i]
+                if measure.findall(".//Note/pitch"):
+                    heard = [n.text for n in measure.findall(".//Note/pitch")]
+                    verified &= heard == [str(recovery.midi_pitch(e["pitch"])) for e in expected["events"]]
+                else:
+                    verified = False
         if not manual and not (
             verified and source == changed and source != drawn and not actual[i]["issues"]
         ):
