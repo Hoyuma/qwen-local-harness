@@ -59,3 +59,53 @@ class ScoreContextTests(unittest.TestCase):
         for invalid in ("repeat:backward:1", "repeat:backward:10001", "tuplet:2:0:3"):
             with self.assertRaises(music.Problem):
                 notation.normalize(invalid)
+
+    def test_printed_repeat_counts_require_a_matching_end(self):
+        for label in ["×8", "８ times", "8 volte", "合計８回", "8回繰り返す"]:
+            root = fixture()
+            m = root.findall("part/measure")[15]
+            direction = ET.SubElement(m, "direction", placement="above")
+            words = ET.SubElement(ET.SubElement(direction, "direction-type"), "words")
+            words.text = label
+            ET.SubElement(direction, "offset").text = "4"
+            ET.SubElement(direction, "staff").text = "2"
+            bar = music.inspect(root)[15]
+            self.assertEqual(bar["repeat_evidence"], [{"total": 8, "staff": "2",
+                                                      "offset": "4", "placement": "above"}])
+            self.assertFalse(bar["issues"])
+            repeat = m.find("barline/repeat")
+            repeat.set("times", "4")
+            self.assertIn("合計回数", music.inspect(root)[15]["issues"][0])
+            self.assertEqual(repeat.get("times"), "4")
+            repeat.attrib.pop("times")
+            self.assertTrue(music.inspect(root)[15]["issues"])
+            words.text = "あと８回"
+            self.assertIn("追加回数", music.inspect(root)[15]["issues"][0])
+            words.text = "Allegro"
+            self.assertFalse(music.inspect(root)[15]["issues"])
+            repeat.set("times", "1")
+            self.assertTrue(music.inspect(root)[15]["issues"])
+
+    def test_adding_a_repeat_must_resolve_any_count_conflict(self):
+        root = fixture()
+        m = root.findall("part/measure")[1]
+        d = ET.SubElement(m, "direction")
+        words = ET.SubElement(ET.SubElement(d, "direction-type"), "words")
+        for label in ["×8", "8 additional times", "8 extra times", "4 more times", "あと4回"]:
+            words.text = label
+            bars = music.inspect(root)
+            self.assertTrue(bars[1]["issues"])
+            with self.assertRaises(music.Problem):
+                notation.apply(root, bars, 1, ["repeat:backward:4"])
+            self.assertIsNone(m.find("barline/repeat"))
+        words.text = "×8"
+        revised = notation.apply(root, music.inspect(root), 1, ["repeat:backward:8"])
+        self.assertFalse(music.inspect(revised)[1]["issues"])
+
+    def test_pattern_is_distinct_from_multirest(self):
+        root = fixture()
+        attributes = root.find("part/measure/attributes")
+        ET.SubElement(ET.SubElement(attributes, "measure-style"), "measure-repeat", type="start").text = "2"
+        bar = music.inspect(root)[0]
+        self.assertIn("measure-repeat:start:2", bar["marks"])
+        self.assertEqual(bar["rest_count"], 1)

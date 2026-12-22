@@ -97,6 +97,44 @@ def add_metadata(root, values):
     return out
 
 
+def repetition_evidence(measure):
+    """Cross-check printed totals without silently changing playback."""
+    hints, issues = [], []
+    for direction in measure.findall("direction"):
+        for words in direction.findall("direction-type/words"):
+            text = unicodedata.normalize("NFKC", words.text or "").strip().lower()
+            if not text or len(text) > 128:
+                continue
+            total = re.fullmatch(
+                r"(?:[×x]\s*([0-9]{1,5})|([0-9]{1,5})\s*(?:times|volte)|"
+                r"(?:計|合計|全部で|全)?\s*([0-9]{1,5})\s*回(?:演奏|繰り返し|繰り返す)?)", text
+            )
+            if total:
+                n = int(next(value for value in total.groups() if value))
+                if not 2 <= n <= 10000:
+                    issues.append("反復回数の範囲を確認")
+                    continue
+                hints.append({"total": n, "staff": direction.findtext("staff", "1"),
+                              "offset": direction.findtext("offset", "0"),
+                              "placement": direction.get("placement", "")})
+            elif re.search(r"[0-9]+\s*(回|times|volte|more|extra|additional)", text) and re.search(
+                r"さらに|追加|あと|もう|more|additional|extra|他に", text
+            ):
+                issues.append("反復の追加回数か合計回数かを原譜で確認")
+    ends = measure.findall("barline/repeat[@direction='backward']")
+    if len(ends) > 1:
+        issues.append("反復終了の重複を確認")
+    for end in ends:
+        count = end.get("times")
+        if count is not None and (not re.fullmatch("[0-9]{1,5}", count) or not 2 <= int(count) <= 10000):
+            issues.append("反復終了の回数を確認")
+    if hints:
+        counts = {str(hint["total"]) for hint in hints}
+        if len(counts) != 1 or len(ends) != 1 or ends[0].get("times") not in counts:
+            issues.append("印字した回数と反復終了の位置・合計回数を原譜で確認")
+    return hints, list(dict.fromkeys(issues))
+
+
 def marks(measure):
     result = []
     for d in measure.findall("direction/direction-type/*"):
@@ -107,6 +145,9 @@ def marks(measure):
         elif d.tag == "metronome":
             unit = d.findtext("beat-unit", "") + "." * len(d.findall("beat-unit-dot"))
             result.append(f"tempo:{unit}={d.findtext('per-minute', '')}")
+    for node in measure.findall("attributes/measure-style/*"):
+        if node.tag in {"measure-repeat", "beat-repeat", "slash"}:
+            result.append(f"{node.tag}:{node.get('type', '')}:{(node.text or '').strip()}")
     for node in measure.findall("barline/repeat"):
         count = node.get("times")
         result.append("repeat:" + node.get("direction", "") + (":" + count if count else ""))
@@ -322,6 +363,9 @@ def apply(root, bars, index, additions):
         not set(checked[index]["issues"]) - set(bars[index]["issues"]),
         "記号の追加で拍数・音価が変化します",
     )
+    if any(m.startswith("repeat:backward") for m in additions):
+        _, conflicts = repetition_evidence(measure)
+        require(not conflicts, "印字の回数と反復終了を原譜で確認してください")
     if any(m.startswith("tuplet:") for m in additions):
         require(
             checked[index]["end"] == checked[index]["expected"],
