@@ -357,7 +357,8 @@ class Directed(proof.Proof):
     def examine(self, i, bar):
         self.update(stage="Qwen 指定範囲を原譜と照合", target=[i + 1])
         source = self.views.source(i)
-        survey = reader.survey(source, self.views.render(self.s["best"], i), bar)
+        survey = reader.survey(source, self.views.render(self.s["best"], i), bar,
+                               self.context_bars, i, self.cfg.get("_score_ctx", 16384))
         answer = self.ask(directed_read(survey, self.text))
         if "tremolo" in self.kinds:
             from .pipeline import crop
@@ -420,6 +421,7 @@ class Directed(proof.Proof):
         from .pipeline import crop
 
         bars = music.inspect(root)
+        self.context_bars = bars
         messages = {}
         for i in self.span:
             self.p.check()

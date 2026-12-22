@@ -77,6 +77,7 @@ def read_score(path):
 
 
 TYPES = {
+    "long": 16,
     "breve": 8,
     "whole": 4,
     "half": 2,
@@ -85,11 +86,15 @@ TYPES = {
     "16th": Q(1, 4),
     "32nd": Q(1, 8),
     "64th": Q(1, 16),
+    "128th": Q(1, 32),
+    "256th": Q(1, 64),
+    "512th": Q(1, 128),
+    "1024th": Q(1, 256),
 }
 VALUES = {
     str(Q(d) * factor): (name, dots)
     for name, d in TYPES.items()
-    for dots, factor in enumerate([1, Q(3, 2), Q(7, 4)])
+    for dots, factor in enumerate([1, Q(3, 2), Q(7, 4), Q(15, 8), Q(31, 16)])
 }
 ACC = {"-1": "flat", "0": "natural", "1": "sharp"}
 
@@ -179,6 +184,11 @@ def inspect(root):
                             "original": item.get("id"),
                             "voice": item.findtext("voice", "1"),
                             "start": str(last),
+                            "staff": item.findtext("staff", "1"),
+                            "links": [[node.tag, node.get("type"), node.get("number", "1")]
+                                      for node in item.findall("notations/*")
+                                      if node.tag in ("tied", "slur", "tuplet", "glissando", "slide")],
+                            "chord": item.find("chord") is not None,
                             "duration": str(length),
                             "pitch": pitch(item),
                             "accidental": item.findtext("accidental", ""),
@@ -209,7 +219,7 @@ def inspect(root):
                 issues.append("声部の巻き戻し・拍子を確認")
             seen = set()
             for e in events:
-                key_at_time = e["voice"], e["start"], e["pitch"]
+                key_at_time = e["staff"], e["voice"], e["start"], e["pitch"]
                 if key_at_time in seen and e["duration"] != "0":
                     issues.append("同じ声部の音が重複")
                     break

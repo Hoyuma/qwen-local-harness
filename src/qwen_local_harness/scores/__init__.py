@@ -446,15 +446,19 @@ class Scores:
                 self.save(s)
 
         def worker():
+            session = None
             try:
-                pipeline.Pipeline(self.service, folder, s, update, cancelled, self.lock).work(op, item)
+                from ..score_profile import ScoreSession
+                session = ScoreSession(self.service, cancelled, update)
+                with session as service:
+                    pipeline.Pipeline(service, folder, s, update, cancelled, self.lock).work(op, item)
             except Exception as error:  # noqa: BLE001 - native decoders must fail closed without leaking paths
                 with self.lock:
                     s.update(
                         stage="中断" if cancelled.is_set() else "失敗",
-                        reason=str(error)
-                        if isinstance(error, Problem)
-                        else s["stage"] + "で処理できませんでした",
+                        reason=(session.error if session and session.error and not cancelled.is_set()
+                                else str(error) if isinstance(error, Problem)
+                                else s["stage"] + "で処理できませんでした"),
                     )
             finally:
                 with self.lock:

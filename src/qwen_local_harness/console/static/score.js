@@ -14,7 +14,7 @@ function markLabel(mark) {
     case "trill": return value+"音目にトリル";
     case "pair": return "二音トレモロ（"+n+"本線）";
     case "tremolo": return "トレモロ（"+n+"本線）";
-    case "repeat": return value==="forward"?"反復開始":"反復終了";
+    case "repeat": return value==="forward"?"反復開始":"反復終了"+(n?" × "+n:"");
     case "segno": return "セーニョ";
     case "coda": return "コーダ";
     default: return mark;
@@ -69,6 +69,24 @@ export function scoreUI({el,link,select,control,show,saveChat,render,visible}) {
     start.disabled=sending;
     start.className="score-start";
     controls.append(start,diagnose);
+    const profileLabel=el("label",{},"楽譜用の画像モデル　");
+    controls.prepend(profileLabel);
+    control("score_profile").then(data=>{
+      const choices=Object.entries(data.profiles).map(([k,n])=>[k,k+" ・ "+(n/1024)+"K"]);
+      if (!(data.profile in data.profiles)) choices.unshift([data.profile,data.profile+" (未設定)"]);
+      const picker=select("楽譜用の画像モデル",choices,data.profile);
+      picker.disabled=data.override;
+      picker.onchange=async()=>{
+        picker.disabled=start.disabled=true;
+        try{
+          const saved=await control("score_profile",{profile:picker.value});
+          picker.value=data.profile=saved.profile;
+          out.textContent="次の打ち込み・再校正から "+saved.profile+" を使用します。";
+        }catch(e){picker.value=data.profile;out.textContent=e.message;}
+        finally{picker.disabled=data.override;start.disabled=sending;}
+      };
+      profileLabel.append(picker,data.override?" 環境変数を優先":"");
+    }).catch(()=>{profileLabel.append("設定未取得");});
     panel.append(controls,out);
     return panel;
   }

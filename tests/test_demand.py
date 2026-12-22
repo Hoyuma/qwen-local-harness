@@ -142,7 +142,7 @@ class DemandTest(unittest.TestCase):
                 jobs.release(path, owner)
 
         with patch.object(runtime, "health", return_value=True), \
-                patch.object(runtime, "props", return_value={"vision": True, "model": "local.gguf"}), \
+                patch.object(runtime, "props", return_value={"vision": True, "model": "local.gguf", "n_ctx": 4096}), \
                 patch.object(demand.procs, "popen") as spawn:
             with self.lease() as lease:
                 lease.report = progress
@@ -153,6 +153,16 @@ class DemandTest(unittest.TestCase):
             spawn.assert_not_called()
         self.assertFalse(jobs.model_busy(self.url))
         self.assertEqual(demand.queued(self.url), [])
+
+    def test_mismatched_context_is_not_borrowed(self):
+        with patch.object(runtime, "health", return_value=True), patch.object(
+            runtime, "props", return_value={"vision": True, "model": "local.gguf", "n_ctx": 16384}
+        ), patch.object(demand.procs, "popen") as spawn:
+            with self.lease() as lease:
+                with self.assertRaisesRegex(demand.Unavailable, "16384.*4096"):
+                    lease.acquire()
+            spawn.assert_not_called()
+            self.assertFalse(jobs.model_busy(self.url))
 
     def test_cancelled_wait_does_not_release_someone_elses_lock(self):
         path = jobs.dev_lock_path(self.url)

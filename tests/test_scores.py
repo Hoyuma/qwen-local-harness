@@ -345,7 +345,7 @@ class MusicTests(unittest.TestCase):
             props.return_value = {"vision": False}
             self.assertEqual(run(), ([], "画像非対応"))
             service.generate.assert_not_called()
-            props.return_value = {"vision": True}
+            props.return_value = {"vision": True, "n_ctx": 65536}
             service.generate.return_value = response("context_length_exceeded", 413)
             self.assertEqual(run(), ([], "入力枠不足"))
             for bad in (

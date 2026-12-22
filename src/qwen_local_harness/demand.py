@@ -78,7 +78,8 @@ class Unavailable(Exception):
 
 
 class VisionLease:
-    def __init__(self, cfg, allowed, profile, stop, report, seconds=1800):
+    def __init__(self, cfg, allowed, profile, stop, report, seconds=1800, borrow_only=False):
+        self.borrow_only = borrow_only
         self.cfg, self.allowed, self.profile = cfg, allowed, profile
         self.stop, self.report, self.seconds = stop, report, seconds
         self.owner = {**jobs.identity(), "kind": "score", "since": time.time(), "job_id": uuid.uuid4().hex}
@@ -114,7 +115,7 @@ class VisionLease:
             raise
 
     def _acquire(self):
-        if self.cfg["host"] != "127.0.0.1" or runtime.permitted(self.allowed, self.profile, {}):
+        if self.cfg["host"] != "127.0.0.1" or (not self.borrow_only and runtime.permitted(self.allowed, self.profile, {})):
             raise Unavailable("結のローカル接続先と起動プロファイルの許可を確認してください")
         self.report("結のタスクに追加 ・ Qwen の順番待ち")
         end = time.monotonic() + self.seconds
@@ -133,8 +134,12 @@ class VisionLease:
         self.exclusive = True
         self._check()
         params = runtime.resolve(self.cfg, self.profile, {})
+        self.report(f"楽譜用 {self.profile} ・ 要求 {params['ctx']} トークン")
         if runtime.health(self.cfg):
             info = runtime.props(self.cfg)
+            if info.get("n_ctx") != params["ctx"]:
+                raise Unavailable(f"起動中 {info.get('n_ctx')}、楽譜用 {params['ctx']}。既存モデルは維持しました。"
+                                  "利用終了後に停止して再試行するか、楽譜用設定で明示的に切り替えてください")
             if not info["vision"] or not runtime.same_model(self.cfg, params, info["model"]):
                 raise Unavailable("起動中のモデルが画像校正に対応していません。モデルは変更していません")
             # Service.generate takes the inference lock per request. Keep the
@@ -144,6 +149,8 @@ class VisionLease:
             self.outcome = "起動済みの画像モデルを共用 ・ 終了後も維持"
             self.report(self.outcome)
             return self.cfg
+        if self.borrow_only:
+            raise Unavailable("楽譜用モデルを手動起動するか起動許可設定を確認してください")
         with socket.socket() as probe:
             probe.settimeout(1)
             if probe.connect_ex((self.cfg["host"], self.cfg["port"])) == 0 or runtime.managed(self.cfg):
@@ -172,7 +179,7 @@ class VisionLease:
         while time.monotonic() < deadline:
             self._check()
             if self.child.poll() is not None:
-                raise Unavailable("Qwen が起動できません。GPU の空き容量と設定を確認してください")
+                raise Unavailable(f"楽譜用 {self.profile} の起動失敗。空きVRAMと設定を確認し、必要なら楽譜用設定で32Kを選択してください")
             if runtime.health(private):
                 info = runtime.props(private)
                 if (not info["vision"] or info["model"] != alias or info["n_ctx"] != params["ctx"]

@@ -49,7 +49,7 @@ def valid(items):
 
 
 def note_delta(bar, rev, value):
-    m = re.fullmatch(r"n([1-9]\d{0,2})=([A-G][#b]?[0-8]|\d{1,2}(?:/\d{1,2})?)", value)
+    m = re.fullmatch(r"n([1-9]\d{0,2})=([A-G][#b]?[0-8]|\d{1,3}(?:/\d{1,5})?)", value)
     if not m or int(m[1]) > len(bar["events"]):
         return None
     event = bar["events"][int(m[1]) - 1]
@@ -237,7 +237,10 @@ class Proof:
             else:
                 require(kind == "repeat")
                 tag = "startRepeat" if value == "forward" else "endRepeat"
-                require(m.find(".//" + tag) is not None, "記号を再読込できません")
+                repeat = m.find(".//" + tag)
+                require(repeat is not None, "記号を再読込できません")
+                if value.startswith("backward:"):
+                    require((repeat.text or "2").strip() == value.split(":")[1], "反復回数が一致しません")
         before, after = self.views.render(self.s["best"], i), self.views.render(rev, i)
         require(detail.png(before) != detail.png(after), "再描画で変化を確認できません")
 
@@ -277,7 +280,7 @@ class Proof:
             rev = self.s["best"]
             self.update(stage=f"Qwen 精密校正 {turn}巡目", target=[i + 1])
             bar = bars[i]
-            answer = self.ask(reader.survey(source, self.views.render(rev, i), bar))
+            answer = self.ask(reader.survey(source, self.views.render(rev, i), bar, bars, i, self.cfg.get("_score_ctx", 16384)))
             finding = answer["finding"]
             if finding == "uncertain":
                 raise reader.Incomplete("画像から音符や記号を判読できません")
