@@ -208,6 +208,50 @@ def prepare_image(image):
     return im
 
 
+class ReadOnlyBook(Problem):
+    """Only the known JDK zipfs failure permits a second, isolated export."""
+
+
+def export_page(folder, choices, check, coords, page):
+    """Recover one movement only when an independent image segmentation agrees."""
+    from . import layout, music
+
+    check()
+    require(coords and all(c["page"] == 1 for c in coords), "原譜の小節線を確認できません")
+    out = folder / "export-only"
+    out.mkdir()
+    # Use the raster before line dilation. A thicker stroke can obscure a
+    # barline and merge two measures, even when an export succeeds.
+    image = load(folder / "p0.png")
+    for top, bottom in page.get("blank_bands", []):
+        image.paste(255, (0, top, image.width, bottom))
+    uncooked = folder / "undilated"
+    uncooked.mkdir()
+    source = uncooked / "book.png"
+    image.save(source)
+    code = run([
+        executable("audiveris", choices), "-batch", "-constant",
+        "org.audiveris.omr.text.tesseract.TesseractOCR.useOCR=false",
+        "-export", "-output", out, "--", source,
+    ], folder, check, 1800)
+    check()
+    exports = [safe(p) for p in out.rglob("*") if p.suffix.lower() in (".musicxml", ".mxl", ".xml")]
+    require(code == 0 and len(exports) == 1 and exports[0].stem == "book",
+            "単一ページの再出力が不完全です。楽章とページを確認してください")
+    raw = music.read_score(exports[0])
+    root = music.parse(raw)
+    bars = root.findall("part/measure")
+    require(len(root.findall("part")) == 1 and len(bars) == len(coords)
+            and all(m.find("note") is not None for m in bars)
+            and not any(m.find("print[@new-page='yes']") is not None for m in bars[1:])
+            and len(music.inspect(root)) == len(coords),
+            "単一ページの再出力と原譜の小節数または構成が一致しません")
+    systems = {i: "new-system" for i, m in enumerate(bars)
+               if i and m.find("print[@new-system='yes']") is not None}
+    require(layout.systems(coords) == systems, "単一ページの再出力と原譜の段ごとの小節数が一致しません")
+    return raw
+
+
 def recognize(folder, pages, choices, check):
     exe = executable("audiveris", choices)
     images = []
@@ -254,7 +298,7 @@ def recognize(folder, pages, choices, check):
             except OSError:
                 continue
             if b"ReadOnlyFileSystemException" in diagnostic and b"ZipFileSystem.checkWritable" in diagnostic:
-                raise Problem("Audiveris が OMR を保存できません。Java が ZIP を読み取り専用と判定しました。"
+                raise ReadOnlyBook("Audiveris が OMR を保存できません。Java が ZIP を読み取り専用と判定しました。"
                               "作業先と一時フォルダーの書き込み権限を確認してください")
     require(
         code == 0 and exports and len(books) == 1, "Audiveris の出力が不完全です。ページを確認してください"

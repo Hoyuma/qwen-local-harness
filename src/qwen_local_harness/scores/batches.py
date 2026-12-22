@@ -57,12 +57,25 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update, cache
     update(stage="五線と小節線を検出")
     coords = compare.map_pages((adapters.load(p) for p in paths), folder / "source", check)
     update(stage="Audiveris で認識")
-    raw = adapters.recognize(folder, pages, choices, check)
+    export_only = False
+    try:
+        raw = adapters.recognize(folder, pages, choices, check)
+    except adapters.ReadOnlyBook:
+        if len(pages) != 1 or not coords:
+            raise
+        update(stage="OMR の保存不可 ・ 単一ページを再出力して小節線と照合")
+        # Keep incomplete archives out of recovery, layout and symbol search.
+        failed = adapters.safe(folder / "omr")
+        quarantine = adapters.safe(folder / "incomplete-book")
+        require(failed.is_dir() and not quarantine.exists())
+        failed.rename(quarantine)
+        raw = adapters.export_page(folder, choices, check, coords, pages[0])
+        export_only = True
     check()
     root = music.parse(raw)
     marker = folder / "movements.json"
     boundaries = json.loads(marker.read_bytes()) if marker.exists() else []
-    extra = recognition.supplement(folder, root, coords) if not boundaries else []
+    extra = recognition.supplement(folder, root, coords) if not boundaries and not export_only else []
     total = len(music.inspect(root))
     repaired, conflict = [], None
     if (not boundaries and not extra and len(root.findall("part")) == 1
@@ -72,7 +85,7 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update, cache
             total = len(coords)
     if conflict is None and len(root.findall("part")) == 1 and not aligned_pages(root, coords, len(pages)):
         coords = geometry.remap(folder, folder / "source", paths, total, source=True, check=check) or coords
-    if not repaired and not boundaries and not extra and aligned_pages(root, coords, len(pages)):
+    if not export_only and not repaired and not boundaries and not extra and aligned_pages(root, coords, len(pages)):
         extra = recognition.tails(folder, root, coords, paths, check)
         recognition.join_stems(folder, root, coords, paths, extra, check)
         total = len(coords)
@@ -81,6 +94,7 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update, cache
     (folder / "initial.musicxml").write_bytes(initial)
     return {
         "folder": folder.name,
+        "export_only": export_only,
         "pages": pages,
         "skipped": skipped,
         "coords": coords,
@@ -223,6 +237,12 @@ def prepare(folder, state, check, update, cache=None):
                     "index": count + i, "boundary": True, "repartitioned": True,
                     "reason": "原譜の小節線と2回の再認識から区間を復元しました。音と区切りを確認してください",
                 })
+            if record.get("export_only"):
+                for i in range(record["total"]):
+                    issues.append({
+                        "index": count + i, "boundary": True, "layout": True, "deferred": True,
+                        "reason": "OMR 保存不可のため単一ページから再出力しました。記号と小節境界は要確認です",
+                    })
             if record.get("conflict") is not None:
                 issues.append({
                     "index": count + record["conflict"], "layout": True,
