@@ -173,6 +173,43 @@ class StaffContext(unittest.TestCase):
         self.assertEqual(affected(ok+rest+wrong+rest+rewind+note+rest), [2])
         self.assertEqual(affected(ok+note.replace("1</staff>", "2</staff>")), [1])
 
+    def test_only_initial_clef_review_can_coexist_with_a_stable_part_hold(self):
+        part = dict(index=2, expression=True, deferred=True, reason=context.PART)
+        edge = dict(part, reason=context.EDGE)
+        def verify(prior, after, *, clef_review=True, **state):
+            original = dict(dict(holds=[], initial='r0', best='r0'), **state)
+            with patch.object(expression, 'holds', side_effect=[prior, after]):
+                expression.guard(None, original, lambda: None, 'r1', {2}, clef_review=clef_review)
+        verify([part], [part])
+        for before, after in (([], [part]), ([part], []), ([part], [part, edge]),
+                              ([part, edge], [part]), ([edge], [edge])):
+            with self.assertRaises(music.Problem):
+                verify(before, after)
+        for settings in (dict(clef_review=False), dict(holds=[part]), dict(history=[{}]),
+                         dict(operation='resume'), dict(operation='recheck'), dict(best='r2'),
+                         dict(notes_audited=True), dict(checked=[1]), dict(pending=[2]),
+                         dict(holds=[dict(index=0, scope='score')])):
+            with self.assertRaises(music.Problem):
+                verify([part], [part], **settings)
+
+    def test_pending_label_survives_switch_and_undo_without_another_read(self):
+        with tempfile.TemporaryDirectory() as name:
+            folder = Path(name).resolve()
+            for version in ('r0', 'r1'):
+                (folder/version).mkdir()
+                (folder/version/'score.musicxml').write_bytes(ET.tostring(first()))
+            state = dict(measures=2, initial='r0', best='r0', history=[], holds=[], checked=[],
+                         unchecked=2, mapped=True, choices={})
+            job = pipeline.Pipeline(None, folder, state, state.update, threading.Event(), None)
+            reviews = [dict(index=i, reason=context.PART, deferred=True, expression=True) for i in range(2)]
+            job.accept('r1', 1, {'recovered': {1: 'candidate'}}, False, [reviews[1]],
+                       reviews=(reviews, reviews))
+            self.assertEqual(state['best'], 'r1')
+            self.assertCountEqual(state['holds'], reviews)
+            job.work('undo')
+            self.assertEqual(state['best'], 'r0')
+            self.assertCountEqual(state['holds'], reviews)
+
     def test_resume_rebuilds_deferrals_and_blocks_old_proposal(self):
         with tempfile.TemporaryDirectory() as name:
             parent = Path(name).resolve()
