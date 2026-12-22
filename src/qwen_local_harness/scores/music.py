@@ -177,12 +177,14 @@ def grace_notes(measure):
 
 
 def inspect(root):
+    from . import techniques
     from .notation import marks, repetition_evidence
 
     bars = []
     parts = root.findall("part")
     require(parts and len({p.get("id") for p in parts}) == len(parts))
     for part in parts:
+        start = len(bars)
         div, meter, clef, key, transpose, staves = None, None, "", "0", "", 1
         octave_clef = False
         special_staff = False
@@ -372,6 +374,7 @@ def inspect(root):
                     "complex": complex_bar,
                 }
             )
+        techniques.annotate(part, bars[start:])
     require(0 < len(bars) <= MAX_BARS, "小節数を確認し、楽譜を分割してください")
     return bars
 
@@ -415,6 +418,8 @@ def proposal(raw, rev, bar):
         None,
     )
     require(event and not bar["complex"], "対象の声部・記号を自動変更できません")
+    from . import techniques
+    require(not techniques.protected(bar, event), "奏法・弦・フレットを含む対象は元の譜面で確認してください")
     field = {
         "set_alter": "alter",
         "set_duration": "duration",
@@ -434,8 +439,11 @@ def proposal(raw, rev, bar):
 
 def apply(root, bars, index, p, *, unmarked=False):
     """Apply exactly one validated delta to a private copy. Never change the original."""
+    from . import techniques
     out = copy.deepcopy(root)
     bar = bars[index]
+    if bar.get("playing") or techniques.present(root):
+        require(inspect(root)[index] == bar, "奏法と対象の版が一致しません")
     if unmarked:
         require(not bar.get("protected_pitch") and inspect(root)[index] == bar,
                 "譜表・調弦・奏法や対象の版を確認してください")

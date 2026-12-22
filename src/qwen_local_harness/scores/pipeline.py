@@ -25,6 +25,7 @@ from . import (
     recovery,
     review,
     rhythm,
+    techniques,
 )
 from .. import score_activity
 from .music import Problem, require
@@ -208,6 +209,7 @@ class Pipeline:
             root = original
             rev, printed = self.first_render(root, issues)
         bars = music.inspect(root)
+        issues.extend(techniques.holds(self.folder / rev, bars, self.choices, self.check))
         if len(bars) > 1 and self.s.get("layout") and not (self.folder / rev / "layout.ok").is_file():
             issues.append(
                 {"index": 0, "scope": "score", "layout": True, "reason": "原譜と段ごとの小節数が一致するか確認してください"}
@@ -438,10 +440,23 @@ class Pipeline:
         self.update(holds=remaining(), target=[])
         return bars
 
+    def recheck_techniques(self, bars):
+        if not any(b.get("playing") for b in bars):
+            return
+        holds = list(self.s["holds"])
+        known = {(h["index"], h["reason"]) for h in holds if h.get("technical")}
+        holds.extend(h for h in techniques.holds(self.folder / self.s["best"], bars, self.choices, self.check)
+                     if (h["index"], h["reason"]) not in known)
+        blocked = {h["index"]+1 for h in holds if h.get("technical")}
+        checked = [n for n in self.s.get("checked", []) if n not in blocked]
+        self.update(holds=holds, checked=checked, unchecked=len(bars)-len(checked))
+
     def audit(self, bars, *, resumed=False):
         if any(h.get("division_repair") for h in self.s.get("holds", ())):
             self.update(holds=self.clear_offers(), reason="音価単位を換算した候補です。自動変更を停止しました")
             return
+        if resumed:
+            self.recheck_techniques(bars)
         if not self.s.get("notes_audited"):
             bars = self.recover(bars, new_import=not resumed)
             self.update(notes_audited=True)
@@ -497,6 +512,10 @@ class Pipeline:
         errors = []
         # No pitch or duration from a previous run can bypass a new visual check.
         remaining = set(range(len(bars))) - {n - 1 for n in evaluated}
+        # A structural contradiction needs a human check, not a model call.
+        blocked = {i for i in remaining if techniques.hold(bars[i])}
+        blocked.update(h["index"] for h in self.s["holds"] if h.get("technical"))
+        remaining.difference_update(blocked)
         priorities = {index: n for n, index in enumerate(order)}
         groups = [
             [j for j in range(i, min(i + 4, len(bars))) if j in remaining] for i in range(0, len(bars), 4)
@@ -659,16 +678,24 @@ class Pipeline:
         )
 
     def validated_render(self, new, index):
+        before = score(self.folder / self.s["best"])
+        bars = music.inspect(new)
+        if techniques.present(before) or any(b.get("playing") for b in bars):
+            techniques.guard(music.inspect(before), bars)
         candidate, coords = self.draw(new)
         if (self.folder / self.s["best"] / "layout.ok").exists():
             require((self.folder / candidate / "layout.ok").exists(), "再描画で原譜の段割りが変わりました")
         actual = score(self.folder / candidate)
-        bars = music.inspect(new)
         require(
             ET.tostring(actual) == ET.tostring(new) and len(coords) == len(bars) and self.s["mapped"],
             "対象外の変更または小節対応の不一致",
         )
         targets = index if isinstance(index, set) else {index}
+        if any(b.get("playing") for b in bars):
+            changes = techniques.readback(self.folder / candidate, bars, self.choices, self.check)
+            known = {h["index"]: h["reason"] for h in self.s["holds"] if h.get("technical")}
+            require(all(i not in targets and known.get(i) == reason for i, reason in changes.items()),
+                    "再描画で奏法・調弦を照合できません")
         if (self.folder / self.s["best"] / "score.mscz").is_file() and not isinstance(index, set):
             recovery.guard(
                 proof.native(self.folder / self.s["best"]), proof.native(self.folder / candidate), index
@@ -861,6 +888,7 @@ class Pipeline:
                 rejected=[],
                 focused=[],
             )
+            self.recheck_techniques(bars)
             bars = self.recover(bars)
             self.update(notes_audited=True)
             proof.Proof(self, cfg).run(bars)

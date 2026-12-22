@@ -5,7 +5,7 @@ import re
 import unicodedata
 
 from .. import runtime, vision
-from . import music, reader, rhythm
+from . import music, reader, rhythm, techniques
 from .compare import pair_image, feature, uncertainty, octave_delta, focused_head, advisory_delta, pitch_check, evidence
 from .context import window, output_tokens
 from .music import require
@@ -82,6 +82,9 @@ def confirmed_duration(ask, pair, bar, revision, change):
 
 
 def infer(service, pairs, bars, revision, check):
+    for i, *_ in pairs:
+        if reason := techniques.hold(bars[i]):
+            return [], reason
     if service is None:
         return [], "モデル未接続"
     cfg, _ = service.sources.config()
