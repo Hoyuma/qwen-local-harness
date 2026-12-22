@@ -5,6 +5,7 @@ import zipfile
 from xml.etree import ElementTree as ET
 from collections import defaultdict
 
+from . import single_tremolo
 from .music import require
 
 _DYNAMIC = ("pp", "p", "mp", "mf", "f", "ff")
@@ -35,7 +36,7 @@ def center(box):
     return (l+r)/2, (t+b)/2
 
 
-def graph(sheet, boxes):
+def graph(sheet, boxes, *, stems=None):
     """One staff per system. Confirm graph edges, stack bounds and each attachment."""
     rows = []
     for system in sheet.findall(".//system"):
@@ -57,6 +58,8 @@ def graph(sheet, boxes):
                     or len(set(chords)) != len(chords) or any(len(members[c]) != 1 for c in chords)):
                 continue
             marks.append((value, bounds(n), [members[c][0] for c in chords]))
+        if stems is not None:
+            chords = single_tremolo.chords(nodes, members, links, bounds)
         for j, stack in enumerate(system.findall("stack")):
             require(len(rows) < len(boxes) and not stack.get("special"))
             left, top, right, low = boxes[len(rows)]
@@ -73,6 +76,8 @@ def graph(sheet, boxes):
                 indices = sorted(pos[k] for k in ids)
                 if indices[-1]-indices[0]+1 == len(indices):
                     items.append((value, box, indices[len(indices)//2]))
+            if stems is not None:
+                stems[len(rows)] = single_tremolo.targets(chords, left, top, right, low)
             rows.append((row, items))
     require(len(rows) == len(boxes))
     return rows
@@ -285,9 +290,10 @@ def collect(offset, sheet, boxes, page, destination):
     try:
         labels = page.get("expressions", [])
         require(len(labels) <= 128)
-        for j, row in enumerate(graph(sheet, boxes)):
-            if row[1] or labels:
-                destination[offset+j] = boxes[j], row, labels
+        stems = {}
+        for j, row in enumerate(graph(sheet, boxes, stems=stems)):
+            if row[1] or labels or stems.get(j):
+                destination[offset+j] = boxes[j], row, labels, stems.get(j)
     except (ValueError, KeyError, TypeError, AttributeError, IndexError, ArithmeticError):
         return
 
@@ -308,12 +314,14 @@ def holds(folder, state, check, *, observations=None):
         measures = pipeline.score(rev).findall("part/measure")
         native = proof.native(rev).findall("./Score/Staff/Measure")
         require(len(measures) == len(native) == state["measures"])
-        for i, (box, row, labels) in rows.items():
+        for i, (box, row, labels, stems) in rows.items():
             check()
             try:
                 source = pipeline.crop(folder/"source", i)
                 drawn = pipeline.crop(rev, i)
                 observed = observations.setdefault(i, set()) if observations is not None else None
+                for reason in single_tremolo.inspect(stems, source, drawn, measures[i], native[i], observed):
+                    pending.append(dict(index=i, reason=reason, expression=True, deferred=True))
                 for reason in inspect(box, row, labels, source, drawn, measures[i], native[i], observed=observed):
                     pending.append(dict(index=i, reason=reason, expression=True, deferred=True))
             except (OSError, ValueError, IndexError, ArithmeticError, TypeError, KeyError):
