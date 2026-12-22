@@ -296,12 +296,28 @@ class BackgroundJobTests(unittest.TestCase):
                 async with ClientSession(read, write) as client:
                     await client.initialize()
                     call = lambda name, args: client.call_tool(name, args)
+                    # run_workspace_task's wait_seconds bounds the initial observation,
+                    # not worker startup. Do not resubmit or accept starting as queued.
+                    async def after_start(job):
+                        deadline = time.monotonic() + 10
+                        job_id = job["job_id"]
+                        while job["job_status"] == "starting":
+                            self.assertLess(time.monotonic(), deadline, job)
+                            await anyio.sleep(0.05)
+                            job = (await call("job_status", {"job_id": job_id})).structuredContent
+                            self.assertEqual(job["job_id"], job_id)
+                        return job
+
                     first = (await call("run_workspace_task", {"task": "edit", "steps": 30,
                                                                "wait_seconds": 2})).structuredContent
+                    first = await after_start(first)
                     self.assertEqual(first["status"], "running", first)
+                    self.assertEqual(first["job_status"], "running", first)
                     other = (await call("run_workspace_task", {"task": "edit", "steps": 2,
                                                                "wait_seconds": 1})).structuredContent
+                    other = await after_start(other)
                     state = (await call("job_status", {"job_id": first["job_id"]})).structuredContent
+                    self.assertEqual(state["job_status"], "running", state)
                     self.assertEqual(other["job_status"], "queued", (other, state))
                     self.assertEqual(other["queue_position"], 1)
                     await call("task_stop", {"task_id": other["task_id"], "reason": "cancel"})
