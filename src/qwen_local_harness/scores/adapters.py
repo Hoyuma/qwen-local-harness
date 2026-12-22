@@ -254,6 +254,8 @@ def export_page(folder, choices, check, coords, page):
     # Use the raster before line dilation. A thicker stroke can obscure a
     # barline and merge two measures, even when an export succeeds.
     image = load(folder / "p0.png")
+    for box in page.get("omr_digits", []):
+        image.paste(255, tuple(box))
     for top, bottom in page.get("blank_bands", []):
         image.paste(255, (0, top, image.width, bottom))
     uncooked = folder / "undilated"
@@ -290,6 +292,8 @@ def recognize(folder, pages, choices, check):
         check()
         image = load(folder / f"p{i}.png")
         if isinstance(pages[i], dict):
+            for box in pages[i].get("omr_digits", []):
+                image.paste(255, tuple(box))
             for top, bottom in pages[i].get("blank_bands", []):
                 image.paste(255, (0, top, image.width, bottom))
         systems = pages[i].get("ruled_systems", 0) if isinstance(pages[i], dict) else 0

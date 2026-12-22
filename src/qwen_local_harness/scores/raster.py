@@ -3,6 +3,7 @@
 import json
 import re
 import sys
+import unicodedata
 from pathlib import Path
 
 from PIL import Image, ImageOps
@@ -30,39 +31,55 @@ def pdf_scale(w, h):
 
 # PDF text is untrusted. Export only a bounded vocabulary and raster
 # coordinates, never page text, metadata, links or executable instructions.
+_COUNT = (r"(?:× ?[0-9０-９]{1,5}|[0-9０-９]{1,5} ?(?:times|volte)|"
+          r"(?:(?:合計|計|全部で|全) ?)?[0-9０-９]{1,5} ?回(?:演奏|繰り返し|繰り返す)?)")
 _LABEL = re.compile(
-    r"(?<![^\s])(?:×[ ]?[0-9]{1,5}|D\.[SC]\.(?: al (?:Coda|Fine))?|To Coda|Fine|"
+    r"(?<![^\s])(?:" + _COUNT + r"|D\.[SC]\.(?: al (?:Coda|Fine))?|To Coda|Fine|"
     r"Segno|Coda|\ue047|\ue048)(?=\s|$)"
 )
 
 
-def isolated_count(text, line, matches, content):
-    # A PDF text run can contain a page number, every notehead on a page
-    # and one repeat count, in drawing order. Accept only known glyphs
-    # and distant digits. Qualifiers, adjacent numbers and words veto it.
-    if len(matches) != 1 or not matches[0].group().startswith("×"):
-        return False
-    m = matches[0]
-    tail = line.group()[m.end():]
-    prefix = line.group()[:m.start()]
-    if tail.strip() or "\ue0a4" not in prefix or re.search(r"[^0-9\s\ue044\ue050\ue0a4]", prefix):
-        return False
-    x, y, u, v = text.get_charbox(line.start()+m.start())
-    right = text.get_charbox(line.start()+m.end()-1)[2]
+def count_label(value):
+    if not re.fullmatch(_COUNT, value):
+        return None
+    digits = re.search("[0-9]+", unicodedata.normalize("NFKC", value))[0]
+    return "×" + digits
+
+
+def separated(text, start, end, nearby):
+    x, y, u, v = text.get_charbox(start)
+    right = text.get_charbox(end-1)[2]
     gap = 5 * max(u-x, v-y)
-    # PDF extraction order and line breaks do not imply visual distance.
     # A suffix or extra digit may be stored as a separate text run.
-    if len(content) > 4096:
-        return False
-    for j, char in enumerate(content):
-        if line.start()+m.start() <= j < line.start()+m.end():
-            continue
-        if char.isspace() or char in "\ue044\ue050\ue0a4":
-            continue
-        a, b, c, d = text.get_charbox(j)
-        if not (a < c and b < d and (c < x-gap or a > right+gap or d < y-gap or b > v+gap)):
-            return False
+    for j, (a, b, c, d) in nearby.items():
+        if not start <= j < end:
+            if not (a < c and b < d and (c < x-gap or a > right+gap or d < y-gap or b > v+gap)):
+                return False
     return True
+
+
+def neighbours(text, content):
+    candidates = [i for i, c in enumerate(content) if not c.isspace() and c not in "\ue044\ue050\ue0a4"]
+    if len(candidates) > 4096:
+        return None
+    return {i: text.get_charbox(i) for i in candidates}
+
+
+def isolated_count(text, line, matches, content, nearby=None):
+    # A PDF text run may contain a page number, noteheads and a count.
+    if not matches or len(matches) > 128:
+        return False
+    if _LABEL.sub("", line.group()).strip():
+        m = matches[0]
+        prefix = line.group()[:m.start()]
+        if (len(matches) != 1 or line.group()[m.end():].strip() or "\ue0a4" not in prefix
+                or re.search(r"[^0-9\s\ue044\ue050\ue0a4]", prefix)):
+            return False
+    if nearby is None:
+        nearby = neighbours(text, content)
+    return nearby is not None and all(
+        separated(text, line.start()+m.start(), line.start()+m.end(), nearby)
+        for m in matches if count_label(m.group()))
 
 
 def printed_labels(page, image, height, scale, row=None):
@@ -76,25 +93,35 @@ def printed_labels(page, image, height, scale, row=None):
         content = text.get_text_range(0, count)
         if len(content) != count:
             return []
-        spans = []
+        spans, nearby = [], None
         for line in re.finditer(r"[^\r\n]+", content):
             matches = list(_LABEL.finditer(line.group()))
             if not matches:
+                if re.search(r"×\s*[0-9]|(?<![0-9])[0-9]+\s*(?:回(?!目)|more\b|extra\b|additional\b|times\b|volte\b)",
+                             unicodedata.normalize("NFKC", line.group()).lower()):
+                    return [["uncertain", 0, 0, 0]]
                 continue
             # A suffix like "more times" changes the meaning of a count.
-            if _LABEL.sub("", line.group()).strip() and not isolated_count(text, line, matches, content):
+            if any(count_label(m.group()) for m in matches):
+                if nearby is None:
+                    nearby = neighbours(text, content)
+                if (nearby is None or len(spans)+len(matches) > 128
+                        or not isolated_count(text, line, matches, content, nearby)):
+                    return [["uncertain", 0, 0, 0]]
+            elif _LABEL.sub("", line.group()).strip():
                 return [["uncertain", 0, 0, 0]]
-            spans.extend((m.group(), line.start()+m.start(), line.start()+m.end()) for m in matches)
+            spans.extend((count_label(m.group()) or m.group(), line.start()+m.start(), line.start()+m.end())
+                         for m in matches)
         if row is not None and len(spans) <= 128:
             row["navigation_read"] = True
         if not spans or len(spans) > 128:
             return []
-        return visible_labels(page, image, height, scale, text, content, spans)
+        return visible_labels(page, image, height, scale, text, content, spans, row)
     finally:
         text.close()
 
 
-def visible_labels(page, image, height, scale, text, content, spans):
+def visible_labels(page, image, height, scale, text, content, spans, row=None):
     # Remove the candidate PDF objects in this ephemeral decoder only. A
     # hidden text layer over staff lines must not be treated as visible ink.
     import ctypes
@@ -128,13 +155,35 @@ def visible_labels(page, image, height, scale, text, content, spans):
     second = page.render(scale=scale)
     try:
         other = second.to_pil()
-        result = []
-        for value, boxes in labels:
+        result, digits, glyphs = [], [], None
+        for (value, boxes), (_, start, end) in zip(labels, spans):
             for box in boxes:
                 diff = ImageChops.subtract(other.crop(box).convert("L"), image.crop(box).convert("L"))
                 if sum(diff.histogram()[80:]) < max(2, diff.width*diff.height//25):
                     return uncertain
             result.append([value, boxes[0][0], min(z[1] for z in boxes), boxes[-1][2]])
+            # Audiveris can read the 8 in "8 times" as an open ottava.
+            # Only mask this glyph in the OMR copy if the independent render
+            # proves a white background and the original has a white border.
+            if value == "×8" and content[start:end] in ("8 times", "8 volte"):
+                l, t, r, b = boxes[0]
+                area = (l-2, t-2, r+2, b+2)
+                if glyphs is None:
+                    glyphs = []
+                    for j, c in enumerate(content):
+                        if c in "\ue044\ue050\ue0a4":
+                            x, y, u, v = text.get_charbox(j)
+                            glyphs.append((x*scale, (height-v)*scale, u*scale, (height-y)*scale))
+                if any(not (x < u and y < v and (x > r+2 or u < l-2 or y > b+2 or v < t-2))
+                       for x, y, u, v in glyphs):
+                    continue
+                if other.crop(area).convert("L").getextrema()[0] >= 245:
+                    border = image.crop(area).convert("L")
+                    border.paste(255, (1, 1, border.width-1, border.height-1))
+                    if border.getextrema()[0] >= 245:
+                        digits.append([result[-1], list(area)])
+        if row is not None and digits:
+            row["count_ink"] = digits
         return result
     finally:
         second.close()

@@ -17,7 +17,10 @@ def placement(coords, label):
             continue
         x, y, end, bottom = row["box"]
         h = bottom - y
-        if y - h / 4 <= top <= y + h / 3 and x <= left < end and right <= end + h / 12:
+        # A word such as "times" can overhang the end by one staff space.
+        # Keep its centre and most of the label inside the same measure.
+        margin = min(h / 8, (right-left) / 4) if text.startswith("×") else h / 12
+        if y - h / 4 <= top <= y + h / 3 and x <= left < right and left < end and right <= end + margin:
             if not text.startswith("×") or left > x + (end - x) / 2:
                 matches.append(i)
     return matches[0] if len(matches) == 1 else None
