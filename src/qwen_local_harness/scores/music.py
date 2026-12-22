@@ -126,6 +126,24 @@ def pitch(note):
     return step + {"0": "", "1": "#", "-1": "b"}.get(alt, "?") + note.findtext("pitch/octave", "")
 
 
+def plain_note(note):
+    """Exclude pitch-dependent notation not represented by our event summary."""
+    if (note.attrib.keys() - {"id", "default-x", "default-y", "relative-x", "relative-y"}
+            or note.findtext("staff", "1") != "1" or note.findtext("stem", "up") not in ("up", "down")
+            or note.findtext("type") != "quarter"):
+        return False
+    tags = [child.tag for child in note]
+    if len(tags) != len(set(tags)) or set(tags) - {"pitch", "duration", "voice", "type", "staff", "stem"}:
+        return False
+    value = note.find("pitch")
+    if value is None:
+        return False
+    names = [child.tag for child in value]
+    return (len(names) == len(set(names)) and set(names) in ({"step", "octave"}, {"step", "alter", "octave"})
+            and not any(child.attrib or len(child) for child in note if child.tag != "pitch")
+            and not value.attrib and not any(child.attrib or len(child) for child in value))
+
+
 def inspect(root):
     from .notation import marks, repetition_evidence
 
@@ -135,9 +153,12 @@ def inspect(root):
     for part in parts:
         div, meter, clef, key, transpose, staves = None, None, "", "0", "", 1
         octave_clef = False
+        special_staff = False
+        active_styles = set()
         for index, measure in enumerate(part.findall("measure"), 1):
             pos = end = last = Q()
             events, issues = [], []
+            styled = bool(active_styles)
             complex_bar = any(
                 n.tag
                 in {
@@ -161,6 +182,23 @@ def inspect(root):
             )
             for item in measure:
                 if item.tag == "attributes":
+                    # Staff tuning and alternative notation can carry over to
+                    # following measures. Do not silently retune existing TAB.
+                    special_staff |= len(item.findall("clef")) > 1 or any(
+                        child.tag in {"instruments", "transpose", "part-symbol"}
+                        or child.tag == "staff-details" and (len(child) or child.get("print-object") == "no"
+                                                              or child.get("number", "1") != "1")
+                        or child.tag == "key" and child.find("fifths") is None
+                        or child.tag == "clef" and child.get("number", "1") != "1"
+                        for child in item
+                    )
+                    for style in item.findall("measure-style"):
+                        styled = True
+                        for mark in style:
+                            if mark.get("type") == "start":
+                                active_styles.add(mark.tag)
+                            elif mark.get("type") == "stop":
+                                active_styles.discard(mark.tag)
                     if item.find("divisions") is not None:
                         div = Q(item.findtext("divisions"))
                         require(div > 0, "認識結果の音価単位が不正です。表紙や空白の五線を確認してください")
@@ -253,6 +291,11 @@ def inspect(root):
                     seen.add(key_at_time)
             if index == 1 and expected and end < expected and len(events) > 1:
                 issues.append("弱起または連符の拍数")
+            protected_pitch = special_staff or styled or any(
+                item.tag not in {"attributes", "note", "print", "barline"}
+                or item.tag == "barline" and any(child.tag != "bar-style" for child in item)
+                or item.tag == "note" and not plain_note(item) for item in measure
+            )
             bars.append(
                 {
                     "part": part.attrib["id"],
@@ -266,6 +309,7 @@ def inspect(root):
                     "divisions": str(div),
                     "events": events,
                     "marks": marks(measure),
+                    **({"protected_pitch": True} if protected_pitch else {}),
                     **({"repeat_evidence": hints} if hints else {}),
                     "expected": str(expected),
                     "end": str(end),
@@ -333,10 +377,13 @@ def proposal(raw, rev, bar):
     return p
 
 
-def apply(root, bars, index, p):
+def apply(root, bars, index, p, *, unmarked=False):
     """Apply exactly one validated delta to a private copy. Never change the original."""
     out = copy.deepcopy(root)
     bar = bars[index]
+    if unmarked:
+        require(not bar.get("protected_pitch") and inspect(root)[index] == bar,
+                "譜表・調弦・奏法や対象の版を確認してください")
     p = proposal(json.dumps(p), p["revision"], bar)
     m = out.findall("part/measure")[index]
     n = int(p["event_id"][1:]) - 1
@@ -363,9 +410,11 @@ def apply(root, bars, index, p):
         if target.find("alter") is None:
             target.insert(1, ET.Element("alter"))
         target.find("alter").text = after
-        # A natural octave edit under a zero key does not need a printed accidental.
+        # Preserve the original spelling rule for user edits. A verified
+        # unmarked pitch can also move to another unaltered staff position.
         if not (p["action"] == "set_pitch" and bar["key"] == "0" and after == "0"
-                and bar["events"][n]["pitch"][:-1] == str(p["after"])[:-1]
+                and (bar["events"][n]["pitch"][:-1] == str(p["after"])[:-1]
+                     or (unmarked and bar["events"][n]["alter"] == "0" and not bar["events"][n]["accidental"]))
                 and not any(e["pitch"].startswith(str(p["after"])[0]) and e["alter"] != "0"
                             for e in bar["events"])):
             if note.find("accidental") is None:

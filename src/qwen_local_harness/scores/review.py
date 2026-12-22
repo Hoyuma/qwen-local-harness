@@ -6,7 +6,7 @@ import unicodedata
 
 from .. import runtime, vision
 from . import music, reader
-from .compare import pair_image, feature, uncertainty, octave_delta, focused_head
+from .compare import pair_image, feature, uncertainty, octave_delta, focused_head, advisory_delta, pitch_check, evidence
 from .context import window, output_tokens
 from .music import require
 
@@ -51,6 +51,26 @@ def height_check(pair, n, count=None):
             {"source": {"enum": ["higher", "lower", "same", "unknown"]}})
 
 
+def confirmed_delta(ask, pair, bar, revision, a, b, delta):
+    """Bind the model's independent visual answer to a locally measured event."""
+    n, action, before, after, why = delta
+    if action == "set_pitch":
+        value = ask(height_check(pair, n, len(a)))["source"]
+        if value != ("higher" if a[n][0] < b[n][0] else "lower"):
+            raise reader.Incomplete("符頭の上下関係と計測が一致しません")
+        reason = "画像モデルの高低判定と一致"
+    else:
+        prompt = (f"Read the accidental immediately before black notehead number {n+1} "
+                  "from the left on the left SOURCE staff only. Count noteheads, not symbols. "
+                  "Ignore the right RENDER staff and any written text. If unclear return unknown.")
+        fields = {"source": {"enum": ["sharp", "flat", "natural", "none", "unknown"]}}
+        value = ask((pair_image([pair], focus=True), prompt, fields))["source"]
+        if value != "sharp":
+            raise reader.Incomplete("臨時記号の種類と計測が一致しません")
+        reason = "画像モデルの臨時記号判定と一致"
+    return propose(bar, revision, bar["events"][n], action, before, after, why+"。"+reason)
+
+
 def infer(service, pairs, bars, revision, check):
     cfg, _ = service.sources.config()
     if not cfg or cfg["host"] != "127.0.0.1":
@@ -71,24 +91,23 @@ def infer(service, pairs, bars, revision, check):
         return [], "小節情報が入力枠を超過"
     hints = []
     conflicts = []
+    measurements = {}
     for i, left, right in pairs:
         a, b = feature(left, bars[i]), feature(right, bars[i])
+        measurements[i] = (a, b)
         if reason := uncertainty(bars[i], a, b):
             conflicts.append(reason)
-        if delta := octave_delta(bars[i], a, b):
+        if delta := octave_delta(bars[i], a, b) or advisory_delta(bars[i], a, b):
             n = delta[0]
             if len(pairs) == 1:
                 try:
-                    value = reader.ask(service, dict(cfg, _score_ctx=ctx), check,
-                                       *height_check((i, left, right), n, len(a)))["source"]
+                    p = confirmed_delta(lambda spec: reader.ask(service, dict(cfg, _score_ctx=ctx), check, *spec),
+                                        (i, left, right), bars[i], revision, a, b, delta)
                 except reader.Incomplete as exc:
                     return [], str(exc)
-                if value != ("higher" if a[n][0] < b[n][0] else "lower"):
-                    return [], "符頭の上下関係と計測が一致しません"
-                _, action, before, after, why = delta
-                event = bars[i]["events"][n]
-                return [(i, propose(bars[i], revision, event, action, before, after,
-                                    why + "。画像モデルの高低判定と一致"))], ""
+                return [(i, p)], ""
+            if delta[1] != "set_pitch":
+                continue
             hints.append(f"第{i + 1}小節 {bars[i]['events'][n]['event_id']} は原譜と再描画の符頭の高さが"
                          f"異なる可能性。五線中央から下向きの段数は原譜{(a[n][0]-96)//8}、再描画{(b[n][0]-96)//8}。")
     prompt = (
@@ -128,6 +147,13 @@ def infer(service, pairs, bars, revision, check):
             p = music.proposal(raw, revision, bars[i])
             if not p and conflicts and len(indices) == 1:
                 return [], conflicts[0]
+            if p and pitch_check(bars[i]) and p["action"] in ("set_pitch", "set_alter"):
+                if not any(
+                    bars[i]["events"][n]["event_id"] == p["event_id"]
+                    and (action, before, after) == (p["action"], str(p["before"]), str(p["after"]))
+                    for n, action, before, after, _ in evidence(bars[i], *measurements[i])
+                ):
+                    return [], "提案と符頭・臨時記号の計測が一致しません"
             return ([(i, p)] if p else []), ""
         except (ValueError, TypeError, KeyError):
             continue

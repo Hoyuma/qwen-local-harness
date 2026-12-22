@@ -345,27 +345,32 @@ class Proof:
             bar = bars[i]
             answer = self.ask(reader.survey(source, self.views.render(rev, i), bar, bars, i, self.cfg.get("_score_ctx", 16384)))
             finding = answer["finding"]
-            if finding == "uncertain":
-                # The whole-bar read failed. Only retry an isolated octave
-                # with a second, blind height comparison, then survey anew.
-                drawn = crop(self.p.folder / rev, i)
-                a, b = compare.feature(small, bar), compare.feature(drawn, bar)
-                delta = compare.octave_delta(bar, a, b)
-                if not delta or turn == passes or headings or answer["missing"] or answer["correction"]:
-                    raise reader.Incomplete("画像から音符や記号を判読できません")
-                n, action, before, after, why = delta
-                height = self.ask(review.height_check((i, small, drawn), n, len(a)))["source"]
-                if height != ("higher" if a[n][0] < b[n][0] else "lower"):
-                    raise reader.Incomplete("符頭の上下関係と計測が一致しません")
+            drawn = crop(self.p.folder / rev, i)
+            a, b = compare.feature(small, bar), compare.feature(drawn, bar)
+            advisory = compare.advisory_delta(bar, a, b)
+            delta = advisory or compare.octave_delta(bar, a, b)
+            if delta:
+                n, action, _, after, _ = delta
+                event = bar["events"][n]
+                target = after if action == "set_pitch" else event["pitch"][0]+"#"+event["pitch"][-1]
+                if (finding not in ("match", "pitch", "uncertain") or turn == passes
+                        or headings or answer["missing"]
+                        or (answer["correction"] and (finding != "pitch"
+                            or answer["correction"] != event["event_id"]+"="+target))):
+                    raise reader.Incomplete("音高候補と小節の回答を再確認してください")
+                proposal = review.confirmed_delta(self.ask, (i, small, drawn), bar, rev, a, b, delta)
                 self.candidate()
-                proposal = review.propose(bar, rev, bar["events"][n], action, before, after,
-                                          why + "。画像モデルの高低判定と一致")
+                if advisory:
+                    self.p.offer(i, proposal)
+                    raise reader.Incomplete("音高候補を採用後に再照合してください")
                 self.p.change(i, proposal, False)
                 if self.s["best"] == rev:
                     raise reader.Incomplete("修正候補を再描画で確認できません")
                 from .pipeline import score
                 bars = music.inspect(score(self.p.folder / self.s["best"]))
                 continue
+            if finding == "uncertain":
+                raise reader.Incomplete("画像から音符や記号を判読できません")
             marks = bar["marks"]
             pair = compare.ledger_pair(small, bar)
             if pair and not marks and bar["events"][0]["pitch"] in pair:
@@ -396,9 +401,9 @@ class Proof:
             if additions:
                 bars = self.symbols(i, bars, additions)
                 continue
-            a = compare.feature(small, bar)
-            b = compare.feature(crop(self.p.folder / rev, i), bar)
             evidence = next(compare.evidence(bar, a, b), None)
+            if evidence and evidence[1] == "set_alter":
+                raise reader.Incomplete("臨時記号と対象音を個別に確認してください")
             suspect = (
                 finding != "match"
                 or missing
@@ -417,6 +422,8 @@ class Proof:
                 proposal = review.propose(bar, rev, bar["events"][n], action, before, after, why)
             else:
                 proposal = note_delta(bar, rev, answer["correction"])
+                if proposal and proposal["action"] == "set_pitch" and compare.pitch_check(bar):
+                    raise reader.Incomplete("音高の提案を符頭・臨時記号の計測で確認できません")
             if proposal:
                 self.candidate()
                 self.p.change(i, proposal, False)
