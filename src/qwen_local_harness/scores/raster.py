@@ -334,6 +334,27 @@ def visible_labels(page, image, height, scale, text, content, spans, row=None, *
         second.close()
 
 
+def scanned(page):
+    """One picture covers the page: a scan, with or without a hidden text layer."""
+    import pypdfium2.raw as raw
+
+    left, bottom, right, top = page.get_bbox()
+    area = (right - left) * (top - bottom)
+    paths = 0
+    for item in page.get_objects(max_depth=2):
+        if item.type == raw.FPDF_PAGEOBJ_PATH:
+            paths += 1
+            if paths > 12:
+                return False
+        elif item.type == raw.FPDF_PAGEOBJ_IMAGE:
+            x, y, end, high = item.get_bounds()
+            width = min(right, end) - max(left, x)
+            height = min(top, high) - max(bottom, y)
+            if min(width, height) > 0 and width * height >= 0.8 * area:
+                return True
+    return False
+
+
 def decode(folder, kind, pages, source=None):
     source = Path(source) if source else folder / "input"
     rows = []
@@ -376,6 +397,10 @@ def decode(folder, kind, pages, source=None):
                 labels = [["uncertain", 0, 0, 0]]
             if labels:
                 rows[-1]["navigation"] = labels
+            try:
+                rows[-1]["scanned"] = scanned(page)
+            except (ValueError, RuntimeError, pdf.PdfiumError):
+                rows[-1]["scanned"] = False
             bitmap.close()
             page.close()
         doc.close()
@@ -389,6 +414,7 @@ def decode(folder, kind, pages, source=None):
             ):
                 raise ValueError
             save(ImageOps.exif_transpose(im), 1, im.size, im.getexif().get(274, 1))
+            rows[-1]["scanned"] = True
     (folder / "mapping.json").write_text(json.dumps(rows))
 
 

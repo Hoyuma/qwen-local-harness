@@ -5,6 +5,7 @@ import copy
 import hashlib
 import json
 import os
+import shutil
 import time
 import zipfile
 from xml.etree import ElementTree as ET
@@ -12,6 +13,7 @@ from xml.etree import ElementTree as ET
 from . import (
     adapters,
     batches,
+    clear_score,
     clef_return,
     compare,
     detail,
@@ -22,11 +24,14 @@ from . import (
     layout,
     music,
     notation,
+    paper,
     proof,
     reader,
     recovery,
     review,
     rhythm,
+    scan_part,
+    staff_context,
     techniques,
 )
 from .. import score_activity
@@ -168,9 +173,21 @@ class Pipeline:
 
     def _prepare(self):
         self.update(stage="原譜を検査")
-        root, coords, supplements, issues, aligned = batches.prepare(
-            self.folder, self.s, self.check, self.update, self.readings
-        )
+        try:
+            pages, scan = self.page_images()
+            if scan and self.second_reading(pages):
+                return
+            root, coords, supplements, issues, aligned = batches.prepare(
+                self.folder, self.s, self.check, self.update, self.readings
+            )
+            self.check()
+            readings = None
+            if (pages and not scan and len(root.findall("part")) == 1
+                    and all((n.text or "1") == "1" for n in root.iter("staves"))):
+                self.update(stage="原譜の記号を直接計測")
+                readings = self.measure_pages(pages)
+        finally:
+            shutil.rmtree(self.folder / "scan", ignore_errors=True)
         self.check()
         original = None
         corrected_unit = any(h.get("division_repair") for h in issues)
@@ -270,9 +287,170 @@ class Pipeline:
             if labels or (mapped and root.find(".//repeat[@direction='backward']") is not None):
                 bars = self.printed_route(root, coords, labels, bars, original)
         if mapped:
-            self.audit(bars)
+            self.audit(bars, readings=readings)
         else:
             self.update(reason="小節対応が不確かなため自動変更を停止")
+
+    def page_images(self):
+        """Render the selected pages once for the direct reader. Report whether all are scans."""
+        kind = self.s.get("kind")
+        if kind not in ("pdf", "png", "jpeg") or not (self.folder / "input").is_file():
+            return [], False
+        work = self.folder / "scan"
+        if work.exists():
+            shutil.rmtree(work)
+        work.mkdir()
+        pages, scan = [], True
+        try:
+            numbers = adapters.decode(self.folder, "plan", self.s["pages"], self.check) if kind == "pdf" else [1]
+            self.update(stage="原譜を画像化", page=numbers)
+            for number in numbers:
+                self.check()
+                place = work / f"p{number}"
+                place.mkdir()
+                row = adapters.decode(
+                    place, kind, str(number) if kind == "pdf" else "", self.check, self.folder / "input"
+                )[0]
+                scan = scan and bool(row.get("scanned"))
+                empty, _ = paper.inspect(adapters.load(place / "p0.png"))
+                if not empty:
+                    pages.append({"number": number, "path": place / "p0.png", "row": row})
+        except (Problem, OSError, KeyError, IndexError):
+            # The ordinary route reports an unreadable input with its own reason.
+            self.check()
+            return [], False
+        return pages, scan and bool(pages)
+
+    def measure_pages(self, pages):
+        return clear_score.read_pages([p["path"] for p in pages], self.folder / "scan", self.check)
+
+    def second_reading(self, pages):
+        """Build a scanned score from the direct reading, with Audiveris as its independent check.
+
+        A copied-out part is unreadable for Audiveris, so it is not run there. False leaves
+        the ordinary route: several staves, or pictures in which too few bars can be measured.
+        """
+        self.update(stage="原譜の記号を直接計測")
+        readings = self.measure_pages(pages)
+        # A page without any staff is a cover. One that failed to read is not.
+        kept = [(p, r) for p, r in zip(pages, readings) if r is None or r["bars"]]
+        pages, readings = [p for p, _ in kept], [r for _, r in kept]
+        if not clear_score.readable(readings):
+            return False
+        recognized, warnings = None, []
+        if not clear_score.handwritten(readings):
+            self.update(stage="Audiveris で認識して照合")
+            try:
+                recognized, _, _, warnings, _ = batches.prepare(
+                    self.folder, self.s, self.check, self.update, self.readings, repair=False
+                )
+            except Problem:
+                self.check()
+            if any(h.get("division_repair") for h in warnings):
+                recognized = None  # its note values were rescaled: not an independent check
+        result = clear_score.combine(readings, recognized)
+        if result is None:
+            # The ordinary route recognizes again, with the repairs that this comparison left out.
+            shutil.rmtree(self.source, ignore_errors=True)
+            shutil.rmtree(self.folder.parent / "segments", ignore_errors=True)
+            self.update(measures=0, completed_pages=0, skipped=[])
+            return False
+        numbers = self.s["page"]
+        images, listed = [p["path"] for p in pages], [p["number"] for p in pages]
+        order = {number: i for i, number in enumerate(numbers, 1)}
+        self.source.mkdir(exist_ok=True)
+
+        def place(coords):
+            clear_score.crops(images, coords, self.source, self.check)
+            write_json(self.source / "map.json", [dict(c, page=order[listed[c["page"] - 1]]) for c in coords])
+
+        root, coords, rests = result["root"], result["coords"], result["rests"]
+        checked, issues, places = result["checked"], result["holds"], result["places"]
+        place(coords)
+        if recognized is None or not (self.folder / "mapping.json").is_file():
+            write_json(self.folder / "mapping.json", [p["row"] for p in pages])
+            (self.folder / "recognized.musicxml").write_bytes(
+                ET.tostring(root, encoding="utf-8", xml_declaration=True)
+            )
+        self.update(
+            stage="MuseScore で初版を描画",
+            layout=clear_score.layout_plan(coords, rests),
+            measures=len(coords),
+            completed_pages=len(numbers),
+            skipped=[n for n in numbers if n not in listed],
+            span=[],
+            target=[],
+        )
+        try:
+            rev, _ = self.draw(root)
+        except Problem:
+            self.check()
+            # Without a native long rest or line plan, every silent bar gets its own address.
+            positions = layout.spans(len(coords), rests)
+            root = layout.expand(root, rests)
+            coords = [c for c, (_, n) in zip(coords, positions) for _ in range(n)]
+            place(coords)
+            checked = [start + k + 1 for i, (start, n) in enumerate(positions) if i + 1 in checked for k in range(n)]
+            issues = [dict(h, index=positions[h["index"]][0]) for h in issues]
+            places = [p for p, (_, n) in zip(result["places"], positions) for _ in range(n)]
+            self.update(layout=None, measures=len(coords))
+            try:
+                rev, _ = self.draw(root)
+            except Problem:
+                self.check()
+                self.update(layout=None, measures=0, completed_pages=0, skipped=[])
+                shutil.rmtree(self.source, ignore_errors=True)
+                shutil.rmtree(self.folder.parent / "segments", ignore_errors=True)
+                return False
+        bars = music.inspect(root)
+        held = {h["index"] for h in issues}
+        for i, bar in enumerate(bars):
+            faults = [text for text in bar["issues"] if text != "長休符の小節数"]
+            if faults and i not in held:
+                issues.append({"index": i, "reason": "、".join(faults), "structure": True})
+                held.add(i)
+        for h in warnings:
+            i = result["pairs"].get(h["index"]) if h.get("reason") == batches.MOVEMENT and recognized is not None else None
+            if i is not None:
+                i = i if self.s.get("layout") else layout.spans(len(result["coords"]), rests)[i][0]
+                issues.append({"index": i, "reason": h["reason"], "boundary": True})
+                held.add(i)
+        first = pages[0]
+        if first["number"] == 1 and coords and coords[0]["page"] == 1:
+            scan_part.check_label(first["row"], coords[0]["box"], first["path"], self.check)
+        write_json(self.folder / "mapping.json", [p["row"] for p in pages])
+        if any(p["row"].get("navigation") for p in pages):
+            issues.append({"index": 0, "scope": "score", "deferred": True, "structure": True,
+                           "reason": clear_score.NAVIGATION})
+        mapping = read_json(self.folder / "mapping.json")
+        for i, reason in staff_context.label_holds(root, mapping, read_json(self.source / "map.json"), self.check):
+            issues.append({"index": i, "reason": reason})
+            held.add(i)
+        checked = [n for n in checked if n - 1 not in held]
+        clear_score.keep_pages(
+            self.folder,
+            images,
+            [p["row"] for p in pages],
+            coords,
+            places,
+            self.s["skipped"],
+            self.s["fingerprint"],
+        )
+        write_json(self.folder / "mapping.json", [p["row"] for p in pages])
+        shutil.rmtree(self.folder / "scan", ignore_errors=True)
+        self.update(
+            best=rev,
+            initial=rev,
+            holds=issues,
+            mapped=len(bars) == len(coords),
+            checked=checked,
+            unchecked=len(bars) - len(checked),
+            notes_audited=True,
+            metadata=notation.metadata(root),
+            vision=f"原譜の直接計測 {len(checked)}区間",
+            reason="照合終了" if len(checked) == len(bars) else f"要確認 {len(bars) - len(checked)}区間",
+        )
+        return True
 
     def printed_route(self, root, coords, labels, bars, original):
         from . import printed
@@ -495,14 +673,16 @@ class Pipeline:
             checked = [n for n in self.s.get("checked", []) if n not in blocked]
             self.update(holds=holds, checked=checked, unchecked=self.s["measures"]-len(checked))
 
-    def audit(self, bars, *, resumed=False):
+    def audit(self, bars, *, resumed=False, readings=None):
         if any(h.get("division_repair") for h in self.s.get("holds", ())):
             self.update(holds=self.clear_offers(), reason="音価単位を換算した候補です。自動変更を停止しました")
             return
         if resumed:
             self.recheck_techniques(bars)
         if not self.s.get("notes_audited"):
-            bars = self.recover(bars, new_import=not resumed)
+            # Recognizing pages again at two more sizes only helps bars that are still in doubt.
+            if not readings or len(clear_score.confirmed(readings, score(self.folder / self.s["best"]))) < len(bars):
+                bars = self.recover(bars, new_import=not resumed)
             self.update(notes_audited=True)
         self.recheck_expressions()
         fresh = not resumed and not any(self.s.get(key) for key in (
@@ -512,6 +692,12 @@ class Pipeline:
         # previously offered pitch before allowing the user to act on it.
         self.update(holds=self.clear_offers())
         rev = self.s["best"]
+        # A repair may have changed a bar: compare the current edition.
+        agreed = clear_score.confirmed(readings, score(self.folder / rev)) if readings else ()
+        if agreed and not self.s.get("checked"):
+            held = {h["index"] for h in self.s["holds"]}
+            sure = sorted(i + 1 for i in agreed if i < len(bars) and i not in held and not bars[i]["issues"])
+            self.update(checked=sure, unchecked=len(bars) - len(sure))
         if self.service and self.s["calls"] < limit("INFERENCES", float("inf")) and (self.folder / rev / "score.mscz").exists():
             cfg = reader.available(self.service)
             if cfg:
@@ -534,6 +720,8 @@ class Pipeline:
         holds = list(self.s["holds"])
         for i in order:
             original, drawn = features[i]
+            if i + 1 in self.s["checked"]:
+                continue
             if (not original or not drawn) and not bars[i]["issues"]:
                 holds.append({"index": i, "reason": "記号の対応を確定できません", "fallback": True})
             elif original and drawn and original != drawn:

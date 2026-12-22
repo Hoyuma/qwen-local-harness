@@ -149,12 +149,14 @@ def sounding_scope(measures, pitch, check):
             yield index
 
 
-def holds(root, pages, coords, source, drawn, check):
-    """Compare both sides of the same system/page transition, not the XML offset alone."""
+def label_holds(root, pages, coords, check):
+    """A printed transposing instrument without its transposition in the score."""
     if len(root.findall("part")) != 1:
         return
     measures = root.findall("part/measure")
     if len(coords) != len(measures) or not measures or root.find(".//multiple-rest") is not None:
+        return
+    if coords[0]["page"] > len(pages):
         return
     page = pages[coords[0]["page"]-1]
     label = page.get("transposing_label")
@@ -162,6 +164,16 @@ def holds(root, pages, coords, source, drawn, check):
         yield 0, PART
         for i in sounding_scope(measures, label[2], check):
             yield i, PART
+
+
+def holds(root, pages, coords, source, drawn, check):
+    """Compare both sides of the same system/page transition, not the XML offset alone."""
+    if len(root.findall("part")) != 1:
+        return
+    measures = root.findall("part/measure")
+    if len(coords) != len(measures) or not measures or root.find(".//multiple-rest") is not None:
+        return
+    yield from label_holds(root, pages, coords, check)
     if any(node.text != "1" for node in root.findall(".//staves")):
         return
     active = list(openings(measures))

@@ -34,6 +34,10 @@ def source_pages(folder, state):
 def symbols(part, j, boxes, counts=None):
     """Use OMR centers only when systems, staff and stack boundaries agree."""
     empty = [[] for _ in boxes]
+    measured = part / "places.json"
+    if measured.is_file():
+        rows = pipeline.read_json(measured)[j]
+        return [[tuple(item) for item in row] for row in rows] if len(rows) == len(boxes) else empty
     books = list(part.glob("omr/**/*.omr"))
     if len(books) != 1:
         return empty

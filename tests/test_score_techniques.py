@@ -214,6 +214,7 @@ class Playing(unittest.TestCase):
         n = returned.find(".//note")
         n.find("notations").remove(n.findall("notations/technical")[1])
         def write_returned(argv, *args):
+            self.assertEqual(argv[0], "ms")
             Path(argv[2]).write_bytes(ET.tostring(returned))
             return 0
         with tempfile.TemporaryDirectory() as name:
