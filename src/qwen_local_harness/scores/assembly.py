@@ -1,7 +1,6 @@
 """Verify Audiveris sheet/page references and assemble compatible score-partwise fragments."""
 
 import re
-import zipfile
 from xml.etree import ElementTree as ET
 
 from . import music
@@ -73,8 +72,7 @@ def append_score(root, other, new_page):
 
 
 def read_book(archive_path, exports, count):
-    with zipfile.ZipFile(archive_path) as archive:
-        music.members(archive, 256 << 20)
+    with music.verified_export(archive_path, "book.xml", 256 << 20) as archive:
         require(archive.getinfo("book.xml").file_size < 4 << 20)
         book = music.parse(archive.read("book.xml"))
     ordered = exports_in_order(book, exports, count)

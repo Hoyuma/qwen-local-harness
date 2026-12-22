@@ -4,6 +4,8 @@ import copy
 import json
 import re
 import zipfile
+import zlib
+from contextlib import contextmanager
 from fractions import Fraction as Q
 from pathlib import PurePosixPath
 from xml.etree import ElementTree as ET
@@ -56,11 +58,28 @@ def members(archive, limit=64 << 20):
     return names
 
 
+@contextmanager
+def verified_export(path, required, limit):
+    """Reject incomplete converter output, including damaged side files, before use."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            names = members(archive, limit)
+            require(required in names and archive.getinfo(required).file_size > 0,
+                    "OMR または MXL の ZIP に必要な項目がありません。保存先を確認してください")
+            # Check the cumulative uncompressed size and paths before streaming CRCs.
+            require(all(not info.flag_bits & 1 and info.compress_type in
+                        (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED) for info in archive.infolist()),
+                    "OMR または MXL の ZIP 形式を確認してください")
+            require(archive.testzip() is None, "OMR または MXL の ZIP に破損した項目があります")
+            yield archive
+    except (zipfile.BadZipFile, EOFError, KeyError, NotImplementedError, zlib.error):
+        raise Problem("OMR または MXL の ZIP を読み戻せません。保存先を確認してください") from None
+
+
 def read_score(path):
     require(0 < path.stat().st_size <= LIMIT)
     if path.suffix.lower() == ".mxl":
-        with zipfile.ZipFile(path) as archive:
-            members(archive)
+        with verified_export(path, "META-INF/container.xml", 64 << 20) as archive:
             refs = parse(archive.read("META-INF/container.xml")).findall(".//{*}rootfile")
             require(len(refs) == 1, "MXL の楽譜が一意ではありません")
             name = refs[0].attrib["full-path"]
