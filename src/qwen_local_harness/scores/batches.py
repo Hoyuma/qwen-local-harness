@@ -11,6 +11,7 @@ from xml.etree import ElementTree as ET
 from ..workspace import atomic_write
 from . import adapters, compare, courtesy, geometry, music, paper, partition, recognition
 from .assembly import append_score
+from .division_repair import repair_audiveris
 from .music import Problem, require
 
 BATCH = 4
@@ -91,10 +92,16 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update, cache
     root = music.parse(raw)
     marker = folder / "movements.json"
     boundaries = json.loads(marker.read_bytes()) if marker.exists() else []
-    extra = recognition.supplement(folder, root, coords) if not boundaries and not export_only else []
+    # Only fresh Audiveris output is eligible. Preserve the original bytes,
+    # and do not combine a timing correction with other automatic repairs.
+    correction = repair_audiveris(root) if not boundaries and not export_only else None
+    division = None
+    if correction:
+        root, division = correction
+    extra = recognition.supplement(folder, root, coords) if not boundaries and not export_only and not division else []
     total = len(music.inspect(root))
     repaired, conflict = [], None
-    if (not boundaries and not extra and len(root.findall("part")) == 1
+    if (not division and not boundaries and not extra and len(root.findall("part")) == 1
             and total < len(coords) <= music.MAX_BARS):
         repaired, conflict = partition.repair(folder, root, coords, paths, choices, check, update, cache)
         if repaired:
@@ -102,7 +109,7 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update, cache
     if conflict is None and len(root.findall("part")) == 1 and not aligned_pages(root, coords, len(pages)):
         coords = geometry.remap(folder, folder / "source", paths, total, source=True, check=check) or coords
     reminders = []
-    if not export_only and not repaired and not boundaries and not extra and aligned_pages(root, coords, len(pages)):
+    if not division and not export_only and not repaired and not boundaries and not extra and aligned_pages(root, coords, len(pages)):
         extra = recognition.tails(folder, root, coords, paths, check)
         recognition.join_stems(folder, root, coords, paths, extra, check)
         if not extra and not skipped and len(pages) > 1 and not any("stem_split" in c for c in coords):
@@ -120,6 +127,7 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update, cache
         "extra": extra,
         "repaired": repaired,
         "courtesy": reminders,
+        "division": division,
         "conflict": conflict,
         "boundaries": boundaries,
         "total": total,
@@ -227,6 +235,29 @@ def prepare(folder, state, check, update, cache=None):
                 "保存した認識結果が変わっています",
             )
             raw = music.parse(raw_bytes)
+            # On resume, derive the conversion and its hold from the raw
+            # export again. Missing/altered metadata must never clear a hold.
+            if record.get("division") is not None or any(
+                (d.text or "").strip() == "0" for d in raw.iter("divisions")
+            ):
+                candidate = repair_audiveris(raw)
+                require(
+                    candidate and not record["boundaries"] and not record.get("export_only")
+                    and candidate[1] == record.get("division")
+                    and candidate[1]["bars"] == record["total"]
+                    and ET.tostring(initial) == ET.tostring(candidate[0]),
+                    "認識結果の音価単位を再検証できません。原譜を確認してください",
+                )
+                issues.append({
+                    "scope": "score", "index": count, "boundary": True, "deferred": True,
+                    "structure": True, "division_repair": candidate[1]["factor"], "reason": candidate[1]["reason"],
+                })
+                # Older consumers only inspect per-bar holds.
+                for i in range(record["total"]):
+                    issues.append({
+                        "index": count + i, "deferred": True, "structure": True,
+                        "division_repair": candidate[1]["factor"], "reason": candidate[1]["reason"],
+                    })
             size += max(len(raw_bytes), (part / "initial.musicxml").stat().st_size)
             require(
                 size <= music.BOOK_LIMIT and count + record["total"] <= music.MAX_BARS,

@@ -321,7 +321,7 @@ class Proof:
         return music.inspect(new)
 
     def measure(self, i, bars):
-        from . import directed
+        from . import directed, rhythm
         from .pipeline import crop, limit
 
         source = self.views.source(i)
@@ -347,6 +347,17 @@ class Proof:
             finding = answer["finding"]
             drawn = crop(self.p.folder / rev, i)
             a, b = compare.feature(small, bar), compare.feature(drawn, bar)
+            if change := rhythm.delta(bar, small, drawn):
+                n, _, target, *_ = change
+                value = bar["events"][n]["event_id"]+"="+target
+                if (finding not in ("match", "rhythm", "uncertain") or turn == passes
+                        or headings or answer["missing"]
+                        or (answer["correction"] and (finding != "rhythm" or answer["correction"] != value))):
+                    raise reader.Incomplete("音価候補と小節の回答を再確認してください")
+                proposal = review.confirmed_duration(self.ask, (i, small, drawn), bar, rev, change)
+                self.candidate()
+                self.p.offer(i, proposal)
+                raise reader.Incomplete("音価候補を採用後に再照合してください")
             advisory = compare.advisory_delta(bar, a, b)
             delta = advisory or compare.octave_delta(bar, a, b)
             if delta:
@@ -404,6 +415,8 @@ class Proof:
             evidence = next(compare.evidence(bar, a, b), None)
             if evidence and evidence[1] == "set_alter":
                 raise reader.Incomplete("臨時記号と対象音を個別に確認してください")
+            if evidence and evidence[1] == "set_duration":
+                raise reader.Incomplete("音価と対象音を個別に確認してください")
             suspect = (
                 finding != "match"
                 or missing
@@ -425,6 +438,8 @@ class Proof:
                 if proposal and proposal["action"] == "set_pitch" and compare.pitch_check(bar):
                     raise reader.Incomplete("音高の提案を符頭・臨時記号の計測で確認できません")
             if proposal:
+                if proposal["action"] == "set_duration":
+                    raise reader.Incomplete("音価の変更を原譜で確認できません")
                 self.candidate()
                 self.p.change(i, proposal, False)
                 if self.s["best"] != rev:
@@ -441,6 +456,8 @@ class Proof:
                 )
             if reason := compare.uncertainty(bar, a, b):
                 raise reader.Incomplete(reason)
+            if bar.get("rhythm_check"):
+                raise reader.Incomplete("小節の拍数と音価を確認してください")
             return bars
         raise reader.Incomplete("修正後の再照合が巡回上限に達しました")
 

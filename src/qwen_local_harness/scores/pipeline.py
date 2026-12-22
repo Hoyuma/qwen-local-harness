@@ -23,6 +23,7 @@ from . import (
     reader,
     recovery,
     review,
+    rhythm,
 )
 from .. import score_activity
 from .music import Problem, require
@@ -168,7 +169,8 @@ class Pipeline:
         )
         self.check()
         original = None
-        if aligned and coords and len(root.findall("part")) == 1 and len(root.find("part")) == len(coords):
+        corrected_unit = any(h.get("division_repair") for h in issues)
+        if not corrected_unit and aligned and coords and len(root.findall("part")) == 1 and len(root.find("part")) == len(coords):
             self.update(stage="原譜の段割りと長休符を照合")
             original = copy.deepcopy(root)
 
@@ -249,6 +251,9 @@ class Pipeline:
             unchecked=len(bars),
             metadata=notation.metadata(root),
         )
+        if corrected_unit:
+            self.update(reason="音価単位を換算した候補です。自動変更を停止しました")
+            return
         if self.s.get("kind") in ("pdf", "png", "jpeg"):
             from .printed import page_labels
             path = self.folder / "mapping.json"
@@ -427,6 +432,9 @@ class Pipeline:
         return bars
 
     def audit(self, bars, *, resumed=False):
+        if any(h.get("division_repair") for h in self.s.get("holds", ())):
+            self.update(holds=self.clear_offers(), reason="音価単位を換算した候補です。自動変更を停止しました")
+            return
         if not self.s.get("notes_audited"):
             bars = self.recover(bars, new_import=not resumed)
             self.update(notes_audited=True)
@@ -435,7 +443,7 @@ class Pipeline:
         )) and self.s.get("operation") not in ("resume", "recheck")
         # On resume, require a fresh independent model reading for a
         # previously offered pitch before allowing the user to act on it.
-        self.update(holds=[h for h in self.s["holds"] if not h.get("advisory")])
+        self.update(holds=self.clear_offers())
         rev = self.s["best"]
         if self.service and self.s["calls"] < limit("INFERENCES", float("inf")) and (self.folder / rev / "score.mscz").exists():
             cfg = reader.available(self.service)
@@ -450,7 +458,8 @@ class Pipeline:
         proposals = {}
         offline_sharps = {}
         octave = {i for i in order if compare.octave_delta(bars[i], *features[i])}
-        advisory = {i for i in order if compare.advisory_delta(bars[i], *features[i])}
+        timed = {i for i in order if bars[i].get("rhythm_check")}
+        advisory = timed | {i for i in order if compare.advisory_delta(bars[i], *features[i])}
         targeted = octave | advisory
         # Geometry alone may still be used by a fresh, offline job. Never
         # downgrade a model-assisted check on disagreement or resumption.
@@ -465,6 +474,8 @@ class Pipeline:
             if i in targeted and assisted:
                 continue
             for n, action, before, after, why in compare.evidence(bars[i], original, drawn):
+                if action == "set_duration":
+                    continue
                 candidate = review.propose(bars[i], rev, bars[i]["events"][n], action, before, after, why)
                 if action == "set_alter":
                     if fresh and len(bars[i]["events"]) == 1:
@@ -477,10 +488,7 @@ class Pipeline:
         # Save the model's untrusted deltas with the exact revision. Resume only unvisited bars.
         evaluated = sorted(set(self.s.get("checked", [])))
         errors = []
-        if self.s.get("survey_rev") == rev:
-            for i, p in self.s.get("pending", []):
-                if i not in targeted and p.get("action") == "set_duration":
-                    proposals.setdefault(i, music.proposal(json.dumps(p), rev, bars[i]))
+        # No pitch or duration from a previous run can bypass a new visual check.
         remaining = set(range(len(bars))) - {n - 1 for n in evaluated}
         priorities = {index: n for n, index in enumerate(order)}
         groups = [
@@ -538,6 +546,8 @@ class Pipeline:
                 continue
             unavailable = False
             uncertain = {i: reason for i in indices if (reason := compare.uncertainty(bars[i], *features[i]))}
+            for i in timed.intersection(indices):
+                uncertain.setdefault(i, "音価候補は原譜で確認してください")
             evaluated = sorted(set(evaluated) | {i + 1 for i in indices if i not in uncertain})
             for i, p in suggested:
                 if i not in targeted and p["action"] in ("set_pitch", "set_alter"):
@@ -624,10 +634,13 @@ class Pipeline:
 
     def offer(self, i, p):
         """A new local comparison is never permission to edit or rebase."""
-        if self.s["best"] != p["revision"]:
-            row = {"index": i, "reason": "版が変わったため音高候補を再確認してください", "retry": True}
+        if p["action"] == "set_duration" and self.protected_duration(i):
+            row = {"index": i, "reason": "手修正または保留があるため音価は変更しません", "retry": True}
+        elif self.s["best"] != p["revision"]:
+            row = {"index": i, "reason": "版が変わったため候補を再確認してください", "retry": True}
         else:
-            row = {"index": i, "reason": "音高候補を原譜と確認してください", "proposal": p,
+            title = "音価" if p["action"] == "set_duration" else "音高"
+            row = {"index": i, "reason": title+"候補を原譜と確認してください", "proposal": p,
                    "advisory": self.comparison_id(i, p)}
         if row not in self.s["holds"]:
             self.update(holds=self.s["holds"] + [row])
@@ -660,10 +673,32 @@ class Pipeline:
                 require(after[1] == before[1], "対象外の記号が変化しました")
         return candidate
 
+    def protected_duration(self, i):
+        for h in self.s.get("history", []):
+            affected = h.get("proposal", {}).get("directed", {})
+            if h.get("manual") and (h.get("index") == i or i in affected or str(i) in affected):
+                return True
+        return any(h.get("deferred") and (h.get("index") == i or h.get("scope") == "score")
+                   for h in self.s["holds"])
+
+    def clear_offers(self, *, remaining=None):
+        """Invalidate stale suggestions, never a user's decision to defer."""
+        holds = []
+        for h in self.s["holds"] if remaining is None else remaining:
+            if not h.get("advisory") and h.get("proposal", {}).get("action") != "set_duration":
+                holds.append(h)
+            elif h.get("deferred"):
+                holds.append({"index": h["index"], "reason": "本人が保留した候補です", "deferred": True})
+            elif remaining is not None:
+                holds.append({"index": h["index"], "reason": "版変更のため候補を再確認してください", "retry": True})
+        return holds
+
     def verify_offer(self, i, p, advisory):
         from . import signature
+        if p["action"] == "set_duration":
+            require(not self.protected_duration(i), "手修正または保留のある小節です")
         require(p["revision"] == self.s["best"] and advisory == self.comparison_id(i, p),
-                "音高候補または比較対象が変わっています")
+                "候補または比較対象が変わっています")
         for path in (self.folder.parent / "original", self.folder / "input"):
             with adapters.safe(path).open("rb") as saved:
                 value = hashlib.file_digest(saved, lambda: signature(self.s["kind"], self.s["pages"]))
@@ -672,13 +707,15 @@ class Pipeline:
     def change(self, i, p, manual, *, advisory=None):
         rev = self.s["best"]
         require(p["revision"] == rev, "古い版の提案です")
+        timing = p["action"] == "set_duration"
+        require(not timing or (manual and advisory is not None), "音価は再照合後に個別に採用してください")
         if advisory is not None:
             require(manual)
             self.verify_offer(i, p, advisory)
         root = score(self.folder / rev)
         bars = music.inspect(root)
         bar = bars[i]
-        new = music.apply(root, bars, i, p, unmarked=advisory is not None)
+        new = music.apply(root, bars, i, p, unmarked=advisory is not None and not timing)
         self.update(stage="候補を再描画", target=[i + 1])
         candidate = self.validated_render(new, i)
         actual = music.inspect(new)
@@ -695,11 +732,25 @@ class Pipeline:
             and str(p["after"]) == after
             for n, action, _, after, _ in compare.evidence(bar, source, drawn)
         )
-        if advisory is not None:
+        if advisory is not None and timing:
+            change = rhythm.delta(bar, original, crop(self.folder / rev, i))
+            require(change and bar["events"][change[0]]["event_id"] == p["event_id"]
+                    and change[1:3] == (p["before"], p["after"]), "音価と原譜の対応を確認できません")
+            result = rhythm.read(crop(self.folder / candidate, i), actual[i])
+            require(result and result[0] == rhythm.read(original, bar)[0]
+                    and result[0] == [e["duration"] for e in actual[i]["events"]]
+                    and actual[i]["end"] == actual[i]["expected"] and not actual[i]["issues"],
+                    "再描画と原譜の音価が一致しません")
+            for version, expected in ((rev, bar), (candidate, actual[i])):
+                measures = proof.native(self.folder / version).findall("./Score/Staff/Measure")
+                require(len(measures) == len(bars))
+                rhythm.verify_native(measures[i], expected)
+            self.verify_offer(i, p, advisory)
+        elif advisory is not None:
             delta = compare.advisory_delta(bar, source, drawn)
             verified = (delta and bar["events"][delta[0]]["event_id"] == p["event_id"]
                         and delta[1:4] == (p["action"], p["before"], p["after"]))
-        if verified and (advisory is not None or (not manual and p["action"] == "set_pitch")):
+        if not timing and verified and (advisory is not None or (not manual and p["action"] == "set_pitch")):
             # A successful export alone says nothing about the pitches imported by Studio.
             for version, expected in ((rev, bar), (candidate, actual[i])):
                 native = proof.native(self.folder / version)
@@ -709,7 +760,7 @@ class Pipeline:
                     verified &= heard == [str(recovery.midi_pitch(e["pitch"])) for e in expected["events"]]
                 else:
                     verified = False
-        if advisory is not None:
+        if advisory is not None and not timing:
             require(verified and source == changed and source != drawn and not actual[i]["issues"],
                     "音高候補と再描画の一致を確認できません")
             self.verify_offer(i, p, advisory)
@@ -741,10 +792,7 @@ class Pipeline:
         changed = {int(index) + 1 for index in affected}
         checked = [n for n in self.s.get("checked", []) if n not in changed]
         # Never expose a previous edition's suggestion as an actionable item.
-        holds = [
-            {"index": h["index"], "reason": "版変更のため音高を再確認してください", "retry": True}
-            if h.get("advisory") else h for h in holds
-        ]
+        holds = self.clear_offers(remaining=holds)
         self.update(
             checked=checked,
             unchecked=self.s["measures"] - len(checked),
@@ -759,6 +807,9 @@ class Pipeline:
 
     def work(self, operation, item=None):
         self.check()
+        if operation in ("focus", "focus_accept", "apply", "recheck"):
+            require(not any(h.get("division_repair") for h in self.s.get("holds", ())),
+                    "換算後の音価を原譜と確認し、換算の保留をすべて解消してください")
         if operation == "start":
             self.prepare()
         elif operation == "focus":
@@ -779,8 +830,8 @@ class Pipeline:
             bars = music.inspect(score(self.folder / self.s["best"]))
             holds = [
                 h
-                for h in self.s["holds"]
-                if not h.get("advisory") and (h.get("layout")
+                for h in self.clear_offers()
+                if (h.get("layout")
                 or h.get("boundary")
                 or h.get("deferred")
                 or h.get("proposal")
