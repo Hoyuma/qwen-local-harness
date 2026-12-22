@@ -56,6 +56,13 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update, cache
     paths = [folder / f"p{i}.png" for i in range(len(pages))]
     update(stage="五線と小節線を検出")
     coords = compare.map_pages((adapters.load(p) for p in paths), folder / "source", check)
+    from .counts import scan_page
+    for i, row in enumerate(pages, 1):
+        if not row.get("navigation_read") and not row.get("navigation"):
+            labels = scan_page(adapters.load(paths[i-1]), (c["box"] for c in coords if c["page"] == i), check)
+            if labels:
+                row["scanned_counts"] = [label for label, _ in labels]
+                row.setdefault("omr_digits", []).extend(box for _, box in labels)
     if kind == "pdf":
         from .printed import placement
         for i, row in enumerate(pages, 1):

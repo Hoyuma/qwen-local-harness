@@ -19,7 +19,8 @@ def placement(coords, label):
         h = bottom - y
         # A word such as "times" can overhang the end by one staff space.
         # Keep its centre and most of the label inside the same measure.
-        margin = min(h / 8, (right-left) / 4) if text.startswith("×") else h / 12
+        scanned = len(pages) == 2 and pages[1] == "scan"
+        margin = min(h / (6 if scanned else 8), (right-left) / 4) if text.startswith("×") else h / 12
         if y - h / 4 <= top <= y + h / 3 and x <= left < right and left < end and right <= end + margin:
             if not text.startswith("×") or left > x + (end - x) / 2:
                 matches.append(i)
@@ -48,6 +49,10 @@ def page_labels(pages, selection):
             if len(labels) == 512 or row["page"] not in positions:
                 return [["uncertain", 0, 0, 0]]
             labels.append([*label, positions[row["page"]]])
+        for label in row.get("scanned_counts", []):
+            if len(labels) == 512 or row["page"] not in positions or row.get("navigation"):
+                return [["uncertain", 0, 0, 0]]
+            labels.append([*label, positions[row["page"]], "scan"])
     return labels
 
 
@@ -128,7 +133,7 @@ def recover(root, coords, labels, crop):
     bars = root.findall("part/measure")
     if not aligned(root, coords):
         return [[0, "原譜の反復・移動標識と段の対応を確認してください"]]
-    holds, totals, jumps = [], {}, []
+    holds, totals, jumps, scans = [], {}, [], set()
     for label in labels:
         i = placement(coords, label)
         text = label[0]
@@ -136,6 +141,8 @@ def recover(root, coords, labels, crop):
             return [[0, "原譜の反復・移動標識の位置を確認してください"]]
         if re.fullmatch(r"× ?[0-9]{1,5}", text):
             totals.setdefault(i, []).append(int(text[1:]))
+            if label[-1] == "scan":
+                scans.add(i)
         else:
             start, _, end, _ = coords[i]["box"]
             if text in ("Segno", "Coda", "\ue047", "\ue048") and label[1] > start+(end-start)/3:
@@ -160,7 +167,7 @@ def recover(root, coords, labels, crop):
                 and not conflicts and all(h["total"] == n for h in hints)
                 and (i in scanned or compare.repeat_dots(crop(i), "backward"))):
             ends[0].set("times", str(n))
-            origin = "画像の倍率記号" if i in scanned else "原譜の印字"
+            origin = "画像の合計表記" if i in scans else "画像の倍率記号" if i in scanned else "原譜の印字"
             holds.append([i, f"{origin}と終端の反復点から合計{n}回を提案。回数を確認してください"])
         else:
             holds.append([i, "印字回数と反復の終端・重複・合計回数を確認してください"])
