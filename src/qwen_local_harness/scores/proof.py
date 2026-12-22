@@ -295,7 +295,9 @@ class Proof:
                 if height != ("higher" if a[n][0] < b[n][0] else "lower"):
                     raise reader.Incomplete("符頭の上下関係と計測が一致しません")
                 self.candidate()
-                self.p.change(i, review.propose(bar, rev, bar["events"][n], action, before, after, why), False)
+                proposal = review.propose(bar, rev, bar["events"][n], action, before, after,
+                                          why + "。画像モデルの高低判定と一致")
+                self.p.change(i, proposal, False)
                 if self.s["best"] == rev:
                     raise reader.Incomplete("修正候補を再描画で確認できません")
                 from .pipeline import score

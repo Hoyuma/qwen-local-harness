@@ -432,6 +432,10 @@ class Pipeline:
             key=lambda i: not (bars[i]["issues"] or features[i][0] != features[i][1]),
         )
         proposals = {}
+        octave = {i for i in order if compare.octave_delta(bars[i], *features[i])}
+        # Geometry alone may still be used by a fresh, offline job. Never
+        # downgrade a model-assisted check on disagreement or resumption.
+        assisted = self.service is not None or self.s.get("calls") or self.s.get("survey_rev")
         holds = list(self.s["holds"])
         for i in order:
             original, drawn = features[i]
@@ -439,6 +443,8 @@ class Pipeline:
                 holds.append({"index": i, "reason": "記号の対応を確定できません", "fallback": True})
             elif original and drawn and original != drawn:
                 holds.append({"index": i, "reason": "原譜と描画で記号の位置または形が異なります"})
+            if i in octave and assisted:
+                continue
             for n, action, before, after, why in compare.evidence(bars[i], original, drawn):
                 proposals[i] = review.propose(bars[i], rev, bars[i]["events"][n], action, before, after, why)
         seen = {(h["index"], h["reason"]) for h in self.s["holds"]}
@@ -449,7 +455,8 @@ class Pipeline:
         errors = []
         if self.s.get("survey_rev") == rev:
             for i, p in self.s.get("pending", []):
-                proposals.setdefault(i, music.proposal(json.dumps(p), rev, bars[i]))
+                if i not in octave:
+                    proposals.setdefault(i, music.proposal(json.dumps(p), rev, bars[i]))
         remaining = set(range(len(bars))) - {n - 1 for n in evaluated}
         priorities = {index: n for n, index in enumerate(order)}
         groups = [
@@ -457,7 +464,7 @@ class Pipeline:
         ]
         # Split out geometric octave candidates. One image call per group, still
         # subject to the same per-job inference cap, cancellation and resume ledger.
-        focused = {i for i in remaining if compare.octave_delta(bars[i], *features[i])}
+        focused = remaining & octave
         groups = [[i for i in group if i not in focused] for group in groups]
         groups.extend([i] for i in sorted(focused))
         groups = sorted(

@@ -137,6 +137,7 @@ class Ledger(unittest.TestCase):
             reviewer.views.render.return_value = self.right
             def adopt(i, proposal, manual):
                 self.assertFalse(manual)
+                self.assertIn("モデル", proposal["evidence"])
                 self.assertEqual((proposal["revision"], proposal["after"]), ("r0", "B4"))
                 reviewer.s["best"] = "r1"
             p.change.side_effect = adopt
@@ -153,6 +154,34 @@ class Ledger(unittest.TestCase):
                 else:
                     self.assertEqual(proof.Proof.measure(reviewer, 0, [self.bar])[0]["events"][0]["pitch"], "B4")
                     self.assertEqual(reviewer.ask.call_count, 3)
+
+    def test_rejected_height_cannot_be_replayed_by_geometry_or_resume(self):
+        from threading import Event
+        from qwen_local_harness.scores import pipeline
+        import os
+        stale = review.propose(self.bar, "r0", self.bar["events"][0], "set_pitch", "B5", "B4", "旧候補")
+        for raw, calls, changes in [('{"source":"lower"}', 0, 1), ('{"source":"same"}', 0, 0),
+                                    ('{"source":"unknown"}', 0, 0), ('invalid', 0, 0),
+                                    ('{"source":"lower"}', 1, 0)]:
+            state = dict(choices={}, best="r0", calls=calls, holds=[], checked=[], notes_audited=True,
+                         pending=[[0, stale]], survey_rev="r0", rejected=[])
+            service = Mock()
+            service.sources.config.return_value = ({"host": "127.0.0.1"}, None)
+            service.generate.return_value = response("completed", choices=[{"message": {"content": raw}}])
+            with tempfile.TemporaryDirectory() as d:
+                job = pipeline.Pipeline(service, Path(d), state, state.update, Event(), None)
+                with (patch.object(review.runtime, "props", return_value={"vision": True, "n_ctx": 65536}),
+                      patch.dict(os.environ, QWEN_SCORE_INFERENCES="1"),
+                      patch.object(pipeline, "score", return_value=self.root),
+                      patch.object(pipeline, "crop", side_effect=[self.left, self.right]*2),
+                      patch.object(job, "change") as change):
+                    job.audit([self.bar])
+                    self.assertEqual(change.call_count, changes)
+                    self.assertEqual(state["unchecked"], 1)
+                    self.assertEqual(state["best"], "r0")
+                    self.assertFalse(state["pending"])
+                    if changes:
+                        self.assertIn("モデル", change.call_args.args[1]["evidence"])
 
     def test_zip_error_is_actionable_without_exposing_log(self):
         with tempfile.TemporaryDirectory() as folder:
