@@ -302,6 +302,13 @@ class Service:
         try:
             data = await read(request)
             op = data.pop("op")
+            if op == "score_profile":
+                from .score_profile import settings
+                try:
+                    with self.lock:
+                        return JSONResponse(settings(self.sources, data))
+                except (AttributeError, ValueError, KeyError, OSError, TypeError):
+                    return response("refused", 409, message="楽譜用のモデル設定を確認してください")
             if op == "score":
                 try:
                     session = request.headers.get("x-qwen-console")

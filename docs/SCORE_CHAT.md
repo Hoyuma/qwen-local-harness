@@ -30,7 +30,7 @@ Windows の常駐版 Qwen Local で利用します。サービスなしの閲覧
 - [Audiveris](https://audiveris.github.io/audiveris/_pages/guides/advanced/cli/) と [MuseScore Studio](https://handbook.musescore.org/en_gb/appendix/command-line-usage) の Windows 実行ファイル。確認した版はそれぞれ 5.11.0 Console と 4.6.5。Audiveris の文字 OCR は無効です。画像対応の Qwen が表題部と演奏指示を読みます。歌詞や自由な注記は手で確認してください。
 - PDF は任意依存の pypdfium2 が必要です。導入する場合は所有者の了承後、利用する Python で `python -m pip install "pypdfium2>=5.15,<6"`。画像だけなら不要です。プログラムが追加ソフトやモデルをインストールすることはありません。
 - 添付欄の「変換ソフトを診断」で版と候補を確認できます。設定する場合は起動前に環境変数 `QWEN_SCORE_AUDIVERIS` と `QWEN_SCORE_MUSESCORE` に信頼できるローカルの exe の絶対パスを入れます。PATH、一般的なインストール先、ユーザー領域の QwenLocal、アプリ登録情報も探索します。バッチファイル、共有フォルダー、リンクは対象外です。
-- 画像校正は稼働中のローカル画像対応プロファイルに限ります。既存の推論キューを使い、通常の画像質問と同様に汎用ツールは渡しません。未起動、画像非対応、入力枠不足なら画像校正を省き、可能な検査と描画を続けます。
+- 画像校正は[楽譜用の画像モデル](score-queue.md)で、既定は64Kです。許可設定があるときだけ専用モデルを起動し、既存のモデルは維持します。既存の推論キューを使い、通常の画像質問と同様に汎用ツールは渡しません。未起動、画像非対応、入力枠不足なら画像校正を省き、可能な検査と描画を続けます。
 
 ## 検査の範囲
 

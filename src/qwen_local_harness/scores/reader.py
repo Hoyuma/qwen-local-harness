@@ -4,6 +4,7 @@ import json
 
 from .. import runtime, vision
 from . import detail
+from .context import window, output_tokens
 from .music import require
 
 CREDITS = ("title", "subtitle", "composer", "arranger", "orchestrator", "lyricist")
@@ -25,7 +26,7 @@ GUIDE = (
     "メトロノーム tempo:quarter=100 (half,quarter,eighth,付点はquarter.等)。"
     "トリル trill:N、単音トレモロ tremolo:N:斜線数、2音間は pair:N:斜線数。"
     "連符 tuplet:N:実数:通常数、反復小節線 repeat:forward または repeat:backward、"
-    "セーニョ segno、コーダ coda。例を転記しない。無ければ空配列。"
+    "回数明記は repeat:backward:8 のように合計回数。追加回数か不明なら uncertain。セーニョ segno、コーダ coda。例を転記しない。無ければ空配列。"
 )
 
 
@@ -70,7 +71,7 @@ def ask(service, cfg, check, image, prompt, fields):
         cfg,
         "console",
         [{"role": "user", "content": content}],
-        512,
+        output_tokens(cfg.get("_score_ctx", 16384)),
         0,
         response_format={
             "type": "json_schema",
@@ -125,16 +126,17 @@ def read(image):
     )
 
 
-def survey(source, rendered, bar):
-    events = " ".join(f"{e['event_id']}={e['pitch']}({e['duration']})" for e in bar["events"])
-    require(len(events) <= 3000, "小節情報が入力枠を超過")
+def survey(source, rendered, bar, bars=None, index=0, ctx=16384):
+    data = window(bars or [bar], {index}, ctx)
+    require(data is not None, "小節情報が入力枠を超過")
     prompt = (
         "横線の上が原譜、下が再描画。両者を1小節だけ比較。上下端の短線は範囲。"
         "missing に上だけにあり下には無い記号を列挙。"
         + GUIDE
         + " finding は一致 match、音高 pitch、音価 rhythm、音数 notes、反復 repeat、記号 marks、不明 uncertain。"
         "音符の誤りがあれば correction に1件だけ n2=C#4 や n1=1/2 (四分音符単位) の形で指定、無ければ空文字。"
-        "下の認識値 " + events + " 記号 " + json.dumps(bar["marks"], ensure_ascii=False)
+        "対象は第" + str(bar.get("measure_index", index + 1)) +
+        "小節のみ。前後の声部、タイ・スラー、反復の位置、長休符を参照し、別小節は変更しない。認識値 " + data
     )
     return (
         detail.pair(source, rendered),

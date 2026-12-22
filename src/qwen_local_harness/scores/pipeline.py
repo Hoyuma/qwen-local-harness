@@ -75,6 +75,8 @@ class Pipeline:
         self.service, self.folder, self.s = service, folder, state
         self.update, self.cancelled = update, cancelled
         self.deadline = time.monotonic() + limit("SECONDS", float("inf"))
+        if service and getattr(service, "sources", None) is service:
+            service.deadline = self.deadline
         self.choices = state["choices"]
         self.source = folder / "source"
         self.readings = {}
@@ -364,7 +366,7 @@ class Pipeline:
             bars = self.recover(bars)
             self.update(notes_audited=True)
         rev = self.s["best"]
-        if self.service and (self.folder / rev / "score.mscz").exists():
+        if self.service and self.s["calls"] < limit("INFERENCES", float("inf")) and (self.folder / rev / "score.mscz").exists():
             cfg = reader.available(self.service)
             if cfg:
                 proof.Proof(self, cfg).run(bars)

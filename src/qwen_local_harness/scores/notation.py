@@ -108,7 +108,14 @@ def marks(measure):
             unit = d.findtext("beat-unit", "") + "." * len(d.findall("beat-unit-dot"))
             result.append(f"tempo:{unit}={d.findtext('per-minute', '')}")
     for node in measure.findall("barline/repeat"):
-        result.append("repeat:" + node.get("direction", ""))
+        count = node.get("times")
+        result.append("repeat:" + node.get("direction", "") + (":" + count if count else ""))
+    for node in measure.findall("barline/ending"):
+        result.append("ending:" + node.get("type", "") + ":" + node.get("number", ""))
+    for node in measure.iter("sound"):
+        for key in ("segno", "coda", "dalsegno", "tocoda", "fine", "dacapo"):
+            if key in node.attrib:
+                result.append("jump:" + key + ":" + node.get(key))
     for i, note in enumerate(measure.findall("note"), 1):
         for ornament in note.findall("notations/ornaments/*"):
             if ornament.tag == "trill-mark":
@@ -140,7 +147,7 @@ def normalize(raw):
             re.fullmatch(
                 r"(?:tempo:(?:quarter|half|eighth)\.?=(?:[2-9]\d|[12]\d\d|300)|"
                 r"trill:[1-9]\d{0,2}|(?:pair|tremolo):[1-9]\d{0,2}:[1-4]|"
-                r"tuplet:[1-9]\d{0,2}:(?:3:2|5:4|6:4|7:4|9:8|14:16)|repeat:(?:forward|backward)|segno|coda)",
+                r"tuplet:[1-9]\d{0,2}:(?:[2-9]|[1-9]\d{1,2}):[1-9]\d{0,2}|repeat:(?:forward|backward(?::(?:[2-9]|[1-9]\d{1,3}|10000))?)|segno|coda)",
                 raw,
             )
         )
@@ -259,7 +266,10 @@ def insert(measure, bar, raw):
         style = child(edge, "bar-style")
         require(style.text in (None, "regular", "light-light", "light-heavy", "heavy-light"))
         style.text = "heavy-light" if location == "left" else "light-heavy"
-        ET.SubElement(edge, "repeat", direction=value)
+        direction, _, count = value.partition(":")
+        node = ET.SubElement(edge, "repeat", direction=direction)
+        if count:
+            node.set("times", count)
     elif kind in ("trill", "tremolo", "pair", "tuplet"):
         start, *args = map(int, value.split(":"))
         require(start <= len(notes))
