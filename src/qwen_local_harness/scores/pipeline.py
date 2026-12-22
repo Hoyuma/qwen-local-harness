@@ -190,7 +190,7 @@ class Pipeline:
             rev, printed = self.first_render(root, issues)
         except Problem:
             self.check()
-            if original is None or not self.s.get("layout", {}).get("rests"):
+            if original is None or not (self.s.get("layout") or {}).get("rests"):
                 raise
             self.update(layout=None, stage="長休符の対応が不確かなため認識時の版を保持")
             issues.append(
@@ -248,10 +248,51 @@ class Pipeline:
             unchecked=len(bars),
             metadata=notation.metadata(root),
         )
+        if self.s.get("kind") == "pdf":
+            path = self.folder / "mapping.json"
+            pages = read_json(path) if path.is_file() else []
+            labels = pages[0].get("navigation") if len(pages) == 1 else None
+            if labels:
+                bars = self.printed_route(root, coords, labels, bars, original)
         if mapped:
             self.audit(bars)
         else:
             self.update(reason="小節対応が不確かなため自動変更を停止")
+
+    def printed_route(self, root, coords, labels, bars, original):
+        from . import printed
+
+        pending = {"index": 0, "scope": "score", "deferred": True, "structure": True,
+                   "reason": "原譜の反復と移動標識を確認してください"}
+        if (not self.s["mapped"] or original is None or not printed.aligned(original, coords)
+                or (self.s.get("layout") or {}).get("rests")
+                or any(h.get("repartitioned") or h.get("scope") == "score" for h in self.s["holds"])):
+            self.update(holds=self.s["holds"] + [pending])
+            return bars
+        proposed = copy.deepcopy(root)
+        notes = printed.recover(proposed, coords, labels, lambda i: crop(self.source, i))
+        holds = self.s["holds"] + [{"index": i, "reason": why, "deferred": True, "structure": True}
+                                   for i, why in notes]
+        self.update(holds=holds)
+        changed = {i: m for i, m in enumerate(proposed.find("part"))
+                   if ET.tostring(m) != ET.tostring(root.find("part")[i])}
+        if not changed:
+            return bars
+        self.update(stage="反復回数と移動標識を再描画して照合")
+        try:
+            candidate = self.validated_render(proposed, set(changed))
+            before = proof.native(self.folder / self.s["best"])
+            after = proof.native(self.folder / candidate)
+            directed.validate_native(before, after, changed)
+            printed.validate_marks(changed, after)
+            updated = music.inspect(proposed)
+        except (ValueError, OSError, ET.ParseError, zipfile.BadZipFile, Problem):
+            self.check()
+            self.update(holds=holds + [pending])
+            return bars
+        reasons = {i: [reason for j, reason in notes if i == j] for i in changed}
+        self.accept(candidate, min(changed), {"recovered": reasons, "navigation": True}, False, holds)
+        return updated
 
     def features(self, rev, bars):
         result = []
