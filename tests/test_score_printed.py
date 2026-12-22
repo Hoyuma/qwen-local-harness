@@ -233,6 +233,7 @@ class Printed(unittest.TestCase):
             text.get_charbox.side_effect = lambda j: (5+(j%7)*10, 65, 12+(j%7)*10, 80)
             raster.visible_labels(page, source, 100, 1, text, "8 times\ue0a4", [("×8", 0, 7)], row)
             self.assertNotIn("count_ink", row)
+            self.assertNotIn("isolated_counts", row)
 
     def test_separate_totals_on_one_line_and_large_glyph_runs(self):
         import re

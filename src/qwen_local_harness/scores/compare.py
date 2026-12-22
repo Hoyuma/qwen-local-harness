@@ -183,6 +183,21 @@ def glyph(crop, count):
     return out
 
 
+def right_stroke(crop, top, end, bottom, width):
+    # Reject a stem or flat merged with a narrower clef.
+    for i in range(end-width, end):
+        # Two small gaps in a scan must not turn a stem into part of a clef.
+        span = 29 if i >= end-9 else 35 if i >= end-15 else 45
+        run = 0
+        for y in range(top, bottom):
+            run += crop.getpixel((i, y)) < 145
+            if y >= top+span:
+                run -= crop.getpixel((i, y-span)) < 145
+            if run >= span-2:
+                return True
+    return False
+
+
 def wide_treble(crop, boxes):
     # A complete treble clef at a system start can span 3.3 staff spaces.
     # Only accept the extended width at the crop edge, with isolated ink,
@@ -195,29 +210,51 @@ def wide_treble(crop, boxes):
     def width_at(y):
         return sum(crop.getpixel((i, y)) < 145 for i in range(x, end))
 
-    # Reject a stem or flat merged with a narrower clef.
-    for i in range(end-25, end):
-        # Two small gaps in a scan must not turn a stem into part of a clef.
-        span = 29 if i >= end-9 else 35 if i >= end-15 else 45
-        run = 0
-        for y in range(top, bottom):
-            run += crop.getpixel((i, y)) < 145
-            if y >= top+span:
-                run -= crop.getpixel((i, y-span)) < 145
-            if run >= span-2:
-                return False
+    if right_stroke(crop, top, end, bottom, 25):
+        return False
     high = [width_at(y) for y in range(30, 57)]
     loop = [width_at(y) for y in range(99, 110)]
     return (max(high) <= 19 and sum(n >= 3 for n in high) >= 14
             and sum(20 <= n <= 43 for n in loop) >= 4 and 1 <= width_at(135) <= 12)
 
 
+def first_staff(crop, bar):
+    # Keep the original visible to the model. On the first measure an
+    # instrument label can precede both the clef and the printed 4/4.
+    if (bar.get("measure_index") != 1 or bar.get("clef") != "G2"
+            or bar.get("meter") != [("4", "4")] or bar.get("key") != "0"):
+        return crop
+    boxes = list(symbols(crop, edges=True))
+    for j in range(1, min(6, len(boxes)-2)):
+        x, top, end, bottom = boxes[j]
+        meter = boxes[j+1]
+        if (32 < x <= 145 and 34 <= end-x <= 47 and 30 < top < 50 and 145 < bottom < 165
+                and boxes[j-1][2] <= x-14 and all(78 <= a < b <= 114 for _, a, _, b in boxes[:j])
+                and 8 <= meter[0]-end <= 25 and 18 <= meter[2]-meter[0] <= 31
+                and time_digits(crop, meter) and boxes[j+2][0]-meter[2] >= 12
+                and not right_stroke(crop, top, end, bottom, 9)
+                and not any(sum(crop.getpixel((col, row)) < 145 for row in range(87, 105)) >= 16
+                            for col in range(meter[0], meter[2])
+                            if min(col-meter[0], meter[2]-1-col) < 9)):
+            return crop.crop((x-2, 0, crop.width, crop.height))
+    return crop
+
+
+def solid_edge(crop, box):
+    x, top, end, bottom = box
+    if not ((x == 0 or end == crop.width) and 6 <= end-x <= 9
+            and 65 <= top <= 69 and 123 <= bottom <= 128):
+        return False
+    return crop.crop((x, top, end, bottom)).getextrema()[1] < 145
+
+
 def feature(crop, bar):
     if not crop or not bar["events"] or bar["complex"]:
         return None
+    crop = first_staff(crop, bar)
     heads = glyph(crop, len(bar["events"]))
     if heads and pitch_check(bar):
-        boxes = list(symbols(crop, edges=True))
+        boxes = [box for box in symbols(crop, edges=True) if not solid_edge(crop, box)]
         if len(boxes) > len(heads):
             x, top, end, bottom = boxes[0]
             if bar.get("clef") == "G2" and wide_treble(crop, boxes):

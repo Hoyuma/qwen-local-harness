@@ -611,7 +611,11 @@ class Pipeline:
         self.update(stage="候補を再描画", target=[i + 1])
         candidate = self.validated_render(new, i)
         actual = music.inspect(new)
-        source = compare.feature(crop(self.source, i), bar)
+        original = crop(self.source, i)
+        if not manual and i and root.findall("part/measure")[i-1].find(
+                "barline/repeat[@direction='backward'][@times='8']") is not None:
+            original = proof.reference_image(original, i, proof.verified_tails(self.folder, self.s), root)
+        source = compare.feature(original, bar)
         drawn = compare.feature(crop(self.folder / rev, i), bar)
         changed = compare.feature(crop(self.folder / candidate, i), actual[i])
         verified = any(

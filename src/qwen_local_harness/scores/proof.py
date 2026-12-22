@@ -16,6 +16,65 @@ class Budget(Exception):
     """Stop between calls without marking the current measure evaluated."""
 
 
+def count_tails(pages, coords, selection):
+    from .printed import placement
+
+    tails = {}
+    positions = {n: j for j, n in enumerate(selection, 1)}
+    numbers = [row.get("page") for row in pages]
+    if len(positions) != len(selection) or numbers != sorted(set(numbers)) or not set(numbers) <= positions.keys():
+        return {}
+    for row in pages:
+        page = positions[row["page"]]
+        labels = row.get("navigation", [])
+        for label, area in row.get("isolated_counts", []):
+            if label[0] != "×8" or labels.count(label) != 1:
+                continue
+            at = placement(coords, [*label, page])
+            if at is None or at+1 >= len(coords) or coords[at+1]["page"] != page:
+                continue
+            x, y, end, bottom = coords[at+1]["box"]
+            previous = coords[at]["box"]
+            a, b, c, d = area
+            if (previous[2] == x and previous[1] == y and previous[3] == bottom
+                    and a < x < c <= x+(end-x)/8 and y <= b < d < y+(bottom-y)/3
+                    and [a+2, b+2, c-2] == label[1:]):
+                tails[at+1] = ((c-x)/(end-x), (b-y)/(bottom-y), (d-y)/(bottom-y))
+    return tails
+
+
+def verified_tails(folder, state):
+    if state.get("kind") != "pdf" or not state.get("page"):
+        return {}
+    try:
+        return count_tails(json.loads(adapters.safe(folder / "mapping.json").read_bytes()),
+                           json.loads(adapters.safe(folder / "source" / "map.json").read_bytes()), state["page"])
+    except (OSError, ValueError, IndexError, TypeError, KeyError, AttributeError, Problem):
+        return {}
+
+
+def reference_image(image, i, tails, root):
+    if i > 0 and tails.get(i):
+        bars = root.findall("part/measure")
+        if i < len(bars) and bars[i-1].find("barline/repeat[@direction='backward'][@times='8']") is not None:
+            return proof_image(image, tails[i])
+    return image
+
+
+def proof_image(image, tail):
+    # Only the geometric comparison gets a copy without the verified
+    # neighbouring text. The visual model still sees all of the source.
+    if image is None or not tail or image.height != 192:
+        return image
+    right, top, bottom = tail
+    lower = round(bottom*192)
+    if lower >= 64:
+        return image
+    result = image.copy()
+    result.paste(255, (0, round(top*192), round(right*image.width), lower))
+    return result
+
+
 def native(folder):
     with zipfile.ZipFile(adapters.safe(folder / "score.mscz")) as archive:
         names = music.members(archive)
@@ -79,6 +138,7 @@ class Proof:
         self.p = pipeline
         self.s, self.cfg = pipeline.s, cfg
         self.views = detail.Views(pipeline.folder)
+        self.tails = {}
         self.update = pipeline.update
 
     def ask(self, spec):
@@ -266,6 +326,9 @@ class Proof:
 
         source = self.views.source(i)
         small = crop(self.p.source, i)
+        if i and self.tails.get(i):
+            from .pipeline import score
+            small = reference_image(small, i, self.tails, score(self.p.folder / self.s["best"]))
         headings = self.heading(i)
         passes = min(10, limit("PASSES", 3))
         focused = passes > 1 and small is not None
@@ -291,7 +354,7 @@ class Proof:
                 if not delta or turn == passes or headings or answer["missing"] or answer["correction"]:
                     raise reader.Incomplete("画像から音符や記号を判読できません")
                 n, action, before, after, why = delta
-                height = self.ask(review.height_check((i, small, drawn), n))["source"]
+                height = self.ask(review.height_check((i, small, drawn), n, len(a)))["source"]
                 if height != ("higher" if a[n][0] < b[n][0] else "lower"):
                     raise reader.Incomplete("符頭の上下関係と計測が一致しません")
                 self.candidate()
@@ -379,6 +442,7 @@ class Proof:
 
         self.update(stage="原譜の欄外を含めて画像化", vision="精密校正中")
         detail.source_views(self.p.folder, self.s, self.p.check)
+        self.tails = verified_tails(self.p.folder, self.s)
         reason = "精密校正終了"
         try:
             try:

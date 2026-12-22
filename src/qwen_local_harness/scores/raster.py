@@ -155,7 +155,7 @@ def visible_labels(page, image, height, scale, text, content, spans, row=None):
     second = page.render(scale=scale)
     try:
         other = second.to_pil()
-        result, digits, glyphs = [], [], None
+        result, digits, glyphs, isolated = [], [], None, []
         for (value, boxes), (_, start, end) in zip(labels, spans):
             for box in boxes:
                 diff = ImageChops.subtract(other.crop(box).convert("L"), image.crop(box).convert("L"))
@@ -174,6 +174,17 @@ def visible_labels(page, image, height, scale, text, content, spans, row=None):
                         if c in "\ue044\ue050\ue0a4":
                             x, y, u, v = text.get_charbox(j)
                             glyphs.append((x*scale, (height-v)*scale, u*scale, (height-y)*scale))
+                # Track the lettering separately for a possible overhang
+                # into the following measure. Never erase the stored image.
+                left, top, right, bottom = boxes[0][0], min(q[1] for q in boxes), boxes[-1][2], max(q[3] for q in boxes)
+                extent = (left-2, top-2, right+2, bottom+2)
+                if (not any(not (x < u and y < v and (x > right+2 or u < left-2 or y > bottom+2 or v < top-2))
+                            for x, y, u, v in glyphs)
+                        and other.crop(extent).convert("L").getextrema()[0] >= 245):
+                    border = image.crop(extent).convert("L")
+                    border.paste(255, (1, 1, border.width-1, border.height-1))
+                    if border.getextrema()[0] >= 245:
+                        isolated.append([result[-1], list(extent)])
                 if any(not (x < u and y < v and (x > r+2 or u < l-2 or y > b+2 or v < t-2))
                        for x, y, u, v in glyphs):
                     continue
@@ -182,6 +193,8 @@ def visible_labels(page, image, height, scale, text, content, spans, row=None):
                     border.paste(255, (1, 1, border.width-1, border.height-1))
                     if border.getextrema()[0] >= 245:
                         digits.append([result[-1], list(area)])
+        if row is not None and isolated:
+            row["isolated_counts"] = isolated
         if row is not None and digits:
             row["count_ink"] = digits
         return result
