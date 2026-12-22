@@ -116,8 +116,20 @@ def acquire(path, owner):
 
 def release(path, owner):
     holder = _read(path)
-    if holder and holder.get("pid") == owner["pid"] and holder.get("start") == owner["start"]:
-        Path(path).unlink(missing_ok=True)
+    if not holder or holder.get("pid") != owner["pid"] or holder.get("start") != owner["start"]:
+        return
+    for attempt in range(8):
+        try:
+            Path(path).unlink(missing_ok=True)
+            return
+        except PermissionError as exc:
+            # A concurrent Windows reader can temporarily block deletion.
+            # Never retry deletion of a newly acquired lock, even in this process.
+            if getattr(exc, "winerror", None) != 32 or attempt == 7:
+                raise
+            time.sleep(0.025)
+            if _read(path) != holder:
+                return
 
 
 def model_lock_path(base_url=None):
