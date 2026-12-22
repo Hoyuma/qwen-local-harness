@@ -235,6 +235,13 @@ def prepare(folder, state, check, update, cache=None):
                 "保存した認識結果が変わっています",
             )
             raw = music.parse(raw_bytes)
+            if (root is None and kind == "pdf" and len(initial.findall("part")) == 1
+                    and record["coords"] and record["coords"][0]["page"] == 1
+                    # Without the key the text layer was never read, as in a
+                    # segment saved by an older version. Check the picture.
+                    and record["pages"][0].get("image_only", True) and record["pages"][0]["page"] == 1):
+                from .scan_part import check_label
+                check_label(record["pages"][0], record["coords"][0]["box"], part / "p0.png", check)
             # On resume, derive the conversion and its hold from the raw
             # export again. Missing/altered metadata must never clear a hold.
             if record.get("division") is not None or any(
