@@ -73,6 +73,61 @@ class PartitionTests(unittest.TestCase):
         self.assertEqual(len(result["coords"]), 8)
         return result, music.parse((self.folder / "initial.musicxml").read_bytes())
 
+    def test_single_page_retry_separates_archive_and_uses_undilated_input(self):
+        self.page.save(self.folder / "p0.png")
+        failed = self.folder / "omr"
+        failed.mkdir()
+        (failed / "book.omr").write_bytes(b"broken")
+        def write(cmd, folder, check, timeout):
+            self.assertNotIn("-save", cmd)
+            self.assertEqual(adapters.load(cmd[-1]).tobytes(), self.page.tobytes())
+            (folder / "export-only/book.musicxml").write_bytes(ET.tostring(self.full))
+            return 0
+        with (
+            patch.object(adapters, "decode", return_value=[{"page": 1}]),
+            patch.object(adapters, "recognize", side_effect=adapters.ReadOnlyBook("ZIP")),
+            patch.object(adapters, "executable", return_value="omr"),
+            patch.object(adapters, "run", write),
+        ):
+            result = batches.recognize_batch(self.folder, None, "png", [1], {}, lambda: None, lambda **kw: None)
+        self.assertTrue(result["export_only"])
+        self.assertEqual(result["total"], 8)
+        self.assertFalse(list(self.folder.glob("omr/**/*.omr")))
+
+    def test_retry_rejects_different_count_system_split_and_multiple_exports(self):
+        for case in ("short", "break", "duplicate", "error", "truncated"):
+            folder = self.folder / case
+            folder.mkdir()
+            self.page.save(folder / "p0.png")
+            coords = [{"page": 1, "box": box} for box, *_ in self.readings[0]]
+            root = copy.deepcopy(self.full)
+            if case == "short":
+                del root.find("part")[-1]
+            if case == "break":
+                root.find("part")[4].insert(0, ET.Element("print", {"new-system": "yes"}))
+            def write(*args):
+                out = folder / "export-only"
+                (out / "book.musicxml").write_bytes(ET.tostring(root))
+                if case == "duplicate":
+                    (out / "second.musicxml").write_bytes(ET.tostring(root))
+                if case == "truncated":
+                    (out / "book.musicxml").write_bytes(b"")
+                return int(case == "error")
+            with self.subTest(case=case), patch.object(adapters, "executable", return_value="omr"), \
+                    patch.object(adapters, "run", write), self.assertRaises(music.Problem):
+                adapters.export_page(folder, {}, lambda: None, coords, {})
+
+    def test_generic_failure_does_not_retry(self):
+        self.page.save(self.folder / "p0.png")
+        with (
+            patch.object(adapters, "decode", return_value=[{"page": 1}]),
+            patch.object(adapters, "recognize", side_effect=music.Problem("no export")),
+            patch.object(adapters, "export_page") as retry,
+            self.assertRaisesRegex(music.Problem, "no export"),
+        ):
+            batches.recognize_batch(self.folder, None, "png", [1], {}, lambda: None, lambda **kw: None)
+        retry.assert_not_called()
+
     def merge_opening(self):
         part = self.original.find("part")
         part[0].insert(0, ET.fromstring('<print><measure-numbering>system</measure-numbering></print>'))
