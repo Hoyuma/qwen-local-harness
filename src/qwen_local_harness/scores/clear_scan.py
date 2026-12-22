@@ -639,7 +639,7 @@ class Staff:
 
             tl, tr = out(-1, l0 - 1), out(1, l1)
             W = w + min(tl, 8) + min(tr, 8)
-            p, err = s.pos(xc, yc)
+            p, err = s.pos(xc, yc, max(W, w + 8))
             if W < 18 or W > 54 or p < -9 or p > 19:
                 continue
             if (p < -1 or p > 9) and not any(k[0] - 6 <= xc <= k[1] + 6 for k in s.led):
@@ -843,7 +843,14 @@ class Staff:
         A = [
             h
             for h in A
-            if s.held(h) and not (h["stem"] and h["stem"]["n"] < 46 and not any(s.beams(h["stem"], [h["y"]])))
+            if s.held(h)
+            and not (
+                h["stem"]
+                and h["stem"]["n"] < 46
+                and h.get("core", 0) < 60
+                and h["kind"] == "f"
+                and not any(s.beams(h["stem"], [h["y"]]))
+            )
         ]
         A.sort(key=lambda h: h["x"])
         for h in A:
@@ -912,8 +919,19 @@ class Staff:
             c["heads"] = hs
             ys = [h["y"] for h in hs]
             ps = {}
-            for h in hs:
-                ps.setdefault(s.pos(h["x"], h["y"])[0], h)
+            top = max(h.get("core", 99) for h in hs)
+            hs = [
+                h for h in hs if h["kind"] == "o" or h["core"] >= 12 or top < 50
+            ] or hs  # crossing of stem and ledger line
+            c["heads"] = hs
+            for h in sorted(hs, key=lambda h: -h.get("core", h.get("area", 0))):
+                q, err = s.pos(h["x"], h["y"], h["w"])
+                # the two heads of a second stand on opposite sides of the stem
+                if any(abs(q - r) == 1 and abs(g["x"] - h["x"]) < 14 for r, g in ps.items()):
+                    continue
+                ps.setdefault(q, h)
+                h["doubt"] = err > 0.42
+            c["doubt"] = any(h.get("doubt") for h in ps.values())
             c["pos"] = sorted(ps)
             c["x"] = statistics.mean(h["x"] for h in hs)
             c["open"] = sum(h["kind"] == "o" for h in hs) * 2 > len(hs)
@@ -947,7 +965,7 @@ class Staff:
             l[1] - l[0] <= 74 and abs((l[0] + l[1]) / 2 - h["x"]) < 13 for l in s.led
         ):
             return False
-        q = s.pos(h["x"], h["y"])[0]
+        q = s.pos(h["x"], h["y"], h["w"])[0]
         need = (q - 8) // 2 if q > 8 else -q // 2
         n = len(
             {
@@ -986,7 +1004,9 @@ class Staff:
             (
                 l[2]
                 for l in s.led
-                if l[0] - 6 <= x <= l[1] + 6 and (l[2] > L[4] + 8 if below else l[2] < L[0] - 8)
+                if l[0] - 6 <= x <= l[1] + 6
+                and l[1] - l[0] >= 0.95 * w
+                and (l[2] > L[4] + 8 if below else l[2] < L[0] - 8)
             ),
             reverse=not below,
         )
@@ -999,7 +1019,7 @@ class Staff:
         if not run and -2.3 < p < 10.3:
             return (-1 if below else 9), 0.3  # no ledger line: still touching the staff
         if not near:
-            return round(p), abs(p - round(p))
+            return ((-1 if below else 9), 0.3) if -2.3 < p < 10.3 else (round(p), abs(p - round(p)))
         i = near[-1]
         d = (y - run[i - 1]) if below else (run[i - 1] - y)
         k = 2 * i + (1 if d > 6 else 0)
@@ -1143,6 +1163,8 @@ def scan(S):
             slashes.append(it)
         if w >= 90 and h <= 46 and y0 > L[0] - 4 and y1 < L[4] + 24 and max(e - a for y, a, e in rs) >= 80:
             S.items.append(dict(it, kind="multi"))
+            continue
+        if w <= 20 and h >= 60 and any(abs(b - xc) < 9 for b in S.barx):
             continue
         if 10 <= w <= 54 and 24 <= h <= 94:
             r = classify(mask(c), ("sharp", "natural", "flat", "q", "e", "s"))
@@ -1410,12 +1432,6 @@ def measure(S, x0, x1, start):
         if t["kind"] == "block":
             ev.append(dict(x=t["x"], d=BASE[t["k"]], dot=False, pos=None, err=0, k=t["k"]))
         elif t["kind"] == "sym":
-            [
-                (abs(h["y"] - t["y"]), c, h)
-                for c in S.C
-                if 2 <= c["x0"] - t["box"][2] + 6 and c["x0"] - t["box"][2] <= 34 + 16 * 0
-                for h in c["heads"]
-            ]
             r = dict((k, v) for v, k in t["r"])
             b = t["box"]
             hgt = b[3] - b[1]
@@ -1471,7 +1487,7 @@ def measure(S, x0, x1, start):
     done = set()
     took = set()
     for v, i, e, h in left:
-        p = S.pos(h["x"], h["y"])[0]
+        p = S.pos(h["x"], h["y"], h["w"])[0]
         if i in done or (id(e), p) in took:
             continue
         done.add(i)
@@ -1482,6 +1498,28 @@ def measure(S, x0, x1, start):
         e.setdefault("signs", []).append((acc[1], t))
     ev.sort(key=lambda e: e["x"])
     return ev
+
+
+def repeats(S, x0, x1):
+    """Two dots around the middle line beside a barline."""
+    found = []
+    pair = [
+        (a[0], a)
+        for a in S.dots
+        for b in S.dots
+        if abs(a[1] - MID + 10) < 5
+        and abs(b[1] - MID - 10) < 5
+        and abs(a[0] - b[0]) < 5
+        and min(a[2], a[3], b[2], b[3]) >= 5
+    ]
+    for x, _ in pair:
+        if any(c["x1"] - 2 <= x <= c["x1"] + 27 for c in S.C):
+            continue
+        if x0 + 6 <= x <= x0 + 48 and x0 > S.start:
+            found.append("forward")
+        elif x1 - 48 <= x <= x1 - 6:
+            found.append("backward")
+    return sorted(set(found))
 
 
 def dur(e):
@@ -1503,6 +1541,8 @@ def options(S, e):
             for k in "qes":
                 put(BASE[k] * (F(3, 2) if e["dot"] else 1), 3 * (r[k] - m))
                 put(BASE[k] * (F(3, 2)), 3 * (r[k] - m) + (0 if e["dot"] else 1.2))
+            if min(r.values()) > 0.3:
+                put(F(0), 1.1)  # not a rest after all
         else:
             put(BASE[e["k"]], 0)
             put(BASE["h" if e["k"] == "w" else "w"], 0.7)
@@ -1585,6 +1625,8 @@ def solve(S, ev, M, x0, x1):
         t = F(0)
         out = []
         for c, d in zip(cl, vs):
+            if not d:
+                continue
             out += [(t, e, d if len(c) == 1 else max(d, dur(e))) for e in c]
             t += d
         return out, " ".join(how) or "plain", cost
@@ -1652,23 +1694,27 @@ def once(R, meter, clef, key):
         SS.append(S)
     SS = [S for S in SS if S.head[0] or len(S.C) + len(S.items) > 4]
     vote = lambda v: statistics.mode(v) if v else None
-    clefs = [S.head[0] for S in SS if S.head[0]]
-    keys = [S.head[1] for S in SS]
-    clef = clef or vote(clefs) or "G"
+    seen = [S.head for S in SS if S.head[0]]
+    keys = [h[1] for h in seen]
+    clef = clef or vote([h[0] for h in seen]) or "G"
     key = (
         key
         if key is not None
         else (
             max(
-                set(keys),
-                key=lambda k: (
-                    sum(1 for q in keys if q * k > 0 and abs(q) == abs(k)) * (1 + 0.8 * abs(k))
-                    if k
-                    else keys.count(0) * 0.8
-                ),
+                sorted(set(keys)),
+                key=lambda k: (keys.count(k) + 0.4 * sum(0 < q * k < k * k for q in keys), abs(k)),
             )
+            if keys
+            else 0
         )
     )
+    for i, S in enumerate(SS):
+        # A missed sign gives a shorter signature and the first accidental a longer one. Anything else is a change.
+        k = S.head[1]
+        shorter = k * key >= 0 and abs(k) <= abs(key) + (1 if key else 0)
+        near = [T.head[1] for T in SS[max(0, i - 1) : i + 2] if T is not S and T.head[0]]
+        S.odd = bool(S.head[0]) and (S.head[0] != clef or not shorter and (abs(k) > 1 or k in near))
     good = [S.head[2] for S in SS if S.head[1] == key]
     width = statistics.median(good) if good else 150
     raw = []
@@ -1695,7 +1741,15 @@ def once(R, meter, clef, key):
                 if t["kind"] == "multi" and t["box"][2] - t["box"][0] > 0.2 * (x1 - st) and x0 < t["x"] < x1
             ]
             rep = [t for t in S.items if t["kind"] == "rep" and x0 < t["x"] < x1]
-            b = dict(S=S, box=(x0, x1), sign=sign, ev=measure(S, x0, x1, st), kind="bar")
+            b = dict(
+                S=S,
+                box=(x0, x1),
+                sign=sign,
+                digits=(ts[0], ts[1]) if ts and ts[2] < 0.85 else None,
+                lines=repeats(S, x0, x1),
+                ev=measure(S, x0, x1, st),
+                kind="bar",
+            )
             if multi and sum(e["pos"] is not None for e in b["ev"]) < 2:
                 n = number(S, multi[0]["box"][0], multi[0]["box"][2], multi[0]["box"][1])
                 b.update(kind="multi", n=n)
@@ -1716,14 +1770,7 @@ def once(R, meter, clef, key):
             raw.append(b)
     METRES = [F(4), F(3), F(2), F(6), F(5), F(3, 2)]
     for b in raw:
-        b["way"] = (
-            {
-                m: solve(S, b["ev"], m, *b["box"]) if False else solve(b["S"], b["ev"], m, *b["box"])
-                for m in METRES
-            }
-            if b["kind"] == "bar"
-            else {}
-        )
+        b["way"] = {m: solve(b["S"], b["ev"], m, *b["box"]) for m in METRES} if b["kind"] == "bar" else {}
     # cheapest path; a printed time signature makes its own metre likely and invites a change
     best = {m: (0 if m == meter else 0.5, ()) for m in METRES}
     for b in raw:
@@ -1745,7 +1792,9 @@ def once(R, meter, clef, key):
     path = min(best.values(), key=lambda t: t[0])[1] if raw else ()
     out = []
     for b, m in zip(raw, path):
-        g = dict(S=b["S"], box=b["box"], M=m)
+        g = dict(
+            S=b["S"], box=b["box"], M=m, digits=b["digits"] if b["sign"] == m else None, lines=b["lines"]
+        )
         if b["kind"] == "multi":
             n = b["n"]
             k = n[0] if n and 1 < n[0] <= 60 else 1
@@ -1758,7 +1807,17 @@ def once(R, meter, clef, key):
                 out.append(dict(g, ev=[], how="rep%d" % b["k"], cost=0, ok=True, rep=b["k"], part=j))
         else:
             o, how, cost = b["way"][m]
-            out.append(dict(g, ev=o, how=how, cost=cost, ok=cost < 0.5))
+            out.append(
+                dict(
+                    g,
+                    ev=o,
+                    how=how,
+                    cost=cost,
+                    ok=cost < 0.5
+                    and not b["S"].odd
+                    and not any(e["pos"] and e["c"].get("doubt") for e in b["ev"]),
+                )
+            )
     return out, clef, key
 
 
@@ -1824,8 +1883,8 @@ def tie_marks(out):
             continue
         S, T = m["S"], n["S"]
         both = set(a["pos"]) & set(b["pos"])
-        if not both:
-            continue
+        if both != set(a["pos"]) or both != set(b["pos"]):
+            continue  # chords that share one note are slurred
         if S is T:
             i, j = S.C.index(a["c"]), S.C.index(b["c"])
             joined_by = any(p == i and q == j for p, q, _ in curves[id(S)])
@@ -1928,6 +1987,8 @@ def export(path):
     """JSON for clear_score. Coordinates are pixels of the given picture."""
     with Image.open(path, formats=["PNG"]) as im:
         size = im.size
+    if not staves(ImageOps.autocontrast(Image.open(path).convert("L"), cutoff=(1, 20))):
+        return dict(bars=[], slurs=[])
     out, clef, key = read(path)
     alt = {}
     style = HEAD.get("style")
@@ -1975,6 +2036,13 @@ def export(path):
             ok=bool(m["ok"]),
             rep=m.get("rep", 0),
             rests=m.get("n", 0),
+            digits=m["digits"],
+            lines=m["lines"],
+            why="staff"
+            if m["S"].odd
+            else "height"
+            if any(e["pos"] and e["c"].get("doubt") for _, e, _ in m["ev"])
+            else "",
             part=m.get("part", 0),
             events=[],
             start=point(S, S.start, MID)[0] if x0 <= S.start else None,
@@ -2012,7 +2080,7 @@ def export(path):
                                     S,
                                     e["x"],
                                     min(
-                                        (h["y"] for h in c["heads"] if S.pos(h["x"], h["y"])[0] == q),
+                                        (h["y"] for h in c["heads"] if S.pos(h["x"], h["y"], h["w"])[0] == q),
                                         default=L[4] - q * 10,
                                     ),
                                 )[1],

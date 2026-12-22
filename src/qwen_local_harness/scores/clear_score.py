@@ -54,8 +54,17 @@ UNSURE = {
     "tuplet": "連符の音数と範囲を確認してください",
     "triplet": "三連符の範囲を確認してください",
     "plain": "音価を推定しました。付点・旗・休符を確認してください",
+    "staff": "この段の音部記号または調号がほかの段と異なります。原譜で確認してください",
+    "height": "音の高さが線と間の中間です。原譜で確認してください",
 }
 MISMATCH = "2通りの読み取りで音が異なります。原譜で確認してください"
+METRE = "拍子記号を確認できません。原譜の拍子と照合してください"
+KEY = "前のページと調号が異なります。原譜で確認してください"
+REPEAT = "反復記号があります。開始・終了と回数を原譜で確認してください"
+COPIED = "小節反復の元になる小節が確認待ちです"
+TIE = "タイの有無が2通りの読み取りで異なります。原譜で確認してください"
+LOST = "重なる声部をすべて書き出せません。原譜で確認してください"
+NAVIGATION = "原譜の反復と移動標識を確認してください"
 
 
 def scanned(pages):
@@ -106,6 +115,7 @@ def flatten(readings):
                 row["how"] = "rest"
             for e in row["events"]:
                 e.pop("marks", None)
+                e["id"] = None  # a slur belongs to the written bar only
                 for n in e["notes"]:
                     n["tie"] = n["tied"] = False
     return rows
@@ -128,7 +138,10 @@ def confirmed(readings, root):
     if any((s.text or "1") != "1" for s in root.iter("staves")):
         return set()
     rows = [r for r in flatten(readings) if not (r["rests"] and r["part"])]
-    other = outline(root)
+    try:
+        other = outline(root)
+    except (ValueError, TypeError, ArithmeticError, KeyError):
+        return set()
     found = set()
     for i, j in align(rows, other).items():
         row = rows[i]
@@ -140,6 +153,7 @@ def confirmed(readings, root):
             and full
             and metre == row["metre"]
             and signature(row) == sounds
+            and not row["lines"]
         ):
             found.add(j)
     return found
@@ -293,15 +307,19 @@ class Writer:
         spelled = {id(e): spelling(e, row["metre"], count) for e in first + second}
         require(all(spelled.values()), "音価を表記できません")
         self.voice(measure, first, "1", spelled, row)
-        used, end = [], Q(0)
-        for e in second:
-            if e["at"] >= end and e["notes"]:
-                used.append(e)
-                end = e["at"] + e["length"]
-        if used and end <= row["metre"]:
-            total = sum((e["length"] for e in first), Q(0))
+        voice, waiting, total = 2, [e for e in second if e["notes"]], sum((e["length"] for e in first), Q(0))
+        while waiting and voice <= 4:
+            used, rest, end = [], [], Q(0)
+            for e in waiting:
+                if e["at"] >= end:
+                    used.append(e)
+                    end = e["at"] + e["length"]
+                else:
+                    rest.append(e)
             leaf(leaf(measure, "backup"), "duration", int(total * DIVISIONS))
-            self.voice(measure, used, "2", spelled, row)
+            self.voice(measure, used, str(voice), spelled, row)
+            total, waiting, voice = end, rest, voice + 1
+        return not waiting
 
     def voice(self, measure, events, voice, spelled, row):
         now, group = Q(0), 0
@@ -459,8 +477,11 @@ def combine(readings, audiveris):
             (s.text or "1") != "1" for s in audiveris.iter("staves")
         ):
             return None
-        other, source = outline(audiveris), list(audiveris.find("part"))
-        pairs = align(rows, other)
+        try:
+            other, source = outline(audiveris), list(audiveris.find("part"))
+        except (ValueError, TypeError, ArithmeticError, KeyError):
+            other = []
+        pairs = align(rows, other) if other else {}
     for row in rows:
         if row["events"] and row["how"] not in ("rest", "multi") and not fits(row):
             row["events"], row["ok"], row["how"] = squeeze(row)["events"], False, "sum"
@@ -479,6 +500,8 @@ def combine(readings, audiveris):
     clef = key = metre = None
     number = 1
     previous = None
+    doubtful, placed = set(), {}
+    printed = [m.find("attributes/time") for m in source]
     for i, row in enumerate(rows):
         if row["rests"] and row["part"]:
             continue
@@ -490,13 +513,29 @@ def combine(readings, audiveris):
         previous = row
         attributes = leaf(measure, "attributes")
         leaf(attributes, "divisions", DIVISIONS)
+        j = pairs.get(i)
+        beside = j is not None and (pairs.get(i - 1) == j - 1 or pairs.get(i + 1) == j + 1)
+        why = []
         if row["key"] != key:
+            if key is not None:
+                why.append(KEY)
             key = row["key"]
             leaf(leaf(attributes, "key"), "fifths", key)
         if row["metre"] != metre:
             metre = row["metre"]
             time = leaf(attributes, "time")
+            seen = (
+                next((printed[k] for k in range(j, -1, -1) if printed[k] is not None), None)
+                if j is not None
+                else None
+            )
             beats, unit = METRES[metre]
+            if row.get("digits"):
+                beats, unit = map(str, row["digits"])
+            elif seen is not None and other[j][1] == metre:
+                beats, unit = seen.findtext("beats"), seen.findtext("beat-type")
+            else:
+                why.append(METRE)
             leaf(time, "beats", beats)
             leaf(time, "beat-type", unit)
         if row["clef"] != clef:
@@ -504,7 +543,6 @@ def combine(readings, audiveris):
             mark = leaf(attributes, "clef")
             leaf(mark, "sign", CLEFS[clef][0])
             leaf(mark, "line", CLEFS[clef][1])
-        j = pairs.get(i)
         agreed = (
             j is not None
             and row["events"]
@@ -513,7 +551,10 @@ def combine(readings, audiveris):
             and other[j][2]
             and signature(row) == other[j][0]
         )
-        reason = None if row["ok"] else UNSURE.get(row["how"], UNSURE["plain"])
+        # Two independent readings of every onset and pitch settle a doubt that only one of them had.
+        if not row["ok"] and not row["rep"] and not agreed:
+            why.append(UNSURE.get(row.get("why") or row["how"], UNSURE["plain"]))
+        exact = agreed
         full = (
             j is not None
             and not row["rep"]
@@ -522,11 +563,15 @@ def combine(readings, audiveris):
             and other[j][2]
             and other[j][0]
         )
-        if full and not agreed and not row["ok"] and row["how"] != "rest":
+        if full and not agreed and not row["ok"] and row["how"] != "rest" and not row.get("why"):
             # The doubtful reading gives way to one that fills the bar. It still has to be checked.
             agreed = True
-        elif full and not agreed and row["ok"] and similar(row, other[j][0]):
-            reason = MISMATCH
+        elif full and not agreed and (beside or similar(row, other[j][0])):
+            why.append(MISMATCH)
+        elif beside and printed[j] is not None and other[j][1] != metre and not row.get("digits"):
+            why.append(METRE)
+        if exact and ties(row["events"]) != written_ties(source[j]):
+            why.append(TIE)
         if not agreed and (row["rests"] or row["how"] == "rest" or not row["events"]):
             note = leaf(measure, "note")
             leaf(note, "rest", measure="yes")
@@ -546,33 +591,40 @@ def combine(readings, audiveris):
         else:
             try:
                 draft = ET.Element("measure")
-                writer.notes(draft, row)
+                if not writer.notes(draft, row):
+                    why.append(LOST)
                 measure.extend(list(draft))
             except Problem:
                 note = leaf(measure, "note")
                 leaf(note, "rest", measure="yes")
                 leaf(note, "duration", int(metre * DIVISIONS))
                 leaf(note, "voice", "1")
-                reason = UNSURE["empty"]
+                why.append(UNSURE["empty"])
+        for side in row["lines"]:
+            why.append(REPEAT)
+            if j is None or source[j].find(f".//repeat[@direction='{side}']") is None:
+                line = ET.Element("barline", location="left" if side == "forward" else "right")
+                leaf(line, "repeat", direction=side)
+                put_line(measure, line)
         if j is not None:
             for line in source[j].findall("barline"):
                 if line.find("repeat") is not None or line.find("ending") is not None:
-                    where = (
-                        1 + int(measure.find("print") is not None)
-                        if line.get("location") == "left"
-                        else len(measure)
-                    )
-                    measure.insert(where, copy.deepcopy(line))
+                    put_line(measure, copy.deepcopy(line))
         if row["rep"]:
             leaf(attributes, "measure-style").append(repeat_mark(row, "start"))
         elif i and rows[i - 1]["rep"]:
             leaf(attributes, "measure-style").append(repeat_mark(rows[i - 1], "stop"))
+        placed[i] = index
         coords.append({"page": row["page"], "box": row["box"]})
         places.append(positions(row, measure))
-        if reason:
-            holds.append({"index": index, "reason": reason, "reading": True})
+        if row["rep"] and (row["copied"] is None or row["copied"] in doubtful or not row["ok"]):
+            why.append(COPIED)
+        if why:
+            doubtful.add(i)
+            holds.extend({"index": index, "reason": text, "reading": True} for text in dict.fromkeys(why))
         else:
             checked.append(index + 1)
+    join_ties(part)
     return {
         "root": root,
         "coords": coords,
@@ -580,8 +632,70 @@ def combine(readings, audiveris):
         "rests": rests,
         "checked": checked,
         "holds": holds,
-        "agreed": sum(1 for _ in pairs),
+        "pairs": {pairs[i]: k for i, k in placed.items() if i in pairs},
     }
+
+
+def put_line(measure, line):
+    left = line.get("location") == "left"
+    measure.insert(1 + int(measure.find("print") is not None) if left else len(measure), line)
+
+
+def ties(events):
+    """Tied pitches of one bar as (name, end); positions within the bar are already equal."""
+    return sorted(
+        (n["step"], n["octave"], kind)
+        for e in events
+        for n in e["notes"]
+        for kind in ("tie", "tied")
+        if n[kind]
+    )
+
+
+def written_ties(measure):
+    names = {"start": "tie", "stop": "tied"}
+    return sorted(
+        (n.findtext("pitch/step"), int(n.findtext("pitch/octave")), names[t.get("type")])
+        for n in measure.findall("note")
+        if n.find("pitch") is not None
+        for t in n.findall("tie")
+        if t.get("type") in names
+    )
+
+
+def join_ties(part):
+    """Two readings meet at barlines: drop a tie whose other end is not written."""
+    base, divisions, starts, stops = Q(0), 1, {}, {}
+    for measure in part:
+        now = last = end = Q(0)
+        for item in measure:
+            if item.tag == "attributes":
+                divisions = int(item.findtext("divisions", str(divisions)))
+            elif item.tag in ("backup", "forward"):
+                now += Q(int(item.findtext("duration")), divisions) * (-1 if item.tag == "backup" else 1)
+            elif item.tag == "note" and item.find("grace") is None:
+                length = Q(int(item.findtext("duration", "0")), divisions)
+                if item.find("chord") is None:
+                    last, now = now, now + length
+                if item.find("pitch") is not None:
+                    name = tuple(item.findtext("pitch/" + t, "0") for t in ("step", "alter", "octave"))
+                    if item.find("tie[@type='start']") is not None:
+                        starts[(base + last + length, name)] = item
+                    if item.find("tie[@type='stop']") is not None:
+                        stops[(base + last, name)] = item
+            end = max(end, now)
+        base += end
+    for own, others, kind in ((starts, stops, "start"), (stops, starts, "stop")):
+        for place, note in own.items():
+            if place in others:
+                continue
+            for mark in note.findall(f"tie[@type='{kind}']"):
+                note.remove(mark)
+            for notations in note.findall("notations"):
+                for mark in notations.findall(f"tied[@type='{kind}']"):
+                    notations.remove(mark)
+                if not len(notations):
+                    note.remove(notations)
 
 
 def repeat_mark(row, kind):

@@ -15,6 +15,7 @@ from .division_repair import repair_audiveris
 from .music import Problem, require
 
 BATCH = 4
+MOVEMENT = "Audiveris が分けた楽章を接続。境界を確認してください"
 
 
 def aligned_pages(root, coords, count):
@@ -289,7 +290,7 @@ def prepare(folder, state, check, update, cache=None, repair=True):
                     {
                         "index": count + n,
                         "boundary": True,
-                        "reason": "Audiveris が分けた楽章を接続。境界を確認してください",
+                        "reason": MOVEMENT,
                     }
                 )
             for i in record.get("repaired", []):

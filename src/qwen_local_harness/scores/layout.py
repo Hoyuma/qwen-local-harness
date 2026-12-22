@@ -337,7 +337,7 @@ def project(native, rests, count):
             )
         keep.append(actual[j])
         j += n
-    require(j == len(actual), "展開後の小節数が一致しません")
+    require(j == len(actual) and not merged, "展開後の小節数が一致しません")
     staff[:] = keep
     return native
 

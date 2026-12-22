@@ -8,7 +8,6 @@ import os
 import shutil
 import time
 import zipfile
-from concurrent.futures import ThreadPoolExecutor
 from xml.etree import ElementTree as ET
 
 from . import (
@@ -31,6 +30,7 @@ from . import (
     recovery,
     review,
     rhythm,
+    scan_part,
     staff_context,
     techniques,
 )
@@ -173,22 +173,21 @@ class Pipeline:
 
     def _prepare(self):
         self.update(stage="原譜を検査")
-        with ThreadPoolExecutor(1) as pool:
+        try:
             pages, scan = self.page_images()
-            reading = pool.submit(self.measure_pages, pages) if pages else None
-            root = failure = None
-            if scan and self.second_reading(pages, reading.result()):
+            if scan and self.second_reading(pages):
                 return
-            try:
-                root, coords, supplements, issues, aligned = batches.prepare(
-                    self.folder, self.s, self.check, self.update, self.readings
-                )
-            except Problem as error:
-                self.check()
-                failure = error
-            readings = reading.result() if reading else None
-            if failure:
-                raise failure
+            root, coords, supplements, issues, aligned = batches.prepare(
+                self.folder, self.s, self.check, self.update, self.readings
+            )
+            self.check()
+            readings = None
+            if (pages and not scan and len(root.findall("part")) == 1
+                    and all((n.text or "1") == "1" for n in root.iter("staves"))):
+                self.update(stage="原譜の記号を直接計測")
+                readings = self.measure_pages(pages)
+        finally:
+            shutil.rmtree(self.folder / "scan", ignore_errors=True)
         self.check()
         original = None
         corrected_unit = any(h.get("division_repair") for h in issues)
@@ -288,8 +287,7 @@ class Pipeline:
             if labels or (mapped and root.find(".//repeat[@direction='backward']") is not None):
                 bars = self.printed_route(root, coords, labels, bars, original)
         if mapped:
-            agreed = clear_score.confirmed(readings, score(self.folder / self.s["best"])) if readings else set()
-            self.audit(bars, agreed=agreed)
+            self.audit(bars, readings=readings)
         else:
             self.update(reason="小節対応が不確かなため自動変更を停止")
 
@@ -326,26 +324,36 @@ class Pipeline:
     def measure_pages(self, pages):
         return clear_score.read_pages([p["path"] for p in pages], self.folder / "scan", self.check)
 
-    def second_reading(self, pages, readings):
+    def second_reading(self, pages):
         """Build a scanned score from the direct reading, with Audiveris as its independent check.
 
         A copied-out part is unreadable for Audiveris, so it is not run there. False leaves
         the ordinary route: several staves, or pictures in which too few bars can be measured.
         """
+        self.update(stage="原譜の記号を直接計測")
+        readings = self.measure_pages(pages)
+        # A page without any staff is a cover. One that failed to read is not.
+        kept = [(p, r) for p, r in zip(pages, readings) if r is None or r["bars"]]
+        pages, readings = [p for p, _ in kept], [r for _, r in kept]
         if not clear_score.readable(readings):
             return False
-        recognized = None
+        recognized, warnings = None, []
         if not clear_score.handwritten(readings):
             self.update(stage="Audiveris で認識して照合")
             try:
-                recognized = batches.prepare(
+                recognized, _, _, warnings, _ = batches.prepare(
                     self.folder, self.s, self.check, self.update, self.readings, repair=False
-                )[0]
+                )
             except Problem:
                 self.check()
+            if any(h.get("division_repair") for h in warnings):
+                recognized = None  # its note values were rescaled: not an independent check
         result = clear_score.combine(readings, recognized)
         if result is None:
+            # The ordinary route recognizes again, with the repairs that this comparison left out.
             shutil.rmtree(self.source, ignore_errors=True)
+            shutil.rmtree(self.folder.parent / "segments", ignore_errors=True)
+            self.update(measures=0, completed_pages=0, skipped=[])
             return False
         numbers = self.s["page"]
         images, listed = [p["path"] for p in pages], [p["number"] for p in pages]
@@ -400,6 +408,18 @@ class Pipeline:
             if faults and i not in held:
                 issues.append({"index": i, "reason": "、".join(faults), "structure": True})
                 held.add(i)
+        for h in warnings:
+            i = result["pairs"].get(h["index"]) if h.get("reason") == batches.MOVEMENT and recognized is not None else None
+            if i is not None and self.s.get("layout"):
+                issues.append({"index": i, "reason": h["reason"], "boundary": True})
+                held.add(i)
+        first = pages[0]
+        if first["number"] == 1 and coords and coords[0]["page"] == 1:
+            scan_part.check_label(first["row"], coords[0]["box"], first["path"], self.check)
+        write_json(self.folder / "mapping.json", [p["row"] for p in pages])
+        if any(p["row"].get("navigation") for p in pages):
+            issues.append({"index": 0, "scope": "score", "deferred": True, "structure": True,
+                           "reason": clear_score.NAVIGATION})
         mapping = read_json(self.folder / "mapping.json")
         for i, reason in staff_context.label_holds(root, mapping, read_json(self.source / "map.json"), self.check):
             issues.append({"index": i, "reason": reason})
@@ -651,7 +671,7 @@ class Pipeline:
             checked = [n for n in self.s.get("checked", []) if n not in blocked]
             self.update(holds=holds, checked=checked, unchecked=self.s["measures"]-len(checked))
 
-    def audit(self, bars, *, resumed=False, agreed=frozenset()):
+    def audit(self, bars, *, resumed=False, readings=None):
         if any(h.get("division_repair") for h in self.s.get("holds", ())):
             self.update(holds=self.clear_offers(), reason="音価単位を換算した候補です。自動変更を停止しました")
             return
@@ -659,7 +679,7 @@ class Pipeline:
             self.recheck_techniques(bars)
         if not self.s.get("notes_audited"):
             # Recognizing pages again at two more sizes only helps bars that are still in doubt.
-            if len(agreed) < len(bars):
+            if not readings or len(clear_score.confirmed(readings, score(self.folder / self.s["best"]))) < len(bars):
                 bars = self.recover(bars, new_import=not resumed)
             self.update(notes_audited=True)
         self.recheck_expressions()
@@ -670,6 +690,8 @@ class Pipeline:
         # previously offered pitch before allowing the user to act on it.
         self.update(holds=self.clear_offers())
         rev = self.s["best"]
+        # A repair may have changed a bar: compare the current edition.
+        agreed = clear_score.confirmed(readings, score(self.folder / rev)) if readings else ()
         if agreed and not self.s.get("checked"):
             held = {h["index"] for h in self.s["holds"]}
             sure = sorted(i + 1 for i in agreed if i < len(bars) and i not in held and not bars[i]["issues"])
