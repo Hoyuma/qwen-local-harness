@@ -122,6 +122,26 @@ def pages(folder, state, check):
                 require(archive.getinfo(name).file_size <= music.LIMIT)
                 sheet = music.parse(archive.read(name), geometry=True)
                 try:
+                    if boxes and actual[-1].get("courtesy"):
+                        # Keep the page-end stack for the original OMR check,
+                        # then omit exactly its row from the compacted draft.
+                        edge = actual[-1]["courtesy"]
+                        require(edge[0] == boxes[-1][2] and abs(edge[1]-boxes[-1][1]) <= 4)
+                        stacks = sheet.findall(".//stack")
+                        require(len(stacks) == len(boxes)+1 and not any(s.get("special") for s in stacks))
+                        opening = float(stacks[0].get("left"))
+                        aligned = boxes + [edge]
+                        # Printed part names can lie outside Audiveris's first
+                        # stack. Exclude that bar from graph recovery entirely.
+                        excluded = boxes[0][0] < opening < boxes[0][2]
+                        if excluded:
+                            aligned[0] = [opening, *boxes[0][1:]]
+                        rows = graph_rows(sheet, aligned)[:-1]
+                        if excluded:
+                            rows[0] = []
+                        yield offset, rows, boxes, part / f"p{j - 1}.png", {}
+                        offset += len(boxes)
+                        continue
                     counts = {k: c["split_count"] for k, c in enumerate(actual) if "split_count" in c}
                     geometry.split_stacks(sheet, boxes, counts)
                     omitted = {}
@@ -366,7 +386,80 @@ def tremolo(m, bar, row, image):
     return out
 
 
-def replacements(measures, bars, offset, rows, crop):
+def sustained_bass(m, bar, row, image):
+    """A separate whole below four stem-up quarter notes."""
+    require(not (bar["complex"] or bar.get("protected_pitch") or bar["marks"] or bar["issues"]))
+    require(bar["meter"] == [("4", "4")] and bar["clef"] in ("G2", "F4")
+            and len(row) == len(bar["events"]) == 4 and image is not None and image.height == 192)
+    key = int(bar["key"])
+    require(-7 <= key <= 7)
+    altered = ("FCGDAEB" if key > 0 else "BEADGCF")[:abs(key)]
+    require(all(n.findtext("stem") == "up" and music.plain_note(n)
+                and n.findtext("voice", "1") == "1" for n in m.findall("note")))
+    require(len(m.findall("note")) == 4 and list(m)[-4:] == m.findall("note"))
+    for mark, event in zip(row, bar["events"]):
+        require(mark[0:2] == ("head", "NOTEHEAD_BLACK") and mark[3] is None
+                and event["duration"] == "1" and event["pitch"] != "rest")
+        pitch = staff_pitch(int(mark[2]), bar["clef"])
+        sign = ("#" if key > 0 else "b") if pitch[0] in altered else ""
+        require(pitch[0]+sign+pitch[-1] == event["pitch"]
+                and abs(mark[5] - (96 + int(mark[2])*8)) <= 3)
+    x = row[0][4]
+    require(40 <= x <= image.width-40 and all(b[4]-a[4] > 44 for a, b in zip(row, row[1:])))
+    # A separate, unstemmed whole head on a staff position. Keep ink from
+    # surrounding stems, dots or accidentals out of its clear margin.
+    candidates = [(u, v) for v in range(64, 129, 8) if v-max(t[5] for t in row) >= 27
+                  for u in range(x-3, x+4) if hollow(image, u, v)]
+    require(candidates and len({v for _, v in candidates}) == 1)
+    cx, cy = candidates[len(candidates)//2]
+    require(not any(
+        image.getpixel((u, v)) < 145 for u in range(cx-31, cx+30) for v in range(cy-16, cy+25)
+        if (abs(u-cx) > 13 or abs(v-cy) > 10) and (v > 131 or v < 61 or 2 < v % 16 < 14)
+    ))
+    name = staff_pitch((cy-96)//8, bar["clef"])
+    require(name[0] not in altered)
+    out = copy.deepcopy(m)
+    whole = note_for(name, Q(4), bar)
+    whole.find("voice").text = "2"
+    ET.SubElement(ET.SubElement(out, "backup"), "duration").text = whole.findtext("duration")
+    out.append(whole)
+    return out
+
+
+def verify_bass(measure, native, bar, source, image):
+    """Verify the added whole as its own voice, not a fifth note in the upper voice."""
+    voices = native.findall("voice")
+    require(len(voices) == 2 and source is not None and image is not None)
+    for voice, count, duration in zip(voices, (4, 1), ("quarter", "whole")):
+        chords = voice.findall("Chord")
+        require(len(chords) == count and all(
+            len(c.findall("Note")) == len(c.findall("durationType")) == 1 and c.findtext("durationType") == duration
+            for c in chords
+        ))
+        require(not any(n.tag in {"Rest", "Tuplet", "endTuplet", "dots", "duration", "location", "tick", "grace"}
+                        for n in voice.iter()))
+    bass = voices[1].findall("Chord")
+    note = measure.findall("note")[-1]
+    require(len(bass) == 1 and bass[0].findtext("durationType") == "whole"
+            and len(bass[0].findall("Note")) == 1 and not voices[1].findall("Rest")
+            and bass[0].findtext("Note/pitch") == str(midi_pitch(music.pitch(note)))
+            and [n.text for n in voices[0].findall("Chord/Note/pitch")] ==
+                [str(midi_pitch(e["pitch"])) for e in bar["events"]])
+    pitch = music.pitch(note)
+    y = 96 + ((34 if bar["clef"] == "G2" else 22) - int(pitch[-1])*7 - "CDEFGAB".index(pitch[0])) * 8
+    def shape(view):
+        centers = [x for x in range(18, view.width//2) if hollow(view, x, y)]
+        require(centers and centers[-1]-centers[0] <= 5, "下の声部の全音符を分離できません")
+        x = centers[len(centers)//2]
+        return {(u, v) for u in range(-15, 16) for v in range(-11, 12)
+                if (y+v > 131 or y+v < 61 or 2 < (y+v) % 16 < 14) and view.getpixel((x+u, y+v)) < 145}
+
+    a, b = shape(source), shape(image)
+    require(len(a & b) >= .68*len(a | b) and min(len(a), len(b)) >= 100,
+            "再描画と原譜の下声が一致しません")
+
+
+def replacements(measures, bars, offset, rows, crop, *, new_import=False, held=()):
     result = {}
     for j, row in enumerate(rows):
         i = offset + j
@@ -415,17 +508,24 @@ def replacements(measures, bars, offset, rows, crop):
                 require(recovered >= 2)
                 run[i].find("attributes/time/beat-type").text = "2"
                 result.update(run)
+            elif new_import and i not in held and len(row) == 4 and len(bar["events"]) == 4:
+                result[i] = sustained_bass(m, bar, row, crop(i))
         except (ValueError, KeyError, ArithmeticError, TypeError):
             continue
     return result
 
 
-def plan(folder, state, root, check, update=None, confirm=None, cache=None):
+def plan(folder, state, root, check, update=None, confirm=None, cache=None, *, new_import=False):
     measures = root.findall("part/measure")
     bars = music.inspect(root)
     require(len(root.findall("part")) == 1 and len(measures) == state["measures"])
     changes = {}
     gaps = {}
+    held = {h["index"] for h in state.get("holds", [])}
+    fresh = (new_import and state.get("initial") and state.get("initial") == state.get("best")
+             and state.get("operation") not in ("resume", "recheck") and not state.get("checked")
+             and not any(h.get("scope") == "score" for h in state.get("holds", []))
+             and not state.get("notes_audited") and not state.get("history") and not state.get("previous_review"))
     for offset, rows, boxes, path, omitted in pages(folder, state, check):
 
         def crop(i):
@@ -440,7 +540,7 @@ def plan(folder, state, root, check, update=None, confirm=None, cache=None):
                 gaps[i] = f"音抜けの疑い　認識途中の符頭 {count} ／ 出力 {actual} 音"
         for j in omitted:
             gaps[offset + j] = "直後の段末に未出力の区間があります。原譜を再取り込みして確認"
-        changes.update(replacements(measures, bars, offset, rows, crop))
+        changes.update(replacements(measures, bars, offset, rows, crop, new_import=fresh, held=held))
         if update and path.is_file():
             try:
                 readings = cache.pop(path, None) if cache else None

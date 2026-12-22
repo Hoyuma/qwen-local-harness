@@ -9,7 +9,7 @@ import zipfile
 from xml.etree import ElementTree as ET
 
 from ..workspace import atomic_write
-from . import adapters, compare, geometry, music, paper, partition, recognition
+from . import adapters, compare, courtesy, geometry, music, paper, partition, recognition
 from .assembly import append_score
 from .music import Problem, require
 
@@ -101,9 +101,12 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update, cache
             total = len(coords)
     if conflict is None and len(root.findall("part")) == 1 and not aligned_pages(root, coords, len(pages)):
         coords = geometry.remap(folder, folder / "source", paths, total, source=True, check=check) or coords
+    reminders = []
     if not export_only and not repaired and not boundaries and not extra and aligned_pages(root, coords, len(pages)):
         extra = recognition.tails(folder, root, coords, paths, check)
         recognition.join_stems(folder, root, coords, paths, extra, check)
+        if not extra and not skipped and len(pages) > 1 and not any("stem_split" in c for c in coords):
+            reminders = courtesy.compact(folder, root, coords, check)
         total = len(coords)
     (folder / "recognized.musicxml").write_bytes(raw)
     initial = ET.tostring(root, encoding="utf-8", xml_declaration=True)
@@ -116,6 +119,7 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update, cache
         "coords": coords,
         "extra": extra,
         "repaired": repaired,
+        "courtesy": reminders,
         "conflict": conflict,
         "boundaries": boundaries,
         "total": total,
@@ -253,6 +257,11 @@ def prepare(folder, state, check, update, cache=None):
                     "index": count + i, "boundary": True, "repartitioned": True,
                     "reason": "原譜の小節線と2回の再認識から区間を復元しました。音と区切りを確認してください",
                 })
+            for i in record.get("courtesy", []):
+                issues.append({
+                    "index": count + i, "boundary": True, "deferred": True,
+                    "reason": "改ページの前後に同じ調号と拍子があります。予告とみなした区間と音符を確認してください",
+                })
             if record.get("export_only"):
                 for i in range(record["total"]):
                     issues.append({
@@ -268,6 +277,11 @@ def prepare(folder, state, check, update, cache=None):
             mapped &= aligned_pages(initial, record["coords"], len(record["pages"]))
             for i, c in enumerate(record["coords"]):
                 check()
+                if c.get("possible_courtesy"):
+                    issues.append({
+                        "index": count+i, "boundary": True, "layout": True, "deferred": True,
+                        "reason": "改ページ直前の音符が次ページの調号・拍子と重なります。小節数を原譜と確認してください",
+                    })
                 shutil.copyfile(adapters.safe(part / f"source/bar{i}.png"), dest / f"bar{len(coords)}.png")
                 coords.append(dict(c, page=lookup[record["pages"][c["page"] - 1]["page"]]))
             pages.extend(record["pages"])

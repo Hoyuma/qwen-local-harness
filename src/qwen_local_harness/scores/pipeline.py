@@ -318,7 +318,7 @@ class Pipeline:
             result.append((a, b))
         return result
 
-    def recover(self, bars):
+    def recover(self, bars, *, new_import=False):
         """Audit even when the model is offline. Commit the checked repair as an undoable revision."""
         rev = self.s["best"]
         if not (self.folder / rev / "score.mscz").is_file() or not (self.folder.parent / "segments").is_dir():
@@ -350,7 +350,8 @@ class Pipeline:
                 except (proof.Budget, reader.Incomplete):
                     return False
 
-            changes, gaps = recovery.plan(self.folder, self.s, root, self.check, self.update, confirm, self.readings)
+            changes, gaps = recovery.plan(self.folder, self.s, root, self.check, self.update, confirm, self.readings,
+                                          new_import=new_import)
             prior = proof.native(self.folder / rev)
             native_bars = prior.findall("./Score/Staff/Measure")
             require(len(native_bars) == len(bars), "MSCZ の小節対応を確認できません")
@@ -379,7 +380,8 @@ class Pipeline:
                     "音符補完後に拍数が一致しません",
                 )
                 candidate = self.validated_render(root, set(changes))
-                recovery.verify(prior, proof.native(self.folder / candidate), changes)
+                rendered = proof.native(self.folder / candidate)
+                recovery.verify(prior, rendered, changes)
                 holds = [
                     h
                     for h in holds
@@ -388,6 +390,13 @@ class Pipeline:
                 labels = {}
                 for i in sorted(changes):
                     added = recovery.additions(bars[i], updated[i])
+                    if (len(bars[i]["events"]) == 4 and len(updated[i]["events"]) == 5
+                            and changes[i].find("backup") is not None and not bars[i]["complex"]
+                            and changes[i].findall("note")[-1].findtext("type") == "whole"):
+                        recovery.verify_bass(changes[i], rendered.findall("./Score/Staff/Measure")[i],
+                                             bars[i], crop(self.source, i), crop(self.folder / candidate, i))
+                        holds.append({"index": i, "deferred": True,
+                                      "reason": "下の声部の全音符を補いました。声部・音高・音価を原譜と確認してください"})
                     if added:
                         if len(updated[i]["events"]) > len(bars[i]["events"]):
                             gaps.pop(i, None)
@@ -419,7 +428,7 @@ class Pipeline:
 
     def audit(self, bars, *, resumed=False):
         if not self.s.get("notes_audited"):
-            bars = self.recover(bars)
+            bars = self.recover(bars, new_import=not resumed)
             self.update(notes_audited=True)
         fresh = not resumed and not any(self.s.get(key) for key in (
             "calls", "survey_rev", "pending", "checked", "history", "holds", "rejected", "previous_review"

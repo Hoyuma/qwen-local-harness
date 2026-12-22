@@ -72,6 +72,8 @@ def confirmed_delta(ask, pair, bar, revision, a, b, delta):
 
 
 def infer(service, pairs, bars, revision, check):
+    if service is None:
+        return [], "モデル未接続"
     cfg, _ = service.sources.config()
     if not cfg or cfg["host"] != "127.0.0.1":
         return [], "モデル未接続"
