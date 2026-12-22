@@ -7,7 +7,7 @@ import zipfile
 from fractions import Fraction as Q
 from xml.etree import ElementTree as ET
 
-from . import adapters, compare, geometry, music, notation, rescan
+from . import adapters, compare, geometry, grace, music, notation, rescan
 from .music import require
 
 
@@ -90,7 +90,7 @@ def graph_rows(sheet, boxes, omitted=None, splits=None):
     return rows
 
 
-def pages(folder, state, check):
+def pages(folder, state, check, *, grace_rows=None):
     work = adapters.safe(folder.parent / "segments")
     coords = json.loads(adapters.safe(folder / "source/map.json").read_bytes())
     require(len(coords) == state["measures"])
@@ -149,6 +149,21 @@ def pages(folder, state, check):
                     rows = graph_rows(sheet, boxes, omitted, splits)
                 except music.Problem:
                     rows, omitted = [[] for _ in boxes], {}
+                    # A printed part name can extend the first mapped box to
+                    # the left of Audiveris's first stack. Never use that bar.
+                    # Keep the fallback local to grace checks, which also
+                    # verify every printed head and the small slashed stem.
+                    stacks = sheet.findall(".//stack")
+                    if (grace_rows is not None and len(stacks) == len(boxes) and boxes
+                            and not any(s.get("special") for s in stacks)):
+                        try:
+                            opening = float(stacks[0].get("left"))
+                            require(boxes[0][0] < opening < boxes[0][2])
+                            aligned = [[opening, *boxes[0][1:]], *boxes[1:]]
+                            rest = graph_rows(sheet, aligned)[1:]
+                            grace_rows.update(enumerate(rest, offset+1))
+                        except (ValueError, TypeError, KeyError):
+                            pass
                 yield offset, rows, boxes, part / f"p{j - 1}.png", omitted
                 offset += len(boxes)
 
@@ -526,7 +541,8 @@ def plan(folder, state, root, check, update=None, confirm=None, cache=None, *, n
              and state.get("operation") not in ("resume", "recheck") and not state.get("checked")
              and not any(h.get("scope") == "score" for h in state.get("holds", []))
              and not state.get("notes_audited") and not state.get("history") and not state.get("previous_review"))
-    for offset, rows, boxes, path, omitted in pages(folder, state, check):
+    grace_rows = {} if fresh else None
+    for offset, rows, boxes, path, omitted in pages(folder, state, check, grace_rows=grace_rows):
 
         def crop(i):
             check()
@@ -541,6 +557,21 @@ def plan(folder, state, root, check, update=None, confirm=None, cache=None, *, n
         for j in omitted:
             gaps[offset + j] = "直後の段末に未出力の区間があります。原譜を再取り込みして確認"
         changes.update(replacements(measures, bars, offset, rows, crop, new_import=fresh, held=held))
+        if fresh:
+            for j, row in enumerate(rows):
+                i = offset+j
+                if i in changes or i in gaps or not bars[i].get("grace_check"):
+                    continue
+                if i in held:
+                    # The initial half-beat overflow itself is under test.
+                    # Never discard any other hold, including a user deferral.
+                    own = {"index": i, "reason": "、".join(bars[i]["issues"]), "structure": True}
+                    if any(h != own for h in state["holds"] if h["index"] == i):
+                        continue
+                try:
+                    changes[i] = grace.candidate(measures[i], bars[i], row or grace_rows.get(i), crop(i))
+                except (ValueError, TypeError, KeyError, ArithmeticError):
+                    continue
         if update and path.is_file():
             try:
                 readings = cache.pop(path, None) if cache else None
