@@ -543,6 +543,7 @@ def deferred(p, indices):
 
 
 def approve(p):
+    from . import techniques
     from .pipeline import score
 
     report = p.s.get("focus")
@@ -558,6 +559,11 @@ def approve(p):
     require(not deferred(p, changed), "保留中の小節を含むため採用できません")
     bars = unchanged(score(before), score(after), changed)
     prior = music.inspect(score(before))
+    techniques.guard(prior, bars)
+    if any(b.get("playing") for b in bars):
+        require(not techniques.holds(after, bars, p.choices, p.check), "奏法を再照合してください")
+        require(digest(before) == report["original"] and digest(after) == report["candidate"],
+                "照合中に版が変わりました")
     for row in report["changes"]:
         i = row["index"]
         if not row["marks"]:

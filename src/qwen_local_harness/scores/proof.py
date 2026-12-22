@@ -321,9 +321,13 @@ class Proof:
         return music.inspect(new)
 
     def measure(self, i, bars):
-        from . import directed, rhythm
+        from . import directed, rhythm, techniques
         from .pipeline import crop, limit
 
+        if reason := techniques.hold(bars[i]):
+            raise reader.Incomplete(reason)
+        if any(h["index"] == i and h.get("technical") for h in self.s["holds"]):
+            raise reader.Incomplete("MuseScoreの奏法と原譜の照合を確認してください")
         source = self.views.source(i)
         small = crop(self.p.source, i)
         if i and self.tails.get(i):
