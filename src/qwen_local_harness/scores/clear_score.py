@@ -55,6 +55,7 @@ UNSURE = {
     "triplet": "三連符の範囲を確認してください",
     "plain": "音価を推定しました。付点・旗・休符を確認してください",
     "staff": "この段の音部記号または調号がほかの段と異なります。原譜で確認してください",
+    "clef": "音部記号を読み取れません。原譜の音の高さと照合してください",
     "height": "音の高さが線と間の中間です。原譜で確認してください",
 }
 MISMATCH = "2通りの読み取りで音が異なります。原譜で確認してください"
@@ -63,6 +64,8 @@ KEY = "前のページと調号が異なります。原譜で確認してくだ�
 REPEAT = "反復記号があります。開始・終了と回数を原譜で確認してください"
 COPIED = "小節反復の元になる小節が確認待ちです"
 TIE = "タイの有無が2通りの読み取りで異なります。原譜で確認してください"
+CLEF = "前のページと音部記号が異なります。原譜で確認してください"
+MISSING = "照合相手にある小節が抜けている可能性があります。前後の小節数を原譜で確認してください"
 LOST = "重なる声部をすべて書き出せません。原譜で確認してください"
 NAVIGATION = "原譜の反復と移動標識を確認してください"
 
@@ -139,7 +142,7 @@ def confirmed(readings, root):
         return set()
     rows = [r for r in flatten(readings) if not (r["rests"] and r["part"])]
     try:
-        other = outline(root)
+        other, measures = outline(root), list(root.find("part"))
     except (ValueError, TypeError, ArithmeticError, KeyError):
         return set()
     found = set()
@@ -154,6 +157,7 @@ def confirmed(readings, root):
             and metre == row["metre"]
             and signature(row) == sounds
             and not row["lines"]
+            and ties(row["events"]) == written_ties(measures[j])
         ):
             found.add(j)
     return found
@@ -274,26 +278,6 @@ def spelling(event, metre, count):
 
 
 class Writer:
-    def __init__(self, slurs):
-        self.starts, self.stops, self.numbers = {}, {}, {}
-        for a, b in slurs:
-            self.starts.setdefault(a, []).append((a, b))
-            self.stops.setdefault(b, []).append((a, b))
-        self.open = set()
-
-    def slur(self, event, notations):
-        for link in self.stops.get(event["id"], ()):
-            if link in self.numbers:
-                number = self.numbers.pop(link)
-                self.open.discard(number)
-                leaf(notations, "slur", type="stop", number=str(number))
-        for link in self.starts.get(event["id"], ()):
-            number = next((n for n in range(1, 7) if n not in self.open), None)
-            if number:
-                self.open.add(number)
-                self.numbers[link] = number
-                leaf(notations, "slur", type="start", number=str(number))
-
     def notes(self, measure, row):
         """Write one voice, moving events that overlap it to a second voice."""
         first, second, end = [], [], Q(0)
@@ -374,8 +358,6 @@ class Writer:
                     if n and n[flag]:
                         leaf(notations, "tied", type=name)
                 if i == 0:
-                    if n:
-                        self.slur(e, notations)
                     for name in bracket:
                         leaf(notations, "tuplet", type=name, number="1")
                     if n and (pair or e.get("tremolo")):
@@ -418,13 +400,14 @@ def squeeze(row):
             merged[-1]["notes"] = merged[-1]["notes"] + e["notes"]
         else:
             merged.append(e)
-    plain = [Q(1, 2**k) * 4 for k in range(7)]
+    least = Q(1, 4) if len(merged) <= 4 * row["metre"] else Q(1, 16)
+    plain = [v for v in (Q(4, 2**k) for k in range(7)) if v >= least]
     for e in merged:
-        e["length"] = max((v for v in plain if v <= e["length"]), default=Q(1, 16))
+        e["length"] = max((v for v in plain if v <= e["length"]), default=least)
         e["base"], e["dot"], e["open"], e["tremolo"] = e["length"], False, False, 0
     while sum(e["length"] for e in merged) > row["metre"]:
         longest = max(merged, key=lambda e: e["length"])
-        if longest["length"] <= Q(1, 16):
+        if longest["length"] <= least:
             merged.remove(next((e for e in merged if not e["notes"]), merged[-1]))
         else:
             longest["length"] /= 2
@@ -482,6 +465,7 @@ def combine(readings, audiveris):
         except (ValueError, TypeError, ArithmeticError, KeyError):
             other = []
         pairs = align(rows, other) if other else {}
+    gaps = missing(rows, other, pairs)
     for row in rows:
         if row["events"] and row["how"] not in ("rest", "multi") and not fits(row):
             row["events"], row["ok"], row["how"] = squeeze(row)["events"], False, "sum"
@@ -490,17 +474,16 @@ def combine(readings, audiveris):
             for e in pair:
                 e["pair"] = True
     tied_ends(rows)
-    slurs = [((p, a), (p, b)) for p, data in enumerate(readings, 1) for a, b in data["slurs"]]
-    writer = Writer(slurs)
+    writer = Writer()
     root = ET.Element("score-partwise", version="4.0")
     listed = leaf(leaf(root, "part-list"), "score-part", id="P1")
     leaf(listed, "part-name", "")
     part = leaf(root, "part", id="P1")
     coords, places, rests, checked, holds = [], [], {}, [], []
-    clef = key = metre = None
+    clef = key = metre = written = None
     number = 1
     previous = None
-    doubtful, placed = set(), {}
+    doubtful, placed, taken = set(), {}, set()
     printed = [m.find("attributes/time") for m in source]
     for i, row in enumerate(rows):
         if row["rests"] and row["part"]:
@@ -521,24 +504,33 @@ def combine(readings, audiveris):
                 why.append(KEY)
             key = row["key"]
             leaf(leaf(attributes, "key"), "fifths", key)
-        if row["metre"] != metre:
-            metre = row["metre"]
-            time = leaf(attributes, "time")
-            seen = (
-                next((printed[k] for k in range(j, -1, -1) if printed[k] is not None), None)
-                if j is not None
-                else None
-            )
-            beats, unit = METRES[metre]
+        seen = printed[j] if j is not None and other[j][1] == row["metre"] else None
+        if seen is not None and (seen.findtext("beats"), seen.findtext("beat-type")) == written:
+            seen = None
+        if (
+            row["metre"] != metre
+            or row.get("digits")
+            and tuple(map(str, row["digits"])) != written
+            or seen is not None
+        ):
+            if seen is None and row["metre"] != metre and j is not None and other[j][1] == row["metre"]:
+                seen = next((printed[k] for k in range(j, -1, -1) if printed[k] is not None), None)
+            changed, metre = row["metre"] != metre, row["metre"]
             if row.get("digits"):
-                beats, unit = map(str, row["digits"])
-            elif seen is not None and other[j][1] == metre:
-                beats, unit = seen.findtext("beats"), seen.findtext("beat-type")
+                written = tuple(map(str, row["digits"]))
+            elif seen is not None:
+                written = seen.findtext("beats"), seen.findtext("beat-type")
+                if not changed:
+                    why.append(METRE)
             else:
+                written = METRES[metre]
                 why.append(METRE)
-            leaf(time, "beats", beats)
-            leaf(time, "beat-type", unit)
+            time = leaf(attributes, "time")
+            leaf(time, "beats", written[0])
+            leaf(time, "beat-type", written[1])
         if row["clef"] != clef:
+            if clef is not None:
+                why.append(CLEF)
             clef = row["clef"]
             mark = leaf(attributes, "clef")
             leaf(mark, "sign", CLEFS[clef][0])
@@ -570,9 +562,20 @@ def combine(readings, audiveris):
             why.append(MISMATCH)
         elif beside and printed[j] is not None and other[j][1] != metre and not row.get("digits"):
             why.append(METRE)
+        if row["rests"] and j is not None and other[j][2] and sum(bool(p) for _, p in other[j][0]) > 1:
+            why.append(MISMATCH)
+        if i in gaps:
+            why.append(MISSING)
         if exact and ties(row["events"]) != written_ties(source[j]):
             why.append(TIE)
-        if not agreed and (row["rests"] or row["how"] == "rest" or not row["events"]):
+        origin = placed.get(row["copied"]) if row["rep"] else None
+        if origin is not None:
+            # A repeat sign repeats what was written, whichever reading it came from.
+            attributes.find("divisions").text = part[origin].findtext("attributes/divisions")
+            for item in part[origin]:
+                if item.tag in ("note", "backup", "forward"):
+                    measure.append(unlinked(copy.deepcopy(item)))
+        elif not agreed and (row["rests"] or row["how"] == "rest" or not row["events"]):
             note = leaf(measure, "note")
             leaf(note, "rest", measure="yes")
             leaf(note, "duration", int(metre * DIVISIONS))
@@ -588,6 +591,10 @@ def combine(readings, audiveris):
                     continue
                 if item.tag not in ("print", "barline"):
                     measure.append(copy.deepcopy(item))
+            taken.add(j)
+            names = {}
+            for voice in measure.iter("voice"):
+                voice.text = names.setdefault(voice.text, str(len(names) + 1))
         else:
             try:
                 draft = ET.Element("measure")
@@ -600,6 +607,8 @@ def combine(readings, audiveris):
                 leaf(note, "duration", int(metre * DIVISIONS))
                 leaf(note, "voice", "1")
                 why.append(UNSURE["empty"])
+        if measure.find("backup") is not None or measure.find("forward") is not None:
+            tidy_voices(measure, metre)
         for side in row["lines"]:
             why.append(REPEAT)
             if j is None or source[j].find(f".//repeat[@direction='{side}']") is None:
@@ -610,10 +619,6 @@ def combine(readings, audiveris):
             for line in source[j].findall("barline"):
                 if line.find("repeat") is not None or line.find("ending") is not None:
                     put_line(measure, copy.deepcopy(line))
-        if row["rep"]:
-            leaf(attributes, "measure-style").append(repeat_mark(row, "start"))
-        elif i and rows[i - 1]["rep"]:
-            leaf(attributes, "measure-style").append(repeat_mark(rows[i - 1], "stop"))
         placed[i] = index
         coords.append({"page": row["page"], "box": row["box"]})
         places.append(positions(row, measure))
@@ -625,6 +630,27 @@ def combine(readings, audiveris):
         else:
             checked.append(index + 1)
     join_ties(part)
+    where = {
+        e["id"]: (placed[i], e["at"])
+        for i, row in enumerate(rows)
+        if i in placed
+        for e in row["events"]
+        if e["id"]
+    }
+    links = {
+        (where[(page, a)], where[(page, b)])
+        for page, data in enumerate(readings, 1)
+        for a, b in data["slurs"]
+        if (page, a) in where and (page, b) in where
+    }
+    index_of = {pairs[i]: k for i, k in placed.items() if pairs.get(i) in taken}
+    links |= {
+        ((index_of[a], t), (index_of[b], u))
+        for (a, t), (b, u) in slur_ends(source)
+        if a in index_of and b in index_of
+    }
+    connect_slurs(part, links)
+    mark_repeats(part, rows, placed)
     return {
         "root": root,
         "coords": coords,
@@ -634,6 +660,82 @@ def combine(readings, audiveris):
         "holds": holds,
         "pairs": {pairs[i]: k for i, k in placed.items() if i in pairs},
     }
+
+
+def missing(rows, other, pairs):
+    """Bars beside a full, sounding bar of the other reading that nothing here corresponds to."""
+    if not pairs:
+        return set()
+    used, found = set(pairs.values()), set()
+    back = sorted((j, i) for i, j in pairs.items())
+    for j, (sounds, _, full, _) in enumerate(other):
+        if j in used or not full or sum(bool(p) for _, p in sounds) < 2:
+            continue
+        before = max((i for k, i in back if k < j), default=None)
+        after = min((i for k, i in back if k > j), default=None)
+        between = (after if after is not None else len(rows)) - (before if before is not None else -1) - 1
+        if between <= 0:
+            found |= {i for i in (before, after) if i is not None}
+    return found
+
+
+def tidy_voices(measure, metre):
+    """The first voice fills the bar. Shorter ones follow, with rests in their gaps."""
+    divisions = int(measure.findtext("attributes/divisions"))
+    now, lanes, waiting = Q(0), {}, []
+    for item in list(measure):
+        if item.tag in ("backup", "forward"):
+            now += Q(int(item.findtext("duration")), divisions) * (-1 if item.tag == "backup" else 1)
+        elif item.tag == "note":
+            lane = lanes.setdefault(item.findtext("voice", "1"), [])
+            chord, grace = item.find("chord") is not None, item.find("grace") is not None
+            if chord and lane:
+                lane[-1][2].append(item)
+            else:
+                length = Q(0) if grace else Q(int(item.findtext("duration")), divisions)
+                lane.append([now, length, [*waiting, item]])
+                waiting = []
+                now += length
+        elif item.tag == "direction":
+            waiting.append(item)
+        else:
+            continue
+        measure.remove(item)
+    head = len(measure) - len(measure.findall("barline[@location='right']"))
+
+    def filled(lane):
+        return sum((length for _, length, _ in lane), Q(0)) == metre
+
+    out = []
+    order = sorted(lanes, key=lambda name: (not filled(lanes[name]), int(name) if name.isdigit() else 99))
+    for number, name in enumerate(order, 1):
+        now, items = Q(0), []
+        for onset, length, notes in [*lanes[name], [metre, Q(0), []]]:
+            while now < onset:
+                value = next(
+                    (v for v in sorted(VALUES, reverse=True) if v <= onset - now and VALUES[v][1] == 0), None
+                )
+                if value is None or (value * divisions).denominator != 1:
+                    break
+                rest = ET.Element("note")
+                leaf(rest, "rest")
+                leaf(rest, "duration", int(value * divisions))
+                leaf(rest, "voice", number)
+                leaf(rest, "type", VALUES[value][0])
+                items.append(rest)
+                now += value
+            for note in notes:
+                if note.tag == "note" and note.find("voice") is not None:
+                    note.find("voice").text = str(number)
+                items.append(note)
+            now = max(now, onset + length)
+        if number > 1:
+            back = ET.Element("backup")
+            leaf(back, "duration", int(metre * divisions))
+            items.insert(0, back)
+        out += items
+    for k, item in enumerate(out + waiting):
+        measure.insert(head + k, item)
 
 
 def put_line(measure, line):
@@ -698,11 +800,109 @@ def join_ties(part):
                     note.remove(notations)
 
 
-def repeat_mark(row, kind):
-    node = ET.Element("measure-repeat", type=kind)
-    if kind == "start":
-        node.text = str(row["rep"])
-    return node
+def unlinked(item):
+    """A note without its connections to other notes."""
+    for tag in ("tie", "notations/tied", "notations/slur"):
+        parent = item.find("notations") if "/" in tag else item
+        for mark in item.findall(tag):
+            parent.remove(mark)
+    for notations in item.findall("notations"):
+        if not len(notations):
+            item.remove(notations)
+    return item
+
+
+def leading(measures):
+    """First head of every chord in the first voice, by bar and onset."""
+    divisions, found = 1, []
+    for measure in measures:
+        now, lane, heads = Q(0), None, {}
+        for item in measure:
+            if item.tag == "attributes":
+                divisions = int(item.findtext("divisions", str(divisions)))
+            elif item.tag in ("backup", "forward"):
+                now += Q(int(item.findtext("duration")), divisions) * (-1 if item.tag == "backup" else 1)
+            elif item.tag == "note" and item.find("grace") is None and item.find("chord") is None:
+                voice = item.findtext("voice", "1")
+                lane = lane or voice
+                if voice == lane and item.find("pitch") is not None:
+                    heads[now] = item
+                now += Q(int(item.findtext("duration", "0")), divisions)
+        found.append(heads)
+    return found
+
+
+def slur_ends(measures):
+    opened, found = {}, []
+    for j, heads in enumerate(leading(measures)):
+        for onset in sorted(heads):
+            marks = heads[onset].findall("notations/slur")
+            for mark in sorted(marks, key=lambda m: m.get("type") != "stop"):
+                number = mark.get("number", "1")
+                if mark.get("type") == "start":
+                    opened[number] = (j, onset)
+                elif mark.get("type") == "stop" and number in opened:
+                    found.append((opened.pop(number), (j, onset)))
+    return found
+
+
+def connect_slurs(part, links):
+    """Write every slur once, with both ends and a number that no other open slur uses."""
+    for note in part.iter("note"):
+        for notations in note.findall("notations"):
+            for mark in notations.findall("slur"):
+                notations.remove(mark)
+            if not len(notations):
+                note.remove(notations)
+    heads, open_until = leading(part), {}
+    for start, stop in sorted(links):
+        first, last = heads[start[0]].get(start[1]), heads[stop[0]].get(stop[1])
+        if first is None or last is None or start >= stop:
+            continue
+        number = next((n for n in range(1, 7) if n not in open_until or open_until[n] <= start), None)
+        if number is None:
+            continue
+        open_until[number] = stop
+        for note, kind in ((first, "start"), (last, "stop")):
+            notations = note.find("notations")
+            if notations is None:
+                notations = leaf(note, "notations")
+            mark = ET.Element("slur", type=kind, number=str(number))
+            # A slur that ends on a note is written before one that begins there.
+            notations.insert(0 if kind == "stop" else len(notations.findall("slur")), mark)
+
+
+def mark_repeats(part, rows, placed):
+    """Show the printed repeat sign where the bars really are equal."""
+
+    def content(measure):
+        return [
+            ET.tostring(item) for item in measure if item.tag in ("note", "backup", "forward", "direction")
+        ]
+
+    signs = [0] * len(part)
+    i = 0
+    while i < len(rows):
+        size = rows[i]["rep"]
+        group = [placed.get(k) for k in range(i, i + size)] if size else []
+        if size and i >= size and None not in group:
+            origin = [placed.get(k) for k in range(i - size, i)]
+            if None not in origin and all(
+                content(part[a]) == content(part[b]) and part[b].find("note/tie") is None
+                for a, b in zip(origin, group)
+            ):
+                for k in group:
+                    signs[k] = size
+        i += size or 1
+    before = 0
+    for measure, size in zip(part, signs):
+        if size != before:
+            attributes = measure.find("attributes")
+            for kind, count in (("stop", before), ("start", size)):
+                if count:
+                    mark = leaf(leaf(attributes, "measure-style"), "measure-repeat", type=kind)
+                    mark.text = str(size) if kind == "start" else None
+        before = size
 
 
 def crops(images, coords, directory, check):

@@ -400,6 +400,7 @@ class Pipeline:
                 self.check()
                 self.update(layout=None, measures=0, completed_pages=0, skipped=[])
                 shutil.rmtree(self.source, ignore_errors=True)
+                shutil.rmtree(self.folder.parent / "segments", ignore_errors=True)
                 return False
         bars = music.inspect(root)
         held = {h["index"] for h in issues}
@@ -410,7 +411,8 @@ class Pipeline:
                 held.add(i)
         for h in warnings:
             i = result["pairs"].get(h["index"]) if h.get("reason") == batches.MOVEMENT and recognized is not None else None
-            if i is not None and self.s.get("layout"):
+            if i is not None:
+                i = i if self.s.get("layout") else layout.spans(len(result["coords"]), rests)[i][0]
                 issues.append({"index": i, "reason": h["reason"], "boundary": True})
                 held.add(i)
         first = pages[0]

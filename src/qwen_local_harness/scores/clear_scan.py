@@ -1296,6 +1296,13 @@ def header(S):
     return clef, best[0] * (best[1] or 0), best[2]
 
 
+def face(S):
+    """Shape at the head of a staff, where its clef stands."""
+    part = S.u.crop((8, L[0] - 30, 96, L[4] + 45))
+    box = part.getbbox()
+    return norm(part.crop(box)) if box else None
+
+
 def digits_at(S, x0, x1):
     """Two stacked digits: a time signature."""
     cs = [
@@ -1513,7 +1520,11 @@ def repeats(S, x0, x1):
         and min(a[2], a[3], b[2], b[3]) >= 5
     ]
     for x, _ in pair:
-        if any(c["x1"] - 2 <= x <= c["x1"] + 27 for c in S.C):
+        if any(
+            c["x1"] - 2 <= x <= c["x1"] + 27
+            and all(any(abs(h["y"] - y) < 13 for h in c["heads"]) for y in (MID - 10, MID + 10))
+            for c in S.C
+        ):
             continue
         if x0 + 6 <= x <= x0 + 48 and x0 > S.start:
             found.append("forward")
@@ -1709,12 +1720,21 @@ def once(R, meter, clef, key):
             else 0
         )
     )
+    known = [face(S) for S in SS if S.head[0] == clef]
     for i, S in enumerate(SS):
         # A missed sign gives a shorter signature and the first accidental a longer one. Anything else is a change.
         k = S.head[1]
         shorter = k * key >= 0 and abs(k) <= abs(key) + (1 if key else 0)
         near = [T.head[1] for T in SS[max(0, i - 1) : i + 2] if T is not S and T.head[0]]
-        S.odd = bool(S.head[0]) and (S.head[0] != clef or not shorter and (abs(k) > 1 or k in near))
+        S.odd = (
+            "staff" if S.head[0] and (S.head[0] != clef or not shorter and (abs(k) > 1 or k in near)) else ""
+        )
+        # A clef that could not be named has to look like one that could.
+        mine = face(S)
+        if not S.head[0] and not any(
+            mine is not None and f is not None and dist(mine, f) < 0.5 for f in known
+        ):
+            S.odd = "clef"
     good = [S.head[2] for S in SS if S.head[1] == key]
     width = statistics.median(good) if good else 150
     raw = []
@@ -1804,7 +1824,19 @@ def once(R, meter, clef, key):
                 )
         elif b["kind"] == "rep":
             for j in range(b["k"]):
-                out.append(dict(g, ev=[], how="rep%d" % b["k"], cost=0, ok=True, rep=b["k"], part=j))
+                out.append(
+                    dict(
+                        g,
+                        ev=[],
+                        how="rep%d" % b["k"],
+                        cost=0,
+                        ok=True,
+                        rep=b["k"],
+                        part=j,
+                        digits=g["digits"] if not j else None,
+                        lines=[t for t in g["lines"] if j == (0 if t == "forward" else b["k"] - 1)],
+                    )
+                )
         else:
             o, how, cost = b["way"][m]
             out.append(
@@ -1983,11 +2015,31 @@ def wedges(S):
     return found
 
 
+def ruled(im):
+    """Level lines across the page, even where no complete staff can be measured."""
+    W, H = im.size
+    strips = 0
+    for f in range(10, 90, 8):
+        row = (
+            im.crop((int(W * f / 100), 0, int(W * (f + 6) / 100), H))
+            .resize((1, H), Image.Resampling.BOX)
+            .tobytes()
+        )
+        strips += (
+            len([g for g in groups(i for i, v in enumerate(row) if v < 150) if len(g) <= max(6, H // 400)])
+            >= 4
+        )
+    return strips >= 5
+
+
 def export(path):
     """JSON for clear_score. Coordinates are pixels of the given picture."""
     with Image.open(path, formats=["PNG"]) as im:
         size = im.size
-    if not staves(ImageOps.autocontrast(Image.open(path).convert("L"), cutoff=(1, 20))):
+    im = ImageOps.autocontrast(Image.open(path).convert("L"), cutoff=(1, 20))
+    if not staves(im):
+        if ruled(im):
+            raise SystemExit("staff lines too small or broken")
         return dict(bars=[], slurs=[])
     out, clef, key = read(path)
     alt = {}
@@ -2038,11 +2090,8 @@ def export(path):
             rests=m.get("n", 0),
             digits=m["digits"],
             lines=m["lines"],
-            why="staff"
-            if m["S"].odd
-            else "height"
-            if any(e["pos"] and e["c"].get("doubt") for _, e, _ in m["ev"])
-            else "",
+            why=m["S"].odd
+            or ("height" if any(e["pos"] and e["c"].get("doubt") for _, e, _ in m["ev"]) else ""),
             part=m.get("part", 0),
             events=[],
             start=point(S, S.start, MID)[0] if x0 <= S.start else None,

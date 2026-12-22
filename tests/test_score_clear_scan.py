@@ -195,6 +195,35 @@ class Measured(unittest.TestCase):
         self.assertEqual({b["ok"] for b in rows if b["staff"] < 2}, {True})
         self.assertEqual({b["ok"] for b in rows if b["staff"] == 2}, {False})
 
+    def test_a_clef_that_cannot_be_named_is_not_taken_for_a_treble_clef(self):
+        page = Page(2)
+        for n in range(2):
+            page.pen.rectangle((118, page.top(n) - 100, 190, page.top(n) + 180), 255)
+            for k in range(5):
+                y = page.top(n) + k * SPACE
+                page.pen.line((112, y, 200, y), 0, 3)
+            page.pen.rectangle((135, page.top(n), 147, page.top(n) + 80), 0)
+            page.pen.rectangle((155, page.top(n), 159, page.top(n) + 80), 0)
+            for k in range(8):
+                page.head(n, 400 + 150 * k, 5)
+                if k in (3, 7):
+                    page.bar(n, 480 + 150 * k)
+        self.assertFalse(any(b["ok"] for b in read(page)["bars"] if b["events"]))
+
+    def test_small_staves_are_not_a_cover(self):
+        page = Page(2)
+        small = page.image.resize((page.image.width // 3, page.image.height // 3))
+        page.image.paste(255, (0, 0, *page.image.size))
+        page.image.paste(small, (100, 100))
+        whole = page.image.crop((100, 100, 100 + small.width, 100 + small.height))
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "page.png"
+            whole.save(path)
+            with self.assertRaises(SystemExit):
+                clear_scan.export(path)
+            Image.new("L", (1200, 1600), 255).save(path)
+            self.assertEqual(clear_scan.export(path)["bars"], [])
+
     def test_two_dots_beside_a_barline_are_a_repeat(self):
         page = Page(1)
         for start in (400, 1100, 1700):
@@ -312,6 +341,80 @@ class Combined(unittest.TestCase):
         result = clear_score.combine(data, None)
         self.assertEqual(result["root"].findtext(".//time/beats"), "2")
         self.assertEqual(result["holds"], [])
+
+    def test_a_metre_of_equal_length_still_changes(self):
+        data = reading()
+        data[0]["bars"][0]["digits"] = [4, 4]
+        data[0]["bars"][4]["digits"] = [2, 2]
+        result = clear_score.combine(data, None)
+        times = [(t.findtext("beats"), t.findtext("beat-type")) for t in result["root"].iter("time")]
+        self.assertEqual(times, [("4", "4"), ("2", "2")])
+        self.assertEqual(result["holds"], [])
+
+    def test_bars_that_only_the_other_reading_has_are_reported(self):
+        def longer(part):
+            for k, step in enumerate("DEG"):
+                extra = ET.fromstring(
+                    f'<measure number="{90 + k}"><attributes><divisions>4</divisions></attributes>'
+                    + f"<note><pitch><step>{step}</step><octave>6</octave></pitch><duration>8</duration></note>"
+                    * 2
+                    + "</measure>"
+                )
+                part.insert(4 + k, extra)
+
+        found = doubts(clear_score.combine(reading(), recognized(longer)))
+        self.assertEqual(found, {(3, clear_score.MISSING), (4, clear_score.MISSING)})
+        data = reading()
+        data[0]["bars"][4].update(rests=2, how="multi", events=[])
+        self.assertIn((4, clear_score.MISMATCH), doubts(clear_score.combine(data, recognized())))
+
+    def test_another_clef_on_the_next_page_is_held(self):
+        data = reading() + reading()
+        data[1]["clef"] = "F"
+        self.assertIn((8, clear_score.CLEF), doubts(clear_score.combine(data, None)))
+
+    def test_slurs_have_both_ends_and_repeats_one_start_and_stop(self):
+        data = reading()
+        ids = [[e["id"] for e in b["events"]] for b in data[0]["bars"]]
+        data[0]["slurs"] = [[ids[0][0], ids[0][2]], [ids[0][1], ids[0][3]], [ids[1][0], ids[4][1]]]
+        data[0]["bars"][3].update(rep=1, events=[], how="rep1", ok=True)
+        result = clear_score.combine(data, recognized())
+        part = result["root"].find("part")
+        marks = [(m.get("type"), m.get("number")) for m in part.iter("slur")]
+        self.assertEqual(len(marks), 6)
+        self.assertEqual(
+            sorted(n for t, n in marks if t == "start"), sorted(n for t, n in marks if t == "stop")
+        )
+        # Bar 2 carries a slur, so its copies sound the same but are not shown as a repeat sign.
+        self.assertIsNone(part[2].find(".//measure-repeat"))
+        data = reading()
+        data[0]["bars"][3].update(rep=1, events=[], how="rep1", ok=True)
+        part = clear_score.combine(data, None)["root"].find("part")
+        kinds = [[m.get("type") for m in bar.iter("measure-repeat")] for bar in part]
+        self.assertEqual(kinds, [[], [], ["start"], [], ["stop"], [], ["start"], ["stop"]])
+
+    def test_the_first_voice_fills_the_bar(self):
+        def two(part):
+            for item in part[0].findall("note"):
+                part[0].remove(item)
+            part[0].extend(
+                ET.fromstring(
+                    "<x><note><pitch><step>G</step><octave>5</octave></pitch><duration>8</duration><voice>1</voice></note>"
+                    "<backup><duration>8</duration></backup>"
+                    + "<note><pitch><step>C</step><octave>5</octave></pitch><duration>4</duration><voice>2</voice></note>"
+                    * 4
+                    + "</x>"
+                )
+            )
+
+        data = reading()
+        data[0]["bars"][0].update(ok=False, how="plain")
+        bar = clear_score.combine(data, recognized(two))["root"].find("part")[0]
+        lanes = {}
+        for note in bar.findall("note"):
+            lanes.setdefault(note.findtext("voice"), []).append(int(note.findtext("duration")))
+        self.assertEqual({v: sum(d) for v, d in lanes.items()}, {"1": 16, "2": 16})
+        self.assertEqual(len(lanes["1"]), 4)
 
     def test_repeat_lines_are_written_and_held(self):
         data = reading()
