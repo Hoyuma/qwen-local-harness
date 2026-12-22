@@ -47,7 +47,7 @@ def locate(im):
             yield box, crop.resize((width, 192), Image.Resampling.LANCZOS)
 
 
-def symbols(crop, *, edges=False):
+def symbols(crop, *, edges=False, min_width=6):
     """Vertical ink runs after removing only the narrow bands at staff lines."""
     clean = crop.copy()
     draw = ImageDraw.Draw(clean)
@@ -57,7 +57,7 @@ def symbols(crop, *, edges=False):
     cols = clean.resize((clean.width, 1), Image.Resampling.BOX).tobytes()
     for g in groups((i for i, b in enumerate(cols) if b >= 2), 2):
         x, end = g[0], g[-1] + 1
-        if end - x < 6 or (not edges and (x < 4 or end > clean.width - 4)):
+        if end - x < min_width or (not edges and (x < 4 or end > clean.width - 4)):
             continue
         box = clean.crop((x, 0, end, 192)).getbbox()
         if box:

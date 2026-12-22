@@ -5,7 +5,7 @@ import re
 import unicodedata
 
 from .. import runtime, vision
-from . import music, reader
+from . import music, reader, rhythm
 from .compare import pair_image, feature, uncertainty, octave_delta, focused_head, advisory_delta, pitch_check, evidence
 from .context import window, output_tokens
 from .music import require
@@ -71,6 +71,16 @@ def confirmed_delta(ask, pair, bar, revision, a, b, delta):
     return propose(bar, revision, bar["events"][n], action, before, after, why+"。"+reason)
 
 
+def confirmed_duration(ask, pair, bar, revision, change):
+    spec, expected = rhythm.question(pair, change)
+    if ask(spec)["source"] != expected:
+        raise reader.Incomplete("音価・付点・休符の独立判定が画像計測と一致しません")
+    n, before, after, feature, *_ = change
+    label = {"head": "符頭の白黒", "dot": "付点の有無", "rest": "休符の形"}[feature]
+    return propose(bar, revision, bar["events"][n], "set_duration", before, after,
+                   label+"と拍数、画像モデルの判定が一致")
+
+
 def infer(service, pairs, bars, revision, check):
     if service is None:
         return [], "モデル未接続"
@@ -99,6 +109,15 @@ def infer(service, pairs, bars, revision, check):
         measurements[i] = (a, b)
         if reason := uncertainty(bars[i], a, b):
             conflicts.append(reason)
+        if bars[i].get("rhythm_check"):
+            conflicts.append("小節の拍数と音価を確認してください")
+            if len(pairs) == 1 and (change := rhythm.delta(bars[i], left, right)):
+                try:
+                    p = confirmed_duration(lambda spec: reader.ask(service, dict(cfg, _score_ctx=ctx), check, *spec),
+                                           (i, left, right), bars[i], revision, change)
+                except reader.Incomplete as exc:
+                    return [], str(exc)
+                return [(i, p)], ""
         if delta := octave_delta(bars[i], a, b) or advisory_delta(bars[i], a, b):
             n = delta[0]
             if len(pairs) == 1:
@@ -149,6 +168,8 @@ def infer(service, pairs, bars, revision, check):
             p = music.proposal(raw, revision, bars[i])
             if not p and conflicts and len(indices) == 1:
                 return [], conflicts[0]
+            if p and (p["action"] == "set_duration" or bars[i].get("rhythm_check")):
+                return [], "提案の音価や対象を画像計測で確認できません"
             if p and pitch_check(bars[i]) and p["action"] in ("set_pitch", "set_alter"):
                 if not any(
                     bars[i]["events"][n]["event_id"] == p["event_id"]

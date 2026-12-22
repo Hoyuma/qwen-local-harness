@@ -405,12 +405,22 @@ class Directed(proof.Proof):
         if answer["correction"] and (not kinds or "notes" in kinds):
             proposal = proof.note_delta(bar, self.s["best"], answer["correction"])
             if proposal:
+                if proposal["action"] == "set_duration":
+                    from . import review, rhythm
+                    drawn = crop(self.p.folder / self.s["best"], i)
+                    change = rhythm.delta(bar, small, drawn)
+                    if (not change or answer["finding"] != "rhythm" or answer["missing"]
+                            or bar["events"][change[0]]["event_id"] != proposal["event_id"]
+                            or change[2] != proposal["after"]):
+                        raise reader.Incomplete("音価の変更を原譜で確認できません")
+                    verified = review.confirmed_duration(self.ask, (i, small, drawn), bar, self.s["best"], change)
+                    self.candidate()
+                    self.p.offer(i, verified)
+                    raise reader.Incomplete("音価は小節ごとの確認欄で個別に採用してください")
                 spec = (
                     detail.png(proof.enlarged(source)),
-                    "原譜だけを見て、音符と休符を左から1始まりで数え、指定の音符の音高を C#5 や Bb4、"
-                    "音価なら四分音符単位の分数で value に転記。不明なら空文字。対象 "
-                    + proposal["event_id"]
-                    + (" 音高" if proposal["action"] == "set_pitch" else " 音価"),
+                    "原譜だけを見て、音符と休符を左から1始まりで数え、指定の音符の音高を C#5 や Bb4 "
+                    "のように value に転記。不明なら空文字。対象 " + proposal["event_id"] + " 音高",
                     {"value": reader.TEXT},
                 )
                 if self.ask(spec)["value"] == str(proposal["after"]):
@@ -527,6 +537,11 @@ class Directed(proof.Proof):
         )
 
 
+def deferred(p, indices):
+    return any(h.get("division_repair") or (h.get("deferred") and
+               (h.get("scope") == "score" or h["index"] in indices)) for h in p.s["holds"])
+
+
 def approve(p):
     from .pipeline import score
 
@@ -540,7 +555,14 @@ def approve(p):
     )
     changed = {row["index"] for row in report["changes"]}
     require(all(report["start"] <= i + 1 <= report["end"] for i in changed))
+    require(not deferred(p, changed), "保留中の小節を含むため採用できません")
     bars = unchanged(score(before), score(after), changed)
+    prior = music.inspect(score(before))
+    for row in report["changes"]:
+        i = row["index"]
+        if not row["marks"]:
+            require([e["duration"] for e in prior[i]["events"]] == [e["duration"] for e in bars[i]["events"]],
+                    "古い音価候補を再照合してください")
     holds = [
         h for h in p.s["holds"] if h["index"] not in changed or not h.get("structure") or h.get("deferred")
     ]
@@ -562,7 +584,7 @@ def linked(p, bars, i):
         i + 1 >= len(bars)
         or bars[i]["expected"] != "3"
         or not bars[i]["complex"]
-        or any(h.get("deferred") and h["index"] in (i, i + 1) for h in p.s["holds"])
+        or deferred(p, (i, i + 1))
     ):
         return False
     try:
@@ -582,7 +604,7 @@ def automatic(reviewer, bars, i, answer=None):
     p = reviewer.p
     linked_pair = answer is None
     last = i + int(linked_pair)
-    if any(h.get("deferred") and h["index"] in (i, last) for h in p.s["holds"]):
+    if deferred(p, (i, last)):
         return None
     if linked_pair:
         hint = "タイの両側の和音、付点、トレモロの斜線を原譜と見比べて直して"
@@ -615,13 +637,6 @@ def automatic(reviewer, bars, i, answer=None):
     else:
         labels = proposed[i]
         if not labels:
-            # Apply through the same independent glyph and meter gates as the first pass.
-            delta = proof.note_delta(bars[i], before, engine.answers[i]["correction"])
-            if delta and delta["action"] == "set_duration":
-                reviewer.candidate()
-                p.change(i, delta, False)
-                if p.s["best"] != before:
-                    return music.inspect(out)
             return None
         if any(mark.startswith("rehearsal:") for mark in labels):
             return None

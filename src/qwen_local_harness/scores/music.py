@@ -126,22 +126,30 @@ def pitch(note):
     return step + {"0": "", "1": "#", "-1": "b"}.get(alt, "?") + note.findtext("pitch/octave", "")
 
 
-def plain_note(note):
+def plain_note(note, *, rhythm=False):
     """Exclude pitch-dependent notation not represented by our event summary."""
     if (note.attrib.keys() - {"id", "default-x", "default-y", "relative-x", "relative-y"}
             or note.findtext("staff", "1") != "1" or note.findtext("stem", "up") not in ("up", "down")
-            or note.findtext("type") != "quarter"):
+            or note.findtext("type") not in (("quarter", "half") if rhythm else ("quarter",))):
         return False
     tags = [child.tag for child in note]
-    if len(tags) != len(set(tags)) or set(tags) - {"pitch", "duration", "voice", "type", "staff", "stem"}:
+    allowed = {"pitch", "duration", "voice", "type", "staff", "stem"}
+    if rhythm:
+        allowed.update(("dot", "rest"))
+    if len(tags) != len(set(tags)) or set(tags) - allowed:
         return False
     value = note.find("pitch")
-    if value is None:
+    if value is None and not (rhythm and "rest" in tags and "stem" not in tags):
         return False
+    if (value is not None and "rest" in tags) or any(
+        len(child) or child.attrib.keys() - ({"default-x", "default-y"} if child.tag == "stem" else set())
+        for child in note if child.tag != "pitch"
+    ):
+        return False
+    if value is None:
+        return True
     names = [child.tag for child in value]
     return (len(names) == len(set(names)) and set(names) in ({"step", "octave"}, {"step", "alter", "octave"})
-            and not any(len(child) or child.attrib.keys() - ({"default-x", "default-y"} if child.tag == "stem" else set())
-                        for child in note if child.tag != "pitch")
             and not value.attrib and not any(child.attrib or len(child) for child in value))
 
 
@@ -300,6 +308,15 @@ def inspect(root):
                 or item.tag == "barline" and any(child.tag != "bar-style" for child in item)
                 or item.tag == "note" and not plain_note(item) for item in measure
             )
+            rhythm_check = (
+                index > 1 and not (complex_bar or special_staff or styled or pickup) and staves == 1
+                and not measure.attrib.keys() - {"number", "width", "id"}
+                and clef in ("G2", "F4") and key == "0" and 2 <= len(events) <= 4
+                and len(issues) == 1 and issues[0].startswith("拍数 ") and meter in ([("4", "4")], [("3", "4")])
+                and all(e["alter"] == "0" and e["duration"] in ("1", "3/2", "2", "3") for e in events)
+                and all(item.tag == "print" or item.tag == "note" and plain_note(item, rhythm=True)
+                        for item in measure)
+            )
             bars.append(
                 {
                     "part": part.attrib["id"],
@@ -314,6 +331,7 @@ def inspect(root):
                     "divisions": str(div),
                     "events": events,
                     "marks": marks(measure),
+                    **({"rhythm_check": True} if rhythm_check else {}),
                     **({"alternate_staff": True} if staves != 1 or special_staff or octave_clef else {}),
                     **({"protected_pitch": True} if protected_pitch else {}),
                     **({"repeat_evidence": hints} if hints else {}),
