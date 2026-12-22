@@ -73,7 +73,7 @@ def confirmed_delta(ask, pair, bar, revision, a, b, delta):
 
 def confirmed_duration(ask, pair, bar, revision, change):
     spec, expected = rhythm.question(pair, change)
-    if ask(spec)["source"] != expected:
+    if ask(spec) != expected:
         raise reader.Incomplete("音価・付点・休符の独立判定が画像計測と一致しません")
     n, before, after, feature, *_ = change
     label = {"head": "符頭の白黒", "dot": "付点の有無", "rest": "休符の形"}[feature]

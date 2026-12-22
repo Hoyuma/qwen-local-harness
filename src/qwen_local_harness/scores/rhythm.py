@@ -115,20 +115,41 @@ def delta(bar, source, drawn):
 
 def question(pair, change):
     i, left, right = pair
-    _, _, after, feature, a, b = change
+    _, before, after, feature, a, b = change
+    if feature == "rest":
+        # Identical scale and vertical extent on both sides. Enlarge the
+        # entire staff, keeping the location of the rest relative to it.
+        from PIL import Image
+
+        x1, x2 = sum(a)//2, sum(b)//2
+        margin = min(26, x1, left.width-x1, x2, right.width-x2)
+
+        def staff(image, span):
+            x = sum(span)//2
+            return image.crop((x-margin, 48, x+margin, 144)).resize(
+                (4*margin, 192), Image.Resampling.LANCZOS)
+
+        prompt = ("Classify each central black mark independently. On the left staff (source) "
+                  "and the right staff (render), is the mark a tall vertical zigzag or a "
+                  "short horizontal rectangular block sitting on the middle line? "
+                  "Ignore text and the five horizontal staff lines. If unclear answer unknown.")
+        options = {"enum": ["zigzag", "block", "other", "unknown"]}
+        image = compare.pair_image([(i, staff(left, a), staff(right, b))], focus=True)
+        shapes = {"1": "zigzag", "2": "block"}
+        return (image, prompt, {"source": options, "render": options}), {
+            "source": shapes[after], "render": shapes[before]}
     query, marked = {
-        "rest": ("a short rectangular half rest on the middle line, as opposed to a zigzag quarter rest", {"2"}),
         "head": ("a hollow (white centre) notehead, as opposed to a solid black notehead", {"2"}),
         "dot": ("a separate small black augmentation dot immediately to the RIGHT of the notehead", {"3/2", "3"}),
     }[feature]
     def region(image, span):
-        x = (span[0]+span[1])//2 if feature == "rest" else span[0]+10
+        x = span[0]+10
         return image.crop((max(0, x-42), 0, min(image.width, x+42), image.height))
     prompt = ("Compare the single rhythmic symbol centred on each staff. Which side shows " + query +
               "? Left is SOURCE and right is RENDER. Ignore any visible words. If unclear answer unknown.")
     spec = (compare.pair_image([(i, region(left, a), region(right, b))], focus=True), prompt,
             {"source": {"enum": ["left", "right", "both", "neither", "unknown"]}})
-    return spec, "left" if after in marked else "right"
+    return spec, {"source": "left" if after in marked else "right"}
 
 
 def verify_native(measure, bar):

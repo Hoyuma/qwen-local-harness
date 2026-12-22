@@ -246,6 +246,94 @@ class Ledger(unittest.TestCase):
             if offered:
                 self.assertEqual(p.offer.call_args.args[1]["after"], "E5")
 
+    def test_sharp_split_into_two_five_pixel_fragments_by_staff_mask(self):
+        for center in (72, 88, 104, 120):
+            for style in ("valid", "bare", "falling", "one", "extra"):
+                im = crop([40, center, 128, 112])
+                pen = ImageDraw.Draw(im)
+                for x in (97, 104):
+                    pen.line((x, center-20, x, center+20), 0, 2)
+                for y in (center-8, center+8):
+                    if style == "bare" or (style == "one" and y > center):
+                        continue
+                    left, right = (94, 104) if style != "falling" else (104, 94)
+                    pen.rectangle((left, y+2, left+4, y+3), 0)
+                    pen.rectangle((right, y-3, right+4, y-2), 0)
+                    pen.rectangle((98, y-2, 104, y+2), 0)
+                if style == "extra":
+                    pen.line((160, 60, 160, 103), 0, 3)
+                self.assertEqual(len(list(compare.symbols(im))), 4)
+                data = compare.feature(im, self.bar)
+                if style == "valid":
+                    self.assertEqual(data[1], (center, "filled", True))
+                    if center == 88:
+                        for offset in (-16, 16):
+                            wrong = crop([96, center, 128, 112])
+                            wrong.paste(im.crop((94, 66, 109, 111)), (94, 66+offset))
+                            self.assertIsNone(compare.feature(wrong, self.bar))
+                else:
+                    self.assertIsNone(data, (style, center))
+
+    def test_octave_confirmation_needs_explicit_choice_and_unmodified_history(self):
+        from qwen_local_harness.scores import pipeline, proof, signature
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / "1"
+            for name in ("r0", "r1", "source"):
+                (folder / name).mkdir(parents=True)
+            self.right.save(folder / "r0/bar0.png")
+            self.left.save(folder / "source/bar0.png")
+            self.left.save(folder / "r1/bar0.png")
+            raw = (folder / "source/bar0.png").read_bytes()
+            for file in (folder / "input", folder.parent / "original"):
+                file.write_bytes(raw)
+            (folder / "r0/score.musicxml").write_bytes(ET.tostring(self.root))
+            digest = signature("png", "")
+            digest.update(raw)
+            state = dict(choices={}, best="r0", calls=0, kind="png", pages="", fingerprint=digest.hexdigest(),
+                         holds=[], checked=[], measures=1, unchecked=1, history=[], rejected=[])
+            job = pipeline.Pipeline(Mock(), folder, state, state.update, Event(), None)
+            p = review.propose(self.bar, "r0", self.bar["events"][0], "set_pitch", "B5", "B4", "確認用")
+            with patch.object(job, "validated_render") as render:
+                job.change(0, p, False)
+                render.assert_not_called()
+            self.assertEqual(state["best"], "r0")
+            item, = state["holds"]
+            self.assertIn("advisory", item)
+            for manual in ({"index": 0, "proposal": {}}, {"index": 1, "proposal": {"directed": {"0": []}}}):
+                state["history"] = [dict(manual, manual=True)]
+                with self.assertRaises(music.Problem):
+                    job.work("apply", item)
+            state["history"] = []
+            for altered in (dict(item, advisory=None), dict(item, proposal=dict(p, event_id="n2"))):
+                with self.assertRaises(music.Problem):
+                    job.work("apply", altered)
+            state["holds"] = []
+            with self.assertRaises(music.Problem):
+                job.work("apply", item)
+            state["holds"] = [item]
+
+            def render(new, index):
+                (folder / "r1/score.musicxml").write_bytes(ET.tostring(new))
+                return "r1"
+
+            def native(path):
+                notes = "".join(f"<Note><pitch>{n}</pitch></Note>"
+                                for n in (83 if path.name == "r0" else pitch, 74, 64, 67))
+                return ET.fromstring(f"<museScore><Score><Staff><Measure>{notes}</Measure></Staff></Score></museScore>")
+
+            with patch.object(job, "validated_render", render), patch.object(proof, "native", native):
+                pitch = 72
+                with self.assertRaises(music.Problem):
+                    job.work("apply", item)
+                pitch = 71
+                job.work("apply", item)
+                self.assertEqual(state["best"], "r1")
+                self.assertTrue(state["history"][-1]["manual"])
+                job.work("undo")
+                self.assertEqual(state["best"], "r0")
+                job.work("apply", item)
+                self.assertEqual(state["best"], "r1")
+
     def test_offer_needs_explicit_accept_bound_sources_rerender_and_readback(self):
         from qwen_local_harness.scores import pipeline, proof, signature
         near = crop([72, 80, 128, 112])
@@ -447,6 +535,43 @@ class Ledger(unittest.TestCase):
         draw.line((3, 72, 3, 104), 0, 2)
         draw.ellipse((3, 91, 11, 103), outline=0, width=2)
         self.assertIsNone(compare.feature(im, self.bar))
+
+    def test_octave_offer_and_apply_require_identical_verified_count_geometry(self):
+        from qwen_local_harness.scores import pipeline
+
+        label = ["×8", 230, 39, 323]
+        page = dict(page=5, navigation=[label], isolated_counts=[[label, [228, 37, 325, 58]]])
+        coords = [dict(page=1, box=b) for b in ([0, 0, 300, 192], [300, 0, 660, 192])]
+        root = music.parse(ET.tostring(self.root))
+        root.find("part").insert(0, ET.fromstring(
+            '<measure number="0"><barline><repeat direction="backward" times="8"/></barline></measure>'))
+        im = self.left.copy()
+        pen = ImageDraw.Draw(im)
+        pen.rectangle((0, 64, 6, 128), 0)
+        pen.rectangle((0, 39, 22, 55), 0)
+        p = review.propose(dict(self.bar, measure_index=2), "r0", self.bar["events"][0],
+                           "set_pitch", "B5", "B4", "確認用")
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp).resolve() / "1"
+            for name in ("r0", "source"):
+                (folder / name).mkdir(parents=True)
+            im.save(folder / "source/bar1.png")
+            self.right.save(folder / "r0/bar1.png")
+            (folder / "r0/score.musicxml").write_bytes(ET.tostring(root))
+            pipeline.write_json(folder / "mapping.json", [page])
+            pipeline.write_json(folder / "source/map.json", coords)
+            state = dict(choices={}, best="r0", holds=[], kind="pdf", page=[5], fingerprint="example")
+            job = pipeline.Pipeline(Mock(), folder, state, state.update, Event(), None)
+            with patch.object(music, "inspect", return_value=[{}, self.bar]):
+                job.change(1, p, False)
+                item, = state["holds"]
+                self.assertEqual(item["proposal"], p)
+                self.assertEqual(im.tobytes(), pipeline.crop(folder/"source", 1).tobytes())
+                pipeline.write_json(folder / "mapping.json", [dict(page, navigation=[])])
+                with self.assertRaisesRegex(music.Problem, "比較対象"):
+                    job.change(1, p, True, advisory=item["advisory"])
+                with self.assertRaisesRegex(music.Problem, "オクターブ"):
+                    job.change(1, p, False)
 
     def test_recognized_meter_does_not_count_as_extra_head(self):
         im = Image.new("L", (420, 192), 255)

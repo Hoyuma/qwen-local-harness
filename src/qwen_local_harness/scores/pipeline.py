@@ -665,10 +665,12 @@ class Pipeline:
         """Bind one local suggestion to both crops, its edition and exact event."""
         root = self.folder / self.s["best"]
         values = [self.s["fingerprint"], i, proposal]
-        for file in (self.source / f"bar{i}.png", root / f"bar{i}.png", root / "score.musicxml",
-                     root / "intervals.musicxml"):
-            with_missing = file.name == "intervals.musicxml"
-            if with_missing and not file.exists():
+        required = [self.source / f"bar{i}.png", root / f"bar{i}.png", root / "score.musicxml"]
+        optional = [root / "intervals.musicxml"]
+        if i and self.s.get("kind") == "pdf":
+            optional.extend((self.folder / "mapping.json", self.source / "map.json"))
+        for file in required + optional:
+            if file in optional and not file.exists():
                 values.append(None)
                 continue
             with adapters.safe(file).open("rb") as stream:
@@ -677,8 +679,8 @@ class Pipeline:
 
     def offer(self, i, p):
         """A new local comparison is never permission to edit or rebase."""
-        if p["action"] == "set_duration" and self.protected_duration(i):
-            row = {"index": i, "reason": "手修正または保留があるため音価は変更しません", "retry": True}
+        if self.protected_duration(i):
+            row = {"index": i, "reason": "手修正または保留があるため変更しません", "retry": True}
         elif self.s["best"] != p["revision"]:
             row = {"index": i, "reason": "版が変わったため候補を再確認してください", "retry": True}
         else:
@@ -726,6 +728,7 @@ class Pipeline:
         return candidate
 
     def protected_duration(self, i):
+        """This edit-history check applies to pitch and accidental offers too."""
         for h in self.s.get("history", []):
             affected = h.get("proposal", {}).get("directed", {})
             if h.get("manual") and (h.get("index") == i or i in affected or str(i) in affected):
@@ -747,14 +750,22 @@ class Pipeline:
 
     def verify_offer(self, i, p, advisory):
         from . import signature
-        if p["action"] == "set_duration":
-            require(not self.protected_duration(i), "手修正または保留のある小節です")
+        require(not self.protected_duration(i), "手修正または保留のある小節です")
+        require(any(h.get("index") == i and h.get("proposal") == p and h.get("advisory") == advisory
+                    for h in self.s["holds"]), "候補は取り下げられています")
         require(p["revision"] == self.s["best"] and advisory == self.comparison_id(i, p),
                 "候補または比較対象が変わっています")
         for path in (self.folder.parent / "original", self.folder / "input"):
             with adapters.safe(path).open("rb") as saved:
                 value = hashlib.file_digest(saved, lambda: signature(self.s["kind"], self.s["pages"]))
                 require(value.hexdigest() == self.s["fingerprint"], "保存された原譜が変わっています")
+
+    def reference_crop(self, root, i):
+        image = crop(self.source, i)
+        if i and root.findall("part/measure")[i-1].find(
+                "barline/repeat[@direction='backward'][@times='8']") is not None:
+            return proof.reference_image(image, i, proof.verified_tails(self.folder, self.s), root)
+        return image
 
     def change(self, i, p, manual, *, advisory=None):
         rev = self.s["best"]
@@ -763,20 +774,35 @@ class Pipeline:
         require(p["revision"] == rev, "古い版の提案です")
         timing = p["action"] == "set_duration"
         require(not timing or (manual and advisory is not None), "音価は再照合後に個別に採用してください")
+        if manual and advisory is None:
+            # Only a correction explicitly entered by the user has no
+            # comparison fingerprint. Old model offers need a new survey.
+            require(p["action"] == "set_pitch" and p.get("evidence") == "本人の指定"
+                    and any(h.get("index") == i and h.get("proposal") == p
+                            and h.get("reason") == "本人の修正候補" and not h.get("deferred")
+                            for h in self.s["holds"]), "旧候補を原譜と再照合してください")
         if advisory is not None:
             require(manual)
             self.verify_offer(i, p, advisory)
         root = score(self.folder / rev)
         bars = music.inspect(root)
         bar = bars[i]
+        if not manual and self.service is not None and p["action"] == "set_pitch":
+            # An independently confirmed octave is still a suggestion.
+            # Keep this common boundary for both survey and grouped review.
+            original = compare.feature(self.reference_crop(root, i), bar)
+            drawn = compare.feature(crop(self.folder / rev, i), bar)
+            delta = compare.octave_delta(bar, original, drawn)
+            require(delta and bar["events"][delta[0]]["event_id"] == p["event_id"]
+                    and delta[1:4] == (p["action"], p["before"], p["after"]),
+                    "オクターブと対象音の対応を確認できません")
+            self.offer(i, p)
+            return
         new = music.apply(root, bars, i, p, unmarked=advisory is not None and not timing)
         self.update(stage="候補を再描画", target=[i + 1])
         candidate = self.validated_render(new, i)
         actual = music.inspect(new)
-        original = crop(self.source, i)
-        if (not manual or advisory is not None) and i and root.findall("part/measure")[i-1].find(
-                "barline/repeat[@direction='backward'][@times='8']") is not None:
-            original = proof.reference_image(original, i, proof.verified_tails(self.folder, self.s), root)
+        original = self.reference_crop(root, i) if not manual or advisory is not None else crop(self.source, i)
         source = compare.feature(original, bar)
         drawn = compare.feature(crop(self.folder / rev, i), bar)
         changed = compare.feature(crop(self.folder / candidate, i), actual[i])
@@ -801,7 +827,7 @@ class Pipeline:
                 rhythm.verify_native(measures[i], expected)
             self.verify_offer(i, p, advisory)
         elif advisory is not None:
-            delta = compare.advisory_delta(bar, source, drawn)
+            delta = compare.advisory_delta(bar, source, drawn) or compare.octave_delta(bar, source, drawn)
             verified = (delta and bar["events"][delta[0]]["event_id"] == p["event_id"]
                         and delta[1:4] == (p["action"], p["before"], p["after"]))
         if not timing and verified and (advisory is not None or (not manual and p["action"] == "set_pitch")):
