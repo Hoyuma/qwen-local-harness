@@ -25,6 +25,52 @@ class Printed(unittest.TestCase):
         for y in (88, 104):
             ImageDraw.Draw(self.im).ellipse((177, y-3, 183, y+3), 0)
 
+    def test_vertical_alignment_reuses_coordinates_only_on_the_correct_page(self):
+        root = score()
+        ET.SubElement(root.find("part")[2], "print", {"new-page": "yes"})
+        coords = [dict(row, page=p) for p in (1, 3) for row in self.boxes[:2]]
+        labels = printed.page_labels([
+            {"page": 5, "navigation": [["Segno", 20, 40, 55], ["To Coda", 210, 40, 270]]},
+            {"page": 7, "navigation": [["D.S. al Coda", 20, 40, 110], ["Coda", 210, 40, 270]]},
+        ], [5, 6, 7])
+        self.assertEqual([printed.placement(coords, label) for label in labels], list(range(4)))
+        self.assertFalse(printed.aligned(score(), coords))
+        self.assertTrue(printed.aligned(root, coords))
+        printed.recover(root, coords, labels, lambda _: None)
+        self.assertEqual([list(node.attrib)[0] for node in root.iter("sound")],
+                         ["segno", "tocoda", "dalsegno", "coda"])
+        bad = score()
+        printed.recover(bad, coords, labels, lambda _: None)
+        self.assertIsNone(bad.find(".//sound"))
+
+    def test_scan_needs_both_dots_known_end_and_complete_multiplier(self):
+        from PIL import ImageFont
+        for label, dots, expected in [("×8", True, "8"), ("×12", True, "12"), ("×8", False, None),
+                                      ("8", True, None), ("+8", True, None),
+                                      ("×1", True, None), ("×08", True, None), ("×8?", True, None)]:
+            with self.subTest(label=label, dots=dots):
+                im = self.im.copy() if dots else Image.new("L", self.im.size, 255)
+                draw = ImageDraw.Draw(im)
+                if label.startswith("×"):
+                    draw.line((107, 27, 122, 42), fill=0, width=2)
+                    draw.line((107, 42, 122, 27), fill=0, width=2)
+                    label = label[1:]
+                draw.text((126, 12), label, font=ImageFont.load_default(size=32), fill=0)
+                root = score()
+                line = ET.SubElement(root.find("part")[2], "barline")
+                end = ET.SubElement(line, "repeat", direction="backward")
+                notes = printed.recover(root, self.boxes, [], lambda _: im)
+                self.assertEqual(end.get("times"), expected)
+                if expected:
+                    self.assertIn("画像", notes[0][1])
+                    del end.attrib["times"]
+                    duplicate = im.copy()
+                    duplicate.paste(im.crop((100, 0, 160, 60)), (15, 0))
+                    self.assertIsNone(printed.scan_total(duplicate))
+                    end.set("times", "4")
+                    self.assertTrue(printed.recover(root, self.boxes, [], lambda _: im))
+                    self.assertEqual(end.get("times"), "4")
+
     def test_total_requires_unique_label_dots_and_matching_end(self):
         for value, old, duplicate, dots, expected in [
             ("×8", None, False, True, "8"), ("× 10000", None, False, True, "10000"),
@@ -57,6 +103,19 @@ class Printed(unittest.TestCase):
             root = score()
             self.assertTrue(printed.recover(root, self.boxes, bad, lambda _: None))
             self.assertIsNone(root.find(".//sound"))
+
+    def test_do_not_make_dc_point_to_the_wrong_start(self):
+        from pathlib import Path
+        from threading import Event
+        from qwen_local_harness.scores import pipeline
+        for page, holds in [([1, 2], [{"index": 2, "boundary": True}]), ([5], [])]:
+            state = {"choices": {}, "mapped": True, "page": page, "holds": holds}
+            job = pipeline.Pipeline(None, Path("."), state, state.update, Event(), None)
+            root = score()
+            with patch.object(job, "validated_render") as render:
+                job.printed_route(root, self.boxes, [["D.C.", 625, 45, 665]], [], root)
+                render.assert_not_called()
+                self.assertTrue(state["holds"][-1]["deferred"])
 
     def test_no_overwrite_or_inference_across_staff_boundaries(self):
         for kind in ("existing", "misaligned", "parts"):

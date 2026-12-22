@@ -248,11 +248,15 @@ class Pipeline:
             unchecked=len(bars),
             metadata=notation.metadata(root),
         )
-        if self.s.get("kind") == "pdf":
+        if self.s.get("kind") in ("pdf", "png", "jpeg"):
+            from .printed import page_labels
             path = self.folder / "mapping.json"
             pages = read_json(path) if path.is_file() else []
-            labels = pages[0].get("navigation") if len(pages) == 1 else None
-            if labels:
+            labels = page_labels(pages, self.s.get("page") or [p["page"] for p in pages])
+            if (len(pages) > 1 and any(not p.get("navigation_read") for p in pages)
+                    and any(not label[0].startswith("×") for label in labels)):
+                labels = [["uncertain", 0, 0, 0]]
+            if labels or (mapped and root.find(".//repeat[@direction='backward']") is not None):
                 bars = self.printed_route(root, coords, labels, bars, original)
         if mapped:
             self.audit(bars)
@@ -264,13 +268,23 @@ class Pipeline:
 
         pending = {"index": 0, "scope": "score", "deferred": True, "structure": True,
                    "reason": "原譜の反復と移動標識を確認してください"}
+        moves = any(not label[0].startswith("×") for label in labels)
+        if moves and (self.s.get("skipped") or (self.s.get("page") or [1])[0] != 1
+                      or any(h.get("boundary") and not h.get("deferred") for h in self.s["holds"])):
+            self.update(holds=self.s["holds"] + [pending])
+            return bars
         if (not self.s["mapped"] or original is None or not printed.aligned(original, coords)
                 or (self.s.get("layout") or {}).get("rests")
                 or any(h.get("repartitioned") or h.get("scope") == "score" for h in self.s["holds"])):
             self.update(holds=self.s["holds"] + [pending])
             return bars
         proposed = copy.deepcopy(root)
-        notes = printed.recover(proposed, coords, labels, lambda i: crop(self.source, i))
+
+        def read_bar(i):
+            self.check()
+            return crop(self.source, i)
+
+        notes = printed.recover(proposed, coords, labels, read_bar)
         holds = self.s["holds"] + [{"index": i, "reason": why, "deferred": True, "structure": True}
                                    for i, why in notes]
         self.update(holds=holds)
@@ -441,6 +455,11 @@ class Pipeline:
         groups = [
             [j for j in range(i, min(i + 4, len(bars))) if j in remaining] for i in range(0, len(bars), 4)
         ]
+        # Split out geometric octave candidates. One image call per group, still
+        # subject to the same per-job inference cap, cancellation and resume ledger.
+        focused = {i for i in remaining if compare.octave_delta(bars[i], *features[i])}
+        groups = [[i for i in group if i not in focused] for group in groups]
+        groups.extend([i] for i in sorted(focused))
         groups = sorted(
             filter(bool, groups),
             key=lambda group: min(priorities[i] for i in group),
