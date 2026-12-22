@@ -115,6 +115,7 @@ def inspect(root):
     require(parts and len({p.get("id") for p in parts}) == len(parts))
     for part in parts:
         div, meter, clef, key, transpose, staves = None, None, "", "0", "", 1
+        octave_clef = False
         for index, measure in enumerate(part.findall("measure"), 1):
             pos = end = last = Q()
             events, issues = [], []
@@ -149,6 +150,7 @@ def inspect(root):
                         meter = [(b.text, u.text) for b, u in zip(t.findall("beats"), t.findall("beat-type"))]
                     if item.find("clef") is not None:
                         clef = item.findtext("clef/sign", "") + item.findtext("clef/line", "")
+                        octave_clef = item.findtext("clef/clef-octave-change", "0") != "0"
                     key = item.findtext("key/fifths", key)
                     transpose = item.findtext("transpose/chromatic", transpose)
                     staves = int(item.findtext("staves", str(staves)))
@@ -205,6 +207,7 @@ def inspect(root):
             complex_bar |= (
                 len(parts) != 1
                 or staves > 1
+                or octave_clef
                 or bool(transpose)
                 or len({e["voice"] for e in events}) > 1
                 or not events
@@ -341,10 +344,15 @@ def apply(root, bars, index, p):
         if target.find("alter") is None:
             target.insert(1, ET.Element("alter"))
         target.find("alter").text = after
-        if note.find("accidental") is None:
-            pos = list(note).index(note.find("type")) + 1 + len(note.findall("dot"))
-            note.insert(pos, ET.Element("accidental"))
-        note.find("accidental").text = ACC[after]
+        # A natural octave edit under a zero key does not need a printed accidental.
+        if not (p["action"] == "set_pitch" and bar["key"] == "0" and after == "0"
+                and bar["events"][n]["pitch"][:-1] == str(p["after"])[:-1]
+                and not any(e["pitch"].startswith(str(p["after"])[0]) and e["alter"] != "0"
+                            for e in bar["events"])):
+            if note.find("accidental") is None:
+                pos = list(note).index(note.find("type")) + 1 + len(note.findall("dot"))
+                note.insert(pos, ET.Element("accidental"))
+            note.find("accidental").text = ACC[after]
     checked = inspect(out)
     require(checked[:index] + checked[index + 1 :] == bars[:index] + bars[index + 1 :])
     require(

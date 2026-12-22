@@ -2,6 +2,7 @@
 
 import hashlib
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -243,6 +244,18 @@ def recognize(folder, pages, choices, check):
     )
     exports = [safe(p) for p in output.rglob("*") if p.suffix.lower() in (".musicxml", ".mxl", ".xml")]
     books = list(output.rglob("*.omr"))
+    if code or not exports or len(books) != 1:
+        # Read only a bounded prefix of this conversion's diagnostics. Do not
+        # include paths, file names or log contents in the job result.
+        for log in itertools.islice(output.rglob("*.log"), 8):
+            try:
+                with safe(log).open("rb") as stream:
+                    diagnostic = stream.read(65536)
+            except OSError:
+                continue
+            if b"ReadOnlyFileSystemException" in diagnostic and b"ZipFileSystem.checkWritable" in diagnostic:
+                raise Problem("Audiveris が OMR を保存できません。Java が ZIP を読み取り専用と判定しました。"
+                              "作業先と一時フォルダーの書き込み権限を確認してください")
     require(
         code == 0 and exports and len(books) == 1, "Audiveris の出力が不完全です。ページを確認してください"
     )

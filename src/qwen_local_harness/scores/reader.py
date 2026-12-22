@@ -131,6 +131,8 @@ def survey(source, rendered, bar, bars=None, index=0, ctx=16384):
     require(data is not None, "小節情報が入力枠を超過")
     prompt = (
         "横線の上が原譜、下が再描画。両者を1小節だけ比較。上下端の短線は範囲。"
+        "各音を左から順に五線中央からの高さで比較。加線の本数と同音名のオクターブ違いを確認。"
+        "符頭を分離できない、または位置が曖昧なら一致とせず uncertain。"
         "missing に上だけにあり下には無い記号を列挙。"
         + GUIDE
         + " finding は一致 match、音高 pitch、音価 rhythm、音数 notes、反復 repeat、記号 marks、不明 uncertain。"

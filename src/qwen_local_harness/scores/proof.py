@@ -290,8 +290,7 @@ class Proof:
                 bars = self.symbols(i, bars, ["pair:1:3"], pair)
                 continue
             if compare.tremolo_strokes(small) and "pair:1:3" not in marks:
-                self.hold(i, "二音トレモロの音符・拍数を確認")
-                return bars
+                raise reader.Incomplete("二音トレモロの音符・拍数を確認")
             missing = [
                 m for m in valid(answer["missing"]) if m not in marks and not m.startswith("rehearsal:")
             ]
@@ -344,15 +343,15 @@ class Proof:
 
                     bars = music.inspect(score(self.p.folder / self.s["best"]))
                     continue
-                return bars
+                raise reader.Incomplete("修正候補を再描画で確認できません")
             if finding != "match" or answer["missing"] or answer["correction"]:
                 label = reader.FINDINGS[finding] if finding != "match" else "記号・音符の対応"
                 self.hold(
                     i,
                     "原譜と照合 " + label + ("　" + "、".join(missing) if missing else ""),
                 )
-            elif a and b and a != b:
-                self.hold(i, "原譜と描画で記号の位置または形が異なります")
+            if reason := compare.uncertainty(bar, a, b):
+                raise reader.Incomplete(reason)
             return bars
         raise reader.Incomplete("修正後の再照合が巡回上限に達しました")
 
