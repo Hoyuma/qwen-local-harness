@@ -57,8 +57,14 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update, cache
     update(stage="五線と小節線を検出")
     coords = compare.map_pages((adapters.load(p) for p in paths), folder / "source", check)
     if kind == "pdf":
-        pages = [dict(row, ruled_systems=adapters.ruled_page(coords, i))
-                 for i, row in enumerate(pages, 1)]
+        from .printed import placement
+        for i, row in enumerate(pages, 1):
+            row["ruled_systems"] = adapters.ruled_page(coords, i)
+            for label, box in row.pop("count_ink", []):
+                at = placement(coords, [*label, i])
+                if at is not None and box[3] < coords[at]["box"][1] + (
+                        coords[at]["box"][3] - coords[at]["box"][1]) / 3:
+                    row.setdefault("omr_digits", []).append(box)
     update(stage="Audiveris で認識")
     export_only = False
     try:

@@ -89,6 +89,27 @@ class Printed(unittest.TestCase):
         printed.recover(root, self.boxes, [["×8", 535, 45, 590]], lambda _: self.im)
         self.assertIsNone(root.find(".//repeat"))
 
+    def test_total_overhang_never_removes_ottava(self):
+        for kind in ("single", "paired", "mixed", "four", "outside", "no dots"):
+            with self.subTest(kind=kind):
+                root = score()
+                m = root.find("part")[2]
+                d = ET.Element("direction", placement="above")
+                m.insert(0, d)
+                t = ET.SubElement(d, "direction-type")
+                ET.SubElement(t, "octave-shift", type="down", size="8", number="1")
+                ET.SubElement(m.find("note"), "pitch")
+                end = ET.SubElement(ET.SubElement(m, "barline"), "repeat", direction="backward")
+                if kind == "paired":
+                    ET.SubElement(root.find("part")[3], "octave-shift", type="stop")
+                if kind == "mixed":
+                    ET.SubElement(t, "words").text = "dolce"
+                label = ["×4" if kind == "four" else "×8", 524, 45, 626 if kind == "outside" else 621]
+                holds = printed.recover(root, self.boxes, [label], lambda _: None if kind == "no dots" else self.im)
+                self.assertIn(d, m)
+                self.assertTrue(holds)
+                self.assertEqual(end.get("times") is None, kind in ("outside", "no dots"))
+
     def test_jumps_are_all_or_nothing(self):
         labels = [[v, 15+200*i, 45, 70+200*i]
                   for i, v in enumerate(["\ue047", "To Coda", "D.S. al Coda", "\ue048"])]
@@ -137,7 +158,7 @@ class Printed(unittest.TestCase):
         text = page.get_textpage.return_value
         text.get_text_range.return_value = "private\r\n×8"
         text.count_chars.return_value = 11
-        text.get_charbox.side_effect = lambda j: ((j-1)*10, 65, (j-1)*10+8, 80)
+        text.get_charbox.side_effect = lambda j: ((j-1)*10, 65, (j-1)*10+8, 80) if j >= 9 else (1, 1, 3, 5)
         image = Image.new("L", (200, 100), 255)
         api = Mock()
         api.raw.FPDFText_GetTextObject.return_value = 1
@@ -161,6 +182,68 @@ class Printed(unittest.TestCase):
         self.assertFalse(raster.printed_labels(page, image, 100, 1))
         page.get_rotation.return_value = 90
         self.assertFalse(raster.printed_labels(page, image, 100, 1))
+
+    def test_printed_totals_normalize_only_isolated_visible_words(self):
+        page, api = Mock(), Mock()
+        page.get_rotation.return_value = 0
+        page.get_bbox.return_value = (0, 0, 200, 100)
+        text = page.get_textpage.return_value
+        text.get_charbox.side_effect = lambda j: (j*10, 65, j*10+8, 80)
+        image = Image.new("L", (200, 100), 0)
+        page.render.return_value.to_pil.return_value = Image.new("L", image.size, 255)
+        api.raw.FPDFText_GetTextObject.return_value = 1
+        api.raw.FPDFTextObj_GetTextRenderMode.return_value = 0
+        with patch.dict("sys.modules", {"pypdfium2": api}):
+            for raw, value in [("8 times", "×8"), ("４ volte", "×4"), ("合計８回", "×8"),
+                               ("全 12 回演奏", "×12"), ("4回繰り返し", "×4"), ("× １０", "×10")]:
+                text.count_chars.return_value = len(raw)
+                text.get_text_range.return_value = raw
+                self.assertEqual(raster.printed_labels(page, image, 100, 1),
+                                 [[value, 0, 20, 10*len(raw)-2]])
+            for raw in ["あと4回", "8 additional times", "8 times more", "追加\r\n4回", "合計８回\r\n+2",
+                        "8 times ×4", "8 times\r\n4", "×4\r\nmore times", "8 more times", "100000回",
+                        "8 MORE TIMES", "あと4　回", "追加×4", "×4+2"]:
+                text.count_chars.return_value = len(raw)
+                text.get_text_range.return_value = raw
+                self.assertEqual(raster.printed_labels(page, image, 100, 1), [["uncertain", 0, 0, 0]], raw)
+
+    def test_omr_copy_digit_needs_white_background_and_margin(self):
+        page, api, text = Mock(), Mock(), Mock()
+        text.get_charbox.side_effect = lambda j: (5+j*10, 65, 12+j*10, 80)
+        api.raw.FPDFText_GetTextObject.return_value = 1
+        api.raw.FPDFTextObj_GetTextRenderMode.return_value = 0
+        source = Image.new("L", (100, 100), 255)
+        other = source.copy()
+        page.render.return_value.to_pil.return_value = other
+        for j in range(7):
+            ImageDraw.Draw(source).rectangle((5+j*10, 20, 11+j*10, 34), 0)
+        with patch.dict("sys.modules", {"pypdfium2": api}):
+            for mode in ("clear", "near", "behind", "different"):
+                row = {}
+                source.putpixel((3, 20), 0 if mode == "near" else 255)
+                other.putpixel((5, 23), 0 if mode == "behind" else 255)
+                original = source.tobytes()
+                value = "8 times" if mode != "different" else "合計８回"
+                labels = raster.visible_labels(page, source, 100, 1, text, value,
+                                               [("×8", 0, len(value))], row)
+                self.assertEqual(labels[0][0], "×8")
+                self.assertEqual("count_ink" in row, mode == "clear")
+                self.assertEqual(source.tobytes(), original)
+            row = {}
+            text.get_charbox.side_effect = lambda j: (5+(j%7)*10, 65, 12+(j%7)*10, 80)
+            raster.visible_labels(page, source, 100, 1, text, "8 times\ue0a4", [("×8", 0, 7)], row)
+            self.assertNotIn("count_ink", row)
+
+    def test_separate_totals_on_one_line_and_large_glyph_runs(self):
+        import re
+        text = Mock()
+        raw = "×4 ×8\r\n" + "\ue0a4"*4200
+        line = re.search(r".+", raw)
+        matches = list(raster._LABEL.finditer(line.group()))
+        text.get_charbox.side_effect = lambda j: (100*j, 10, 100*j+5, 20)
+        self.assertTrue(raster.isolated_count(text, line, matches, raw))
+        text.get_charbox.side_effect = lambda j: (10*j, 10, 10*j+5, 20)
+        self.assertFalse(raster.isolated_count(text, line, matches, raw))
 
     def test_page_number_and_score_glyphs_need_separation_from_visible_count(self):
         import re
