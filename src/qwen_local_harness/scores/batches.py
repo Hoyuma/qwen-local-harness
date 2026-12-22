@@ -30,7 +30,7 @@ def aligned_pages(root, coords, count):
     return page == count and expected == [c["page"] for c in coords]
 
 
-def recognize_batch(folder, source, kind, numbers, choices, check, update, cache=None):
+def recognize_batch(folder, source, kind, numbers, choices, check, update, cache=None, repair=True):
     pages = adapters.decode(
         folder, kind, f"{numbers[0]}-{numbers[-1]}" if kind == "pdf" else "", check, source
     )
@@ -101,7 +101,7 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update, cache
     extra = recognition.supplement(folder, root, coords) if not boundaries and not export_only and not division else []
     total = len(music.inspect(root))
     repaired, conflict = [], None
-    if (not division and not boundaries and not extra and len(root.findall("part")) == 1
+    if (repair and not division and not boundaries and not extra and len(root.findall("part")) == 1
             and total < len(coords) <= music.MAX_BARS):
         repaired, conflict = partition.repair(folder, root, coords, paths, choices, check, update, cache)
         if repaired:
@@ -136,7 +136,7 @@ def recognize_batch(folder, source, kind, numbers, choices, check, update, cache
     }
 
 
-def batches(work, source, kind, numbers, choices, check, update, fingerprint, cache=None):
+def batches(work, source, kind, numbers, choices, check, update, fingerprint, cache=None, repair=True):
     """Bisect incomplete books or timed-out jobs, not the score arbitrarily at each retry."""
     check()
     start, end = numbers[0], numbers[-1]
@@ -165,7 +165,7 @@ def batches(work, source, kind, numbers, choices, check, update, fingerprint, ca
         require(shutil.disk_usage(work).free > 512 << 20, "保存先の空き容量を増やしてから再試行してください")
         part = adapters.safe(tempfile.mkdtemp(dir=work, prefix="part-"))
         try:
-            state = recognize_batch(part, source, kind, numbers, choices, check, update, cache)
+            state = recognize_batch(part, source, kind, numbers, choices, check, update, cache, repair)
         except (
             ValueError,
             ET.ParseError,
@@ -190,10 +190,11 @@ def batches(work, source, kind, numbers, choices, check, update, fingerprint, ca
             return
     middle = len(numbers) // 2
     for half in (numbers[:middle], numbers[middle:]):
-        yield from batches(work, source, kind, half, choices, check, update, fingerprint, cache)
+        yield from batches(work, source, kind, half, choices, check, update, fingerprint, cache, repair)
 
 
-def prepare(folder, state, check, update, cache=None):
+def prepare(folder, state, check, update, cache=None, repair=True):
+    """Recognize every page. Without repair, an independent reading settles missing barlines."""
     source = adapters.safe(folder / "input")
     kind = state["kind"]
     numbers = adapters.decode(folder, "plan", state["pages"], check) if kind == "pdf" else [1]
@@ -221,6 +222,7 @@ def prepare(folder, state, check, update, cache=None):
             update,
             state["fingerprint"],
             cache,
+            repair,
         ):
             check()
             if record.get("skipped"):

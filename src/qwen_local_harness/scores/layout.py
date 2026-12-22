@@ -316,11 +316,17 @@ def project(native, rests, count):
             require(actual and m.find(".//Note") is None and len(actual) - 1 not in displayed)
             displayed[len(actual) - 1] = int(mark)
     keep = []
-    j = 0
+    j = merged = 0
     for i in range(count):
         n = rests.get(str(i), 1)
-        require(j + n <= len(actual) and displayed.get(j, 1) == n, "長休符の表示小節数が一致しません")
-        if n > 1:
+        shown = displayed.get(j, 1)
+        silent = merged > 0
+        if not merged and shown > n:
+            # Neighbouring silent intervals are drawn as one long rest.
+            merged, silent = shown, True
+        require(j + n <= len(actual) and (n <= merged if merged else shown == n), "長休符の表示小節数が一致しません")
+        merged = max(0, merged - n)
+        if n > 1 or silent:
             require(
                 all(
                     m.find(".//Note") is None and m.findtext(".//Rest/durationType") == "measure"
