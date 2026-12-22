@@ -90,7 +90,7 @@ def graph_rows(sheet, boxes, omitted=None, splits=None):
     return rows
 
 
-def pages(folder, state, check, *, grace_rows=None):
+def pages(folder, state, check, *, grace_rows=None, expression_rows=None):
     work = adapters.safe(folder.parent / "segments")
     coords = json.loads(adapters.safe(folder / "source/map.json").read_bytes())
     require(len(coords) == state["measures"])
@@ -121,6 +121,11 @@ def pages(folder, state, check, *, grace_rows=None):
                 name = f"sheet#{j}/sheet#{j}.xml"
                 require(archive.getinfo(name).file_size <= music.LIMIT)
                 sheet = music.parse(archive.read(name), geometry=True)
+                if expression_rows is not None:
+                    from . import expression
+                    expression.collect(offset, sheet, boxes, page, expression_rows)
+                    offset += len(boxes)
+                    continue
                 try:
                     if boxes and actual[-1].get("courtesy"):
                         # Keep the page-end stack for the original OMR check,
