@@ -126,6 +126,80 @@ class Ledger(unittest.TestCase):
                 self.assertEqual(compare.glyph(region, 1), [compare.glyph(src, 4)[i]])
         self.assertIsNone(compare.focused_head(self.left, 5, 3))
 
+    def test_instrument_name_requires_initial_clef_and_visible_meter(self):
+        im = Image.new("L", (510, 192), 255)
+        im.paste(self.left, (150, 0))
+        pen = ImageDraw.Draw(im)
+        for x in (1, 20):
+            pen.rectangle((x, 89, x+15, 103), fill=0)
+        pen.line((70, 40, 90, 154), 0, 3)
+        pen.ellipse((59, 76, 100, 116), outline=0, width=3)
+        for y in (67, 99):
+            pen.rectangle((117, y, 143, y+26), fill=0)
+        snapshot = im.tobytes()
+        self.assertEqual(compare.feature(im, self.bar), compare.feature(self.left, self.bar))
+        self.assertEqual(im.tobytes(), snapshot)
+        for change in (dict(key="1"), dict(measure_index=2), dict(clef="F4")):
+            self.assertIsNone(compare.feature(im, dict(self.bar, **change)))
+        joined = im.copy()
+        mark = ImageDraw.Draw(joined)
+        mark.rectangle((58, 72, 104, 120), 255)
+        mark.ellipse((59, 72, 95, 120), outline=0, width=4)
+        mark.line((96, 72, 96, 104), 0, 2)
+        mark.ellipse((96, 91, 104, 103), outline=0, width=2)
+        self.assertIsNone(compare.feature(joined, self.bar))
+        for x in (109, 138):
+            mixed = im.copy()
+            shape = ImageDraw.Draw(mixed)
+            shape.rectangle((117, 65, 145, 127), fill=255)
+            for y in (67, 99):
+                shape.rectangle((118, y, 137, y+26), fill=0)
+            shape.line((x, 72, x, 104), 0, 2)
+            shape.ellipse((x, 91, x+8, 103), outline=0, width=2)
+            self.assertIsNone(compare.feature(mixed, self.bar))
+        pen.line((35, 96, 35, 148), 0, 2)
+        self.assertIsNone(compare.feature(im, self.bar))
+
+    def test_bar_fragment_has_to_reach_the_edge_and_be_solid(self):
+        for x in (0, self.left.width-7):
+            im = self.left.copy()
+            pen = ImageDraw.Draw(im)
+            pen.rectangle((x, 65, x+6, 127), 0)
+            self.assertEqual(compare.feature(im, self.bar), compare.feature(self.left, self.bar))
+            pen.point((x+3, 85), 255)
+            self.assertIsNone(compare.feature(im, self.bar))
+        self.assertFalse(compare.solid_edge(self.left, (13, 67, 20, 126)))
+
+    def test_count_tail_uses_only_a_verified_neighbour_and_keeps_the_original(self):
+        from qwen_local_harness.scores import proof
+        label = ["×8", 230, 39, 323]
+        row = dict(page=5, navigation=[label], isolated_counts=[[label, [228, 37, 325, 58]]])
+        coords = [dict(page=1, box=b) for b in ([0, 0, 300, 192], [300, 0, 660, 192])]
+        tails = proof.count_tails([row], coords, [5])
+        self.assertFalse(proof.count_tails([row], coords, [4, 5]))
+        self.assertFalse(proof.count_tails([row], coords, [6]))
+        moved = [dict(c, page=2) for c in coords]
+        self.assertEqual(proof.count_tails([row], moved, [4, 5]), tails)
+        im = self.left.copy()
+        pen = ImageDraw.Draw(im)
+        pen.rectangle((0, 64, 6, 128), 0)
+        pen.rectangle((0, 39, 22, 55), 0)
+        original = im.tobytes()
+        self.assertIsNone(compare.feature(im, self.bar))
+        root = ET.fromstring('<score><part><measure><barline><repeat direction="backward" times="8"/>'
+                             '</barline></measure><measure/></part></score>')
+        self.assertEqual(compare.feature(proof.reference_image(im, 1, tails, root), self.bar),
+                         compare.feature(self.left, self.bar))
+        root.find(".//repeat").set("times", "4")
+        self.assertIs(im, proof.reference_image(im, 1, tails, root))
+        self.assertEqual(compare.feature(proof.proof_image(im, tails[1]), self.bar),
+                         compare.feature(self.left, self.bar))
+        self.assertEqual(im.tobytes(), original)
+        self.assertFalse(proof.count_tails([dict(row, navigation=[])], coords, [5]))
+        self.assertFalse(proof.count_tails([dict(row, navigation=[label, label])], coords, [5]))
+        coords[1]["page"] = 2
+        self.assertFalse(proof.count_tails([row], coords, [5]))
+
     def test_flat_near_left_edge_cannot_be_ignored(self):
         im = self.left.crop((20, 0, 360, 192))
         draw = ImageDraw.Draw(im)
