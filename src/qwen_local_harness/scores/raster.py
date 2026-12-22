@@ -36,7 +36,7 @@ _LABEL = re.compile(
 )
 
 
-def printed_labels(page, image, height, scale):
+def printed_labels(page, image, height, scale, row=None):
     if page.get_rotation() or tuple(page.get_bbox()[:2]) != (0, 0):
         return []
     text = page.get_textpage()
@@ -56,6 +56,8 @@ def printed_labels(page, image, height, scale):
             if _LABEL.sub("", line.group()).strip():
                 return [["uncertain", 0, 0, 0]]
             spans.extend((m.group(), line.start()+m.start(), line.start()+m.end()) for m in matches)
+        if row is not None and len(spans) <= 128:
+            row["navigation_read"] = True
         if not spans or len(spans) > 128:
             return []
         return visible_labels(page, image, height, scale, text, content, spans)
@@ -146,7 +148,7 @@ def decode(folder, kind, pages, source=None):
             image = bitmap.to_pil()
             save(image, number, [w, h])
             try:
-                labels = printed_labels(page, image, h, pdf_scale(w, h)) if len(doc) == 1 else []
+                labels = printed_labels(page, image, h, pdf_scale(w, h), rows[-1])
             except (ValueError, IndexError, AttributeError, OverflowError, RuntimeError, pdf.PdfiumError):
                 labels = [["uncertain", 0, 0, 0]]
             if labels:

@@ -1,15 +1,20 @@
 """Treat visible, positioned PDF navigation labels as proposals only."""
 
+from functools import lru_cache
 import re
+
+from PIL import Image, ImageDraw, ImageFont
 from xml.etree import ElementTree as ET
 
 from . import compare, layout, notation
 
 
 def placement(coords, label):
-    text, left, top, right = label
+    text, left, top, right, *pages = label
     matches = []
     for i, row in enumerate(coords):
+        if row["page"] != (pages[0] if pages else 1):
+            continue
         x, y, end, bottom = row["box"]
         h = bottom - y
         if y - h / 4 <= top <= y + h / 3 and x <= left < end and right <= end + h / 12:
@@ -22,12 +27,98 @@ def aligned(root, coords):
     bars = root.findall("part/measure")
     if (len(root.findall("part")) != 1 or not bars or len(bars) != len(coords)
             or any(s.text != "1" for s in root.iter("staves"))
-            or any(s.text != "1" for s in root.iter("staff"))
-            or root.find(".//print[@new-page='yes']") is not None):
+            or any(s.text != "1" for s in root.iter("staff"))):
         return False
     expected = {i: "new-system" for i, m in enumerate(bars)
                 if i and m.find("print[@new-system='yes']") is not None}
-    return layout.systems(coords) == expected and all(c["page"] == 1 for c in coords)
+    expected.update({i: "new-page" for i, m in enumerate(bars)
+                     if i and m.find("print[@new-page='yes']") is not None})
+    return layout.systems(coords) == expected
+
+
+def page_labels(pages, selection):
+    # Coords use the ordinal in the requested range, including skipped pages.
+    positions = {n: i for i, n in enumerate(selection, 1)}
+    labels = []
+    for row in pages:
+        for label in row.get("navigation", []):
+            if len(labels) == 512 or row["page"] not in positions:
+                return [["uncertain", 0, 0, 0]]
+            labels.append([*label, positions[row["page"]]])
+    return labels
+
+
+@lru_cache(maxsize=1)
+def shapes():
+    fonts = [ImageFont.load_default(size=32)]
+    for name in ("times.ttf", "arial.ttf", "georgia.ttf", "DejaVuSerif.ttf"):
+        try:
+            fonts.append(ImageFont.truetype(name, 34))
+        except OSError:
+            pass
+    glyphs = []
+    # The bundled fallback font may display a missing-character rectangle for ×.
+    for stroke in (2, 3, 4):
+        cross = Image.new("L", (16, 16))
+        draw = ImageDraw.Draw(cross)
+        draw.line((0, 0, 15, 15), fill=255, width=stroke)
+        draw.line((0, 15, 15, 0), fill=255, width=stroke)
+        glyphs.append(("×", layout._bitmap(cross)))
+    for font in fonts:
+        for char in "0123456789":
+            im = Image.new("L", (80, 80))
+            ImageDraw.Draw(im).text((4, 4), char, font=font, fill=255)
+            for shape in (im, im.point(lambda v: 255 if v > 110 else 0)):
+                if shape.getbbox():
+                    glyphs.append((char, layout._bitmap(shape.crop(shape.getbbox()))))
+    return glyphs
+
+
+def read_digit(mask):
+    pixels = layout._bitmap(mask)
+    errors = {}
+    for char, shape in shapes():
+        distance = sum(a != b for a, b in zip(shape, pixels)) / len(shape)
+        errors[char] = min(distance, errors.get(char, 1))
+    first, second = sorted(errors, key=errors.get)[:2]
+    if errors[first] <= (.19 if first == "×" else .16) and errors[second] - errors[first] >= .035:
+        return first
+
+
+def scan_total(im):
+    """Only a complete, isolated multiplication sign and digits above a dotted barline."""
+    if im is None or im.height != 192 or not compare.repeat_dots(im, "backward"):
+        return
+    band = im.crop((im.width // 2, 0, im.width, 61)).point(lambda p: 255 if p < 145 else 0)
+    cols = compare.groups(x for x, ink in enumerate(band.getprojection()[0]) if ink)
+    if not 2 <= len(cols) <= 6 or cols[0][0] < 3 or cols[-1][-1] >= band.width - 4:
+        return
+    text, baseline, previous = "", None, None
+    for col in cols:
+        if previous is not None and col[0] - previous > 10:
+            return
+        previous = col[-1]
+        patch = band.crop((col[0], 0, col[-1]+1, band.height))
+        box = patch.getbbox()
+        glyph = patch.crop(box)
+        if box[1] < 2 or box[3] > 59 or not 10 <= glyph.height <= 40:
+            return
+        char = read_digit(glyph)
+        if not text:
+            if char != "×" or not .8 <= glyph.width/glyph.height <= 1.25:
+                return
+            baseline = box[3]
+        elif (not char or not char.isdecimal() or not .2 <= glyph.width/glyph.height <= .95
+              or abs(baseline-box[3]) > 5):
+            return
+        text += char
+    # A prefix or a second multiplier outside the search half is ambiguous.
+    # Ignore the tips of stems near the staff, but not ink on the label row.
+    left = im.crop((0, max(0, baseline - 13), im.width // 2, baseline))
+    if sum(left.point(lambda p: 255 if p < 145 else 0).getprojection()[0]) > 3:
+        return
+    if text[1] != "0" and 2 <= int(text[1:]) <= 10000:
+        return int(text[1:])
 
 
 def recover(root, coords, labels, crop):
@@ -47,6 +138,13 @@ def recover(root, coords, labels, crop):
             if text in ("Segno", "Coda", "\ue047", "\ue048") and label[1] > start+(end-start)/3:
                 return [[i, "移動先の標識と小節の先頭位置を確認してください"]]
             jumps.append((i, text))
+    scanned = set()
+    for i, bar in enumerate(bars):
+        if i not in totals and bar.find("barline/repeat[@direction='backward']") is not None:
+            value = scan_total(crop(i))
+            if value:
+                totals[i] = [value]
+                scanned.add(i)
     for i, values in totals.items():
         bar = bars[i]
         ends = bar.findall("barline/repeat[@direction='backward']")
@@ -57,9 +155,10 @@ def recover(root, coords, labels, crop):
                                for r in line.findall("repeat")]
                 and ends[0].get("times") in (None, str(n))
                 and not conflicts and all(h["total"] == n for h in hints)
-                and compare.repeat_dots(crop(i), "backward")):
+                and (i in scanned or compare.repeat_dots(crop(i), "backward"))):
             ends[0].set("times", str(n))
-            holds.append([i, f"原譜の印字と終端の反復点から合計{n}回を提案。回数を確認してください"])
+            origin = "画像の倍率記号" if i in scanned else "原譜の印字"
+            holds.append([i, f"{origin}と終端の反復点から合計{n}回を提案。回数を確認してください"])
         else:
             holds.append([i, "印字回数と反復の終端・重複・合計回数を確認してください"])
     if jumps:

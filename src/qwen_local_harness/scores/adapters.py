@@ -122,6 +122,7 @@ def run(argv, cwd, check, timeout=120):
         import win32job
         import win32process
 
+        proc = thread = None
         job = win32job.CreateJobObject(None, "")
         try:
             info = win32job.QueryInformationJobObject(job, win32job.JobObjectExtendedLimitInformation)
@@ -153,6 +154,15 @@ def run(argv, cwd, check, timeout=120):
             code = win32process.GetExitCodeProcess(proc)
         finally:
             job.Close()
+            # KILL_ON_JOB_CLOSE is asynchronous. Do not return to temporary
+            # directory cleanup while the converter still owns its cwd.
+            if thread is not None:
+                thread.Close()
+            if proc is not None:
+                try:
+                    win32event.WaitForSingleObject(proc, 5000)
+                finally:
+                    proc.Close()
     else:
         proc = procs.popen(
             argv, cwd=cwd, start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL

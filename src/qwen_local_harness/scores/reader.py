@@ -71,7 +71,7 @@ def ask(service, cfg, check, image, prompt, fields):
         cfg,
         "console",
         [{"role": "user", "content": content}],
-        output_tokens(cfg.get("_score_ctx", 16384)),
+        512 if set(fields) == {"source"} else output_tokens(cfg.get("_score_ctx", 16384)),
         0,
         response_format={
             "type": "json_schema",

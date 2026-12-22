@@ -1,6 +1,7 @@
 """Synthetic 16px staves. Never depend on private scores or a model."""
 import tempfile
 import unittest
+from xml.etree import ElementTree as ET
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -101,6 +102,86 @@ class Ledger(unittest.TestCase):
                 self.assertFalse(result)
                 self.assertTrue(reason)
             self.assertEqual(review.infer(service, [(0, self.right, self.right)], [self.bar], "r0", lambda: None), ([], ""))
+
+    def test_height_is_advisory_and_event_is_bound_locally(self):
+        service = Mock()
+        service.sources.config.return_value = ({"host": "127.0.0.1"}, None)
+        with patch.object(review.runtime, "props", return_value={"vision": True, "n_ctx": 65536}):
+            for raw in ['{"source":"higher"}', '{"source":"unknown"}', '{"source":"same"}',
+                        '{"source":"lower","event_id":"fake"}', '{"source":"higher","source":"lower"}',
+                        '{"source":"lower"}']:
+                service.generate.return_value = response("completed", choices=[{"message": {"content": raw}}])
+                result, reason = review.infer(service, [(0, self.left, self.right)], [self.bar], "r2", lambda: None)
+                if raw == '{"source":"lower"}':
+                    self.assertFalse(reason)
+                    i, change = result[0]
+                    self.assertEqual((i, change["revision"], change["before"], change["after"]), (0, "r2", "B5", "B4"))
+                    self.assertEqual(change["event_id"], self.bar["events"][0]["event_id"])
+                else:
+                    self.assertTrue(reason)
+                    self.assertFalse(result)
+            self.assertEqual(service.generate.call_args.args[3], 512)
+            prompt = service.generate.call_args.args[2][0]["content"][0]["text"]
+            self.assertNotIn("B4", prompt)
+            self.assertNotIn("B5", prompt)
+
+    def test_uncertain_full_measure_requires_new_survey_and_bound_proposal(self):
+        from qwen_local_harness.scores import pipeline, proof, reader
+        for height in ("same", "lower"):
+            p = Mock(source=Path("source"), folder=Path("render"))
+            reviewer = Mock(p=p, s={"best": "r0", "holds": []}, cfg={})
+            reviewer.heading.return_value = []
+            reviewer.ask.side_effect = [{"finding": "uncertain", "missing": [], "correction": ""},
+                                        {"source": height}, {"finding": "match", "missing": [], "correction": ""}]
+            reviewer.views.source.return_value = self.left
+            reviewer.views.render.return_value = self.right
+            def adopt(i, proposal, manual):
+                self.assertFalse(manual)
+                self.assertIn("モデル", proposal["evidence"])
+                self.assertEqual((proposal["revision"], proposal["after"]), ("r0", "B4"))
+                reviewer.s["best"] = "r1"
+            p.change.side_effect = adopt
+            corrected = music.parse(ET.tostring(self.root))
+            corrected.find(".//octave").text = "4"
+            with (patch.object(pipeline, "crop", side_effect=[self.left, self.right, self.left]),
+                  patch.object(pipeline, "score", return_value=corrected),
+                  patch("qwen_local_harness.scores.directed.linked", return_value=False),
+                  patch.object(reader, "survey", return_value=())):
+                if height == "same":
+                    with self.assertRaises(reader.Incomplete):
+                        proof.Proof.measure(reviewer, 0, [self.bar])
+                    p.change.assert_not_called()
+                else:
+                    self.assertEqual(proof.Proof.measure(reviewer, 0, [self.bar])[0]["events"][0]["pitch"], "B4")
+                    self.assertEqual(reviewer.ask.call_count, 3)
+
+    def test_rejected_height_cannot_be_replayed_by_geometry_or_resume(self):
+        from threading import Event
+        from qwen_local_harness.scores import pipeline
+        import os
+        stale = review.propose(self.bar, "r0", self.bar["events"][0], "set_pitch", "B5", "B4", "旧候補")
+        for raw, calls, changes in [('{"source":"lower"}', 0, 1), ('{"source":"same"}', 0, 0),
+                                    ('{"source":"unknown"}', 0, 0), ('invalid', 0, 0),
+                                    ('{"source":"lower"}', 1, 0)]:
+            state = dict(choices={}, best="r0", calls=calls, holds=[], checked=[], notes_audited=True,
+                         pending=[[0, stale]], survey_rev="r0", rejected=[])
+            service = Mock()
+            service.sources.config.return_value = ({"host": "127.0.0.1"}, None)
+            service.generate.return_value = response("completed", choices=[{"message": {"content": raw}}])
+            with tempfile.TemporaryDirectory() as d:
+                job = pipeline.Pipeline(service, Path(d), state, state.update, Event(), None)
+                with (patch.object(review.runtime, "props", return_value={"vision": True, "n_ctx": 65536}),
+                      patch.dict(os.environ, QWEN_SCORE_INFERENCES="1"),
+                      patch.object(pipeline, "score", return_value=self.root),
+                      patch.object(pipeline, "crop", side_effect=[self.left, self.right]*2),
+                      patch.object(job, "change") as change):
+                    job.audit([self.bar])
+                    self.assertEqual(change.call_count, changes)
+                    self.assertEqual(state["unchecked"], 1)
+                    self.assertEqual(state["best"], "r0")
+                    self.assertFalse(state["pending"])
+                    if changes:
+                        self.assertIn("モデル", change.call_args.args[1]["evidence"])
 
     def test_zip_error_is_actionable_without_exposing_log(self):
         with tempfile.TemporaryDirectory() as folder:
