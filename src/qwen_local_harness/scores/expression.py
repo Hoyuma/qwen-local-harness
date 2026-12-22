@@ -299,18 +299,29 @@ def collect(offset, sheet, boxes, page, destination):
 
 
 def holds(folder, state, check, *, observations=None):
-    from . import pipeline, proof, recovery
+    from . import pipeline, proof, recovery, staff_context
 
     if not (state.get("mapped") and state.get("page") and (folder.parent/"segments").is_dir()):
         return []
     pending = []
+    rev = folder/state["best"]
+    if state.get("kind") == "pdf" and (folder/"mapping.json").is_file():
+        try:
+            pages = pipeline.read_json(folder/"mapping.json")
+            coords = pipeline.read_json(folder/"source/map.json")
+            for i, reason in staff_context.holds(
+                pipeline.score(rev), pages, coords,
+                lambda k: pipeline.crop(folder/"source", k), lambda k: pipeline.crop(rev, k), check,
+            ):
+                pending.append(dict(index=i, reason=reason, expression=True, deferred=True))
+        except (OSError, ValueError, IndexError, ArithmeticError, TypeError, KeyError, ET.ParseError):
+            check()
     try:
-        rev = folder/state["best"]
         rows = {}
         for _ in recovery.pages(folder, state, check, expression_rows=rows):
             pass
         if not rows:
-            return []
+            return pending
         measures = pipeline.score(rev).findall("part/measure")
         native = proof.native(rev).findall("./Score/Staff/Measure")
         require(len(measures) == len(native) == state["measures"])

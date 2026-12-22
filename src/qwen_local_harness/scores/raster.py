@@ -121,6 +121,64 @@ def expression_spans(text, content):
     return spans
 
 
+_WIND = (r"(?:bass |alto |soprano |tenor |baritone |french )?"
+         r"(?:clarinet|trumpet|horn|saxophone|cornet|クラリネット|トランペット|ホルン|サクソフォン)")
+_PITCH = r"(?:[be](?:-?flat| flat|b|♭)|[af])"
+_PART = re.compile(rf"(?:{_WIND} in ({_PITCH})|((?!a ){_PITCH}) {_WIND}|{_WIND} ?\(({_PITCH})\))")
+
+
+def part_span(line):
+    # PDFium may group a distant note on the same text line. Do not consume
+    # free text after a part name, e.g. an instruction to play at concert pitch.
+    value = re.sub(r"(?:\s+[\ue000-\uf8ff]+)+\s*$", "", line).strip()
+    if not 2 <= len(value) <= 64:
+        return None
+    normal = " ".join(unicodedata.normalize("NFKC", value).casefold().split())
+    normal = normal.replace("‐", "-").replace("‑", "-")
+    match = _PART.fullmatch(normal)
+    if not match:
+        return None
+    start = line.index(value)
+    pitch = next(k for k in match.groups() if k)
+    return start, start+len(value), {"b": 10, "e": 3, "f": 5, "a": 9}[pitch[0]]
+
+
+def part_label(page, image, height, scale, text, content):
+    """Keep boxes and a pitch class only. A label cannot prove the sounding octave."""
+    spans = []
+    for line in re.finditer(r"[^\r\n]+", content):
+        if found := part_span(line.group()):
+            spans.append(("part", line.start()+found[0], line.start()+found[1]))
+            pitch_class = found[2]
+    if len(spans) != 1:
+        return
+    clefs = [i for i, c in enumerate(content) if c in "\ue050\ue062"]
+    if not 1 <= len(clefs) <= 128:
+        return
+    # Restrict the test to one clef immediately to the right of the label.
+    _, start, end = spans[0]
+    _, bottom, right, top = text.get_charbox(end-1)
+    matches = []
+    for j in clefs:
+        x, y, _, high = text.get_charbox(j)
+        if 0 < (x-right)*scale < 160 and y < (top+bottom)/2 < high:
+            matches.append(("clef", j, j+1))
+    if len(matches) != 1:
+        return
+    import pypdfium2 as pdf
+    restore = []
+    try:
+        visible = visible_labels(page, image, height, scale, text, content, spans+matches,
+                                 signs=True, restore=restore)
+    finally:
+        # Leave the decoder unchanged for navigation and expression checks.
+        for obj in restore:
+            if not pdf.raw.FPDFPageObj_SetIsActive(obj, 1):
+                raise ValueError
+    if len(visible) == 2 and visible[0][0] == "part" and visible[1][0] == "clef":
+        return [visible[0][1:], visible[1][1:], pitch_class]
+
+
 def printed_labels(page, image, height, scale, row=None):
     if page.get_rotation() or tuple(page.get_bbox()[:2]) != (0, 0):
         return []
@@ -132,6 +190,10 @@ def printed_labels(page, image, height, scale, row=None):
         content = text.get_text_range(0, count)
         if len(content) != count:
             return []
+        if row is not None:
+            label = part_label(page, image, height, scale, text, content)
+            if label:
+                row["transposing_label"] = label
         spans, nearby = [], None
         for line in re.finditer(r"[^\r\n]+", content):
             matches = list(_LABEL.finditer(line.group()))
@@ -171,7 +233,7 @@ def printed_labels(page, image, height, scale, row=None):
         text.close()
 
 
-def visible_labels(page, image, height, scale, text, content, spans, row=None, *, signs=False):
+def visible_labels(page, image, height, scale, text, content, spans, row=None, *, signs=False, restore=None):
     # Remove the candidate PDF objects in this ephemeral decoder only. A
     # hidden text layer over staff lines must not be treated as visible ink.
     import ctypes
@@ -194,14 +256,24 @@ def visible_labels(page, image, height, scale, text, content, spans, row=None, *
             if not (0 <= x < u <= image.width and 0 <= y < v <= image.height
                     and 2 <= u-x <= 180 and 2 <= v-y <= 180):
                 return uncertain
+            # The two characters of a printed 'fl' ligature can share a box.
+            if (restore is not None and value == "part" and boxes
+                    and boxes[-1] == (x, y, u, v) and content[j-1:j+1] == "fl"):
+                continue
             boxes.append((x, y, u, v))
         if not boxes or not all(a[0] < b[0] and b[0]-a[2] < 80 and abs(a[3]-b[3]) < 50
                                 for a, b in zip(boxes, boxes[1:])):
             return uncertain
         labels.append((value, boxes))
     for obj in objects.values():
+        if restore is not None:
+            active = pdf.raw.FPDF_BOOL()
+            if not pdf.raw.FPDFPageObj_GetIsActive(obj, ctypes.byref(active)) or not active.value:
+                return uncertain
         if not pdf.raw.FPDFPageObj_SetIsActive(obj, 0):
             return uncertain
+        if restore is not None:
+            restore.append(obj)
     second = page.render(scale=scale)
     try:
         other = second.to_pil()
