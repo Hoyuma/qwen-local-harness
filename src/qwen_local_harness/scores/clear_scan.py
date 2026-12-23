@@ -13,6 +13,7 @@ the reference drawings, no network, no text from the page in the output.
 import base64
 import bisect
 import json
+import math
 import statistics
 import sys
 import zlib
@@ -24,9 +25,10 @@ from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 if __name__ == "__main__":
     sys.path.insert(0, str(Path(__file__).parent))
+    import engraved_shapes
     import scan_shapes
 else:
-    from . import scan_shapes
+    from . import engraved_shapes, scan_shapes
 
 
 def groups(it, gap=1):
@@ -315,6 +317,23 @@ def unline(b):
 HEAD = {}
 
 
+def oval(w=28, h=19, tilt=-24, rim=4.5):
+    """Pixels of a head's outline and of its inside, around its centre."""
+    c, s = math.cos(math.radians(tilt)), math.sin(math.radians(tilt))
+    edge, inside = [], []
+    for y in range(-14, 15):
+        for x in range(-18, 19):
+            u, v = x * c + y * s, y * c - x * s
+            if math.hypot(u / (w / 2 - rim), v / (h / 2 - rim)) < 0.95:
+                inside.append((x, y))
+            elif math.hypot(u / (w / 2), v / (h / 2)) <= 1:
+                edge.append((x, y))
+    return edge, inside
+
+
+OVAL = oval()
+
+
 class Staff:
     def __init__(s, st):
         s.gray = st
@@ -330,6 +349,7 @@ class Staff:
         s.heads()
         s.stems()
         s.hollow()
+        s.named = printed_clef(s)
         s.group()
         s.lines()
 
@@ -755,11 +775,69 @@ class Staff:
             res.append(best)
         return res
 
+    def ring(s, x, y):
+        """Darkness of the outline and of the lighter part inside a head standing here."""
+        g = s.gray.load()
+
+        def dark(p):
+            return [255 - g[x + a, y + b] if 0 <= x + a < s.w and 0 <= y + b < s.h else 0 for a, b in p]
+
+        edge, inside = OVAL
+        light = sorted(dark(inside))
+        return sum(dark(edge)) / len(edge) / 255, light[len(light) // 4] / 255
+
+    def orphans(s):
+        """A stem without a head: a ledger or staff line closed the hole of an open one."""
+        taken = [h["stem"] for h in s.H + s.O if h["stem"] and (h["kind"] == "o" or h["core"] >= 45)]
+        for (x0, y0, x1, y1), area, rs in comps(shift_min(s.u, 0, 1, 40), 2):
+            if x1 - x0 > 9:
+                continue
+            x, a, z = round((x0 + x1) / 2), y0 - 20, y1 + 19
+            if any(abs(x - b) < 9 for b, _ in s.up) or any(
+                min(abs(x - t["x"]), abs(x - t["tx"])) < 10 for t in taken
+            ):
+                continue
+            found = []
+            for d, cx, end in ((-1, x - 12, z), (1, x + 12, a)):
+                rough = []
+                for i in (-3, 0, 3):
+                    for y in range(end - 14, end + 15, 3):
+                        edge, light = s.ring(cx + i, y)
+                        rough.append((edge - light / 2, edge, light, cx + i, y, d))
+                _, _, _, i, j, _ = max(rough)
+                for q in (-1, 0, 1):
+                    for y in (j - 1, j, j + 1):
+                        edge, light = s.ring(i + q, y)
+                        found.append((edge - light / 2, edge, light, i + q, y, d))
+            _, edge, light, cx, y, d = max(found)
+            # the inside of a solid head stays dark even where print or paper is uneven
+            if edge < 0.72 or light > 0.72:
+                continue
+            h = dict(x=cx, y=y, w=28, h=20, kind="o", area=150, weak=False, y0=y - 6, y1=y + 6, over=[], flat=False)
+            h["stem"] = s.stem(h)
+            if h["stem"] and h["stem"]["d"] == d and s.held(h):
+                if s.named and max(s.like(h)[1:]) < 0.55:
+                    continue
+                s.O.append(h)
+
+    def like(s, h):
+        """Likeness of a head to the engraved ones: solid, half and whole."""
+        step = 2 * round((L[4] - h["y"]) / 2)
+        out = []
+        for name, half in (("blackHead", 12), ("halfHead", 12), ("wholeHead", 17)):
+            x = h["x"] - half
+            out.append(max(match(s, name, step + d, x - 4, x + 4)[0] for d in (-2, 0, 2)))
+        return out
+
     def group(s):
         """Heads on one stem make a chord."""
         s.C = []
         for h in s.O:
             h["stem"] = s.stem(h)
+            if s.named and h["weak"]:
+                solid, half, whole = s.like(h)
+                h["weak"] = max(half, whole) < max(0.8, solid + 0.08)
+        s.orphans()
         # tremolo strokes hide a stem from the lower heads: share the one that passes by
         for h in s.O + [f for f in s.H if f["core"] > 70]:
             if h["stem"]:
@@ -852,6 +930,55 @@ class Staff:
                 and not any(s.beams(h["stem"], [h["y"]]))
             )
         ]
+        if s.named:
+            # Print: the stub of a beam, a flag or a rest does not look like an engraved head
+            crowd = lambda h: any(  # noqa: E731
+                g is not h and abs(g["x"] - h["x"]) < 34 and abs(g["y"] - h["y"]) < 24 for g in A
+            )
+            # the stubs of a tremolo stand on the stem, far from the head that carries it
+            apart = lambda h: any(  # noqa: E731
+                g is not h and abs(g["x"] - h["x"]) < 24 and abs(g["y"] - h["y"]) > 50 and s.like(g)[0] >= 0.8 for g in A
+            )
+            keep = []
+            s.dropped = []
+            for h in A:
+                if any(abs(h["x"] - b) <= 6 for b, _ in s.up):
+                    continue  # the space between two staff lines on a thick barline
+                solid, half, whole = s.like(h)
+                if h["kind"] == "f" and solid < (0.76 if apart(h) else 0.55 if crowd(h) else 0.68):
+                    if solid >= 0.5 and h["core"] >= 60:
+                        s.dropped.append(h["x"])
+                    continue
+                if h["kind"] == "f":
+                    # the blob of a quarter rest, or a repeat dot between barlines
+                    if solid < 0.8 and h["core"] < 60 and any(abs(h["x"] - b) < 18 for b, _ in s.up):
+                        continue
+                    if (solid < 0.88 or h["core"] < 50) and 143 < h["y"] < 217 and not crowd(h):
+                        rest = match(s, "restQ", 40, h["x"] - 32, h["x"] + 4)[0]
+                        if rest >= 0.72 and (rest > solid - 0.14 or h["core"] < 50):
+                            continue
+                        if solid < 0.8 and max(
+                            match(s, n, 40 + d, h["x"] - 26, h["x"] + 2)[0]
+                            for n in ("restE", "restS")
+                            for d in range(-20, 41, 4)
+                        ) > max(0.72, solid):
+                            continue
+                if h["kind"] == "o":
+                    # a ledger line through a hole makes the drawing look solid, its paper does not
+                    y = round(h["y"])
+                    light = min(s.ring(round(h["x"]) + i, y + j)[1] for i in (-2, 0, 2) for j in (-2, 0, 2))
+                    if solid > max(half, whole) + 0.02 and light > 0.77 or not h["stem"] and whole < 0.7:
+                        continue
+                    if h["y"] > L[4] + 14 and max(half, whole) < 0.78:
+                        continue  # the bowl of a dynamic letter
+                    if 143 < y < 217 and match(s, "restQ", 40, h["x"] - 30, h["x"] + 2)[0] >= 0.68:
+                        continue
+                    h["solid"] = max(half, whole)
+                    if max(s.ring(round(h["x"]) + i, y + j)[0] for i in (-2, 0, 2) for j in (-2, 0, 2)) < 0.56:
+                        continue
+                h.setdefault("solid", solid)
+                keep.append(h)
+            A = keep
         A.sort(key=lambda h: h["x"])
         for h in A:
             t = h["stem"]
@@ -932,6 +1059,12 @@ class Staff:
                 ps.setdefault(q, h)
                 h["doubt"] = err > 0.42
             c["doubt"] = any(h.get("doubt") for h in ps.values())
+            if s.named:
+                # printed ledger lines are as far apart as the staff lines
+                c["doubt"] |= any(
+                    abs(L[4] - 10 * q - h["y"]) > (6 if h["kind"] == "o" else 9) for q, h in ps.items()
+                )
+                c["doubt"] |= s.more(c, hs)
             c["pos"] = sorted(ps)
             c["x"] = statistics.mean(h["x"] for h in hs)
             c["open"] = sum(h["kind"] == "o" for h in hs) * 2 > len(hs)
@@ -940,6 +1073,41 @@ class Staff:
             c["x1"] = max(h["x"] + h["w"] / 2 for h in hs)
             out.append(c)
         s.C = sorted(out, key=lambda c: c["x"])
+        if s.named:
+            for i, c in enumerate(s.C):
+                a, b = c["beam"]
+                before = s.C[i - 1]["beam"][1] if i else 0
+                after = s.C[i + 1]["beam"][0] if i + 1 < len(s.C) else 0
+                if a and not before:  # nothing starts a beam here: a slur touches the tip
+                    c["beam"] = [0, b]
+                elif a and b and before and after and before == after < max(a, b):
+                    c["even"] = before  # a sloping beam read thicker between two equal ones
+                elif (a > before > 0 and not b) or (b > after > 0 and not a):
+                    c["even"] = before or after  # a stub, or the same beam read thicker at its end
+
+    def more(s, c, hs):
+        """Ink as heavy as a head beyond the last head of a chord, on the side away from the stem's tip."""
+        if not c["stem"]:
+            return False
+        if all(h["kind"] == "o" for h in hs):
+            # a third or more beside an open head, whose hole a line closed
+            have = {q for h in hs for q in range(s.pos(h["x"], h["y"], h["w"])[0] - 1, s.pos(h["x"], h["y"], h["w"])[0] + 2)}
+            x = statistics.mean(h["x"] for h in hs)
+            for q in range(max(-1, min(have) - 3), min(9, max(have) + 3) + 1):
+                if q not in have and max(s.like(dict(x=x, y=L[4] - 10 * q))[1:]) >= 0.7:
+                    return True
+        d = -c["stem"]["d"]
+        h = max(hs, key=lambda h: h["y"] * d)
+        x, y = round(h["x"]), round(h["y"])
+        for k in range(15, 58, 3):
+            v = y + d * k
+            if not 10 <= v < s.h - 10:
+                break
+            rows = [sum(1 for a in range(x - 13, x + 14) if 0 <= a < s.w and s.P[a, v + b]) for b in (-5, 0, 5)]
+            # letters and dynamics are as heavy, but do not have the outline of a head
+            if min(rows) >= 11 and s.like(dict(x=x, y=v))[0] >= 0.7:
+                return True
+        return False
 
     def symbol(s, h):
         """Rests and sharps have ink well past the would-be head, away from the stem."""
@@ -1121,6 +1289,8 @@ def joined(cs):
 def scan(S):
     """Everything besides notes: rests, accidentals, dots, repeat signs, long rests."""
     S.items = []
+    S.loose = []
+    S.start0 = S.named[1] + 50 if S.named else 0
     heads = [(h["x"], h["y"]) for c in S.C for h in c["heads"]]
     slashes = []
     dots = []
@@ -1157,10 +1327,17 @@ def scan(S):
             continue
         fill = area / (w * h)
         if 18 <= w <= 60 and 6 <= h <= 17 and fill > 0.68 and L[0] + 4 < yc < L[3]:
+            sides = (*range(x0 - 4, x0 + 2), *range(x1 - 2, x1 + 4))
+            tall = lambda x: 0 < x < S.w and S.P[x, round(yc)] and (lambda t, z: z - t)(*S.vrun(x, round(yc))) > 30  # noqa: E731
+            if S.named and any(tall(x) for x in sides):
+                continue  # the stub of a short beam
             S.items.append(dict(it, kind="block", k="w" if yc < L[1] + 10.5 else "h"))
             continue
         if w >= 30 and 14 <= h <= 110 and L[0] < yc < L[4] and L[0] - 14 < y0 and fill < 0.5:
             slashes.append(it)
+        if 8 <= w <= 19 and 34 <= h <= 46 and fill > 0.8 and abs(yc - MID) < 14:
+            S.items.append(dict(it, kind="longa"))
+            continue
         if w >= 90 and h <= 46 and y0 > L[0] - 4 and y1 < L[4] + 24 and max(e - a for y, a, e in rs) >= 80:
             S.items.append(dict(it, kind="multi"))
             continue
@@ -1207,6 +1384,32 @@ def scan(S):
                     x=(b[0] + b[2]) / 2, y=(b[1] + b[3]) / 2, box=b, area=c[1], kind="sym", r=r, c=c, cut=True
                 )
             )
+    if S.named:
+        # a stem as tall as the staff is not a barline: a head stands at it
+        S.barx = [
+            x
+            for x in S.barx
+            if not any(
+                c["stem"] and min(abs(c["stem"]["x"] - x), abs(c["stem"]["tx"] - x)) < 5
+                and any(h.get("solid", 0) >= 0.76 for h in c["heads"])
+                for c in S.C
+            )
+        ]
+        signs(S)
+        # a stem whose head was not found: its bar cannot be complete
+        S.loose = S.dropped + [
+            (x0 + x1) / 2
+            for (x0, y0, x1, y1), _, _ in comps(shift_min(S.u, 0, 1, 40), 2)
+            if x1 - x0 <= 9
+            and min(y1 + 19, L[4] + 10) - max(y0 - 20, L[0] - 10) >= 25  # frames and words stand outside
+            and not (y0 - 20 <= L[0] + 8 and y1 + 19 >= L[4] - 8)  # as tall as a barline
+            and not any(abs((x0 + x1) / 2 - b) < 12 for b, _ in S.up)
+            and not any(c["x0"] - 6 <= (x0 + x1) / 2 <= c["x1"] + 16 for c in S.C)  # its own stem or flag
+            and not any(x - 3 <= (x0 + x1) / 2 <= x + 24 for f in S.acc.values() for _, x, _ in f.values())
+            and not any(
+                abs(t["x"] - (x0 + x1) / 2) < 18 and max(t.get("rest", {"": 0}).values()) >= 0.7 for t in S.items
+            )
+        ]
     for x in S.cross:
         S.items.append(dict(x=x, y=MID, box=(x - 40, L[1], x + 40, L[3]), kind="rep", n=2))
     for t in slashes:
@@ -1216,7 +1419,7 @@ def scan(S):
         col = lambda q: [y for y in range(y0, y1) if 0 <= q < S.w and S.P[q, y]]
         l, r = col(x0 + 4), col(x1 - 5)
         slope = bool(l and r) and statistics.mean(l) - statistics.mean(r) > 8
-        if a and b or (a or b) and slope and x1 - x0 > 40:
+        if a and b or not S.named and (a or b) and slope and x1 - x0 > 40:
             S.items.append(dict(t, kind="rep", n=1))
     for t in S.items:  # one sign drawn across a barline covers two bars
         if t["kind"] == "rep":
@@ -1226,12 +1429,255 @@ def scan(S):
                 S.barx = [x for x in S.barx if x not in mid]
 
 
+def signs(S):
+    """Rests and accidentals of engraved print, compared with their drawings in place."""
+    for t in S.items:
+        if t["kind"] != "sym" or not (L[0] - 25 < t["y"] < L[4] + 25):
+            continue
+        b = t["box"]
+        off = round((MID + 2 - t["y"]) / 2) * 2
+        t["rest"] = {
+            k: max(0.0, *(match(S, n, 40 + d, b[0] - 8, b[0] + 8)[0] for d in {0, off if 6 < abs(off) < 45 else 0}))
+            for k, n in (("q", "restQ"), ("e", "restE"), ("s", "restS"))
+        }
+    # a rest under a beam hangs lower or higher and often touches the stub beside it
+    for a, b in zip(S.C, S.C[1:]):
+        if not (a["beam"][1] and b["beam"][0]) or b["x0"] - a["x1"] < 26:
+            continue
+        x0, x1 = a["x1"] + 1, b["x0"] - 16
+        if any(a["x1"] < t[0] < a["x1"] + 28 and L[0] - 30 < t[1] < L[4] + 30 for t in S.dots):
+            continue  # the dot of the note before
+        if S.u.crop((round(x0), L[0] - 20, round(x1) + 16, L[4])).getbbox() is None or any(
+            x0 < t["x"] < b["x0"] and max(t.get("rest", {"": 0}).values()) >= 0.7 for t in S.items
+        ):
+            continue
+        v, x, k, d = max(
+            (*match(S, n, 40 + d, x0, x1), k, d) for k, n in (("e", "restE"), ("s", "restS")) for d in range(-20, 41, 4)
+        )
+        if v >= 0.74 and x1 > x0:
+            box = (round(x), L[0], round(x) + 24, L[4] - 20)
+            rest = dict.fromkeys("qes", 0.0)
+            rest[k] = v
+            r = [(1 - rest[n] if n in rest else 1.0, n) for n in ("sharp", "natural", "flat", "q", "e", "s")]
+            S.items.append(dict(x=x + 12, y=MID - d, box=box, area=0, kind="sym", r=sorted(r), rest=rest, cut=True))
+    S.acc = {}
+    for c in S.C:
+        many = len(c["heads"]) > 1
+        x0, x1 = round(c["x0"]) - (58 if many else 34), round(c["x0"]) - 14
+        for h in c["heads"]:
+            y = round(h["y"])
+            # the neighbour's head and stem are not a sign before this one
+            x0 = max([x0] + [round(g["x"] + g["w"] / 2) + 2 for d in S.C if d is not c for g in d["heads"] if g["x"] < h["x"] and abs(g["y"] - h["y"]) < 34])  # noqa: E501
+            if x1 < x0 or x1 < S.start0 or S.u.crop((max(0, x0), y - 20, x1 + 10, y + 20)).getbbox() is None:
+                continue
+            q = S.pos(h["x"], h["y"], h["w"])[0]
+            step = 2 * round((L[4] - h["y"]) / 2)
+            r = sorted(
+                ((*max(match(S, n, step + d, x0, x1) for d in (-2, 0, 2)), n) for n in ("sharp", "flat", "natural")),
+                reverse=True,
+            )
+            if r[0][0] >= (0.78 if r[0][2] == "flat" else 0.72) and r[0][0] - r[1][0] >= 0.05:
+                S.acc.setdefault(id(c), {})[q] = (r[0][2], r[0][1], y)
+                x = r[0][1]
+                if r[0][2] == "flat" and max(match(S, "flat", step + d, x - 22, x - 8)[0] for d in (-2, 0, 2)) >= 0.7:
+                    S.dropped.append(c["x"])  # a double flat
+
+
 SHARPS = [8, 5, 9, 6, 3, 7, 4]
 FLATS = [4, 7, 3, 6, 2, 5, 1]
 ORDER_S = "FCGDAEB"
 ORDER_F = "BEADGCF"
 CLEF = dict(G=30, F=18, C=24)  # diatonic index (C0=0) of the bottom line: E4=4*7+2, G2=2*7+4, F3
 LET = "CDEFGAB"
+
+
+@lru_cache(maxsize=1)
+def engraved():
+    data = zlib.decompress(base64.b85decode(engraved_shapes.DATA))
+    out, at = {}, 0
+    for name, w, h, dx, dy in engraved_shapes.INDEX:
+        out[name] = (Image.frombytes("L", (w, h), data[at : at + w * h]), dx, dy)
+        at += w * h
+    return out
+
+
+def reduced(im, q):
+    return im.filter(ImageFilter.GaussianBlur(2)).resize((im.width // q, im.height // q), Image.Resampling.BOX)
+
+
+@lru_cache(maxsize=None)
+def template(name, step, scale, q):
+    """A sign standing on its staff, step tenths of a space above the bottom line.
+
+    Staff lines agree wherever one looks. Their rows are left out of the comparison,
+    except for a clef, which is large enough to be told apart with them.
+    """
+    im, dx, dy = engraved()[name]
+    im = im.resize((round(im.width * scale), round(im.height * scale)))
+    dx, dy = round(dx * scale), round(dy * scale)
+    pad = 6 if q > 2 else 2
+    y = L[4] - round(step * U / 20) + dy
+    w = im.width + 2 * pad
+    whole = Image.new("L", (w, TALL * U), 255)
+    d = ImageDraw.Draw(whole)
+    for t in L:
+        d.rectangle((0, t - 1, w, t + 2), fill=0)
+    whole.paste(0, (pad, y), im)
+    clef = q > 2
+    y0 = max(0, min(L[0] - 10, y - 4) if clef else y - 4)
+    y1 = min(TALL * U, max(L[4] + 10, y + im.height + 4) if clef else y + im.height + 4)
+    y0 -= y0 % q
+    small = reduced(whole.crop((0, y0, w, y1 + -y1 % q)), q)
+    w, h = small.size
+    raw = small.tobytes()
+    rows = [
+        (j, list(raw[j * w : (j + 1) * w]))
+        for j in range(h)
+        if clef or all(abs(y0 + j * q + q / 2 - t) > 4 for t in L)
+    ]
+    n = w * len(rows)
+    total = sum(sum(r) for _, r in rows)
+    return rows, w, h, n, total, sum(v * v for _, r in rows for v in r) - total * total / n, y0 // q, pad - dx
+
+
+SEEN = {}  # comparisons of one page, shared by its two passes
+
+
+def match(S, name, step, x0, x1, scales=(0.92, 1.0), q=2):
+    """(likeness -1 to 1, x of the sign's origin) at the best place between x0 and x1."""
+    small = SEEN.setdefault(id(S.gray), {})
+    known = (name, step, round(x0), round(x1), scales, q)
+    if known not in small:
+        small[known] = compare(S, small, name, step, x0, x1, scales, q)
+    return small[known]
+
+
+def compare(S, small, name, step, x0, x1, scales, q):
+    if q not in small:
+        im = reduced(S.gray, q)
+        small[q] = (list(im.tobytes()), im.width, im.height)
+    G, gw, gh = small[q]
+    best = (-1.0, x0)
+
+    def likeness(t, x, dy):
+        rows, w, h, n, total, spread, top, _ = t
+        if not (0 <= x <= gw - w and 0 <= top + dy <= gh - h):
+            return -1.0
+        s = g = gg = 0
+        for j, r in rows:
+            a = (top + dy + j) * gw + x
+            line = G[a : a + w]
+            g += sum(line)
+            gg += sum(map(int.__mul__, line, line))
+            s += sum(map(int.__mul__, line, r))
+        return (s - g * total / n) / math.sqrt(max(gg - g * g / n, 1.0) * spread)
+
+    for scale in scales:
+        t = template(name, step, scale, q)
+        left = t[7]
+        lo, hi = max(0, round(x0 - left) // q), round(x1 - left) // q
+        # every other column first, then the neighbourhood of the two best
+        rough = sorted(((likeness(t, x, 0), x) for x in range(lo, hi + 1, 2)), reverse=True)[:2]
+        for v, x in rough:
+            if v < 0.35 or v < best[0] - 0.25:
+                continue
+            for i in (-1, 0, 1):
+                if lo <= x + i <= hi:
+                    for dy in (-1, 0, 1):
+                        w = likeness(t, x + i, dy)
+                        if w > best[0]:
+                            best = (w, (x + i) * q + left)
+    return best
+
+
+CLEF_SIGNS = (("G", "gClef", 20), ("F", "fClef", 60), ("C", "cClef", 40))
+SHIFT = dict(G=0, F=-2, C=-1)
+
+
+def printed_clef(S):
+    """An engraved clef at the head of the staff, or None for a hand this cannot name."""
+    r = sorted(((*match(S, sign, step, 0, 90, q=4), c) for c, sign, step in CLEF_SIGNS), reverse=True)
+    if r[0][0] >= 0.6 and r[0][0] - r[1][0] >= 0.1:
+        return r[0][2], r[0][1]
+    return None
+
+
+def signature(S, clef, x, reach=44):
+    """Signs of a printed key signature from x on: (number, sharps positive, x where they end)."""
+    best = (0, 0, x, 0.0)
+    for kind, pattern, sign in ((1, SHARPS, "sharp"), (-1, FLATS, "flat")):
+        at, n, end, sure = x, 0, x, 0.0
+        for p in pattern:
+            x0, x1 = (at - 6, at + reach) if not n else (at + 9, at + 36)
+            v, a = max(match(S, sign, 10 * (p + SHIFT[clef]) + d, x0, x1) for d in ((-2, 0, 2) if kind < 0 else (0,)))
+            if v < (0.72 if not n else 0.6):
+                break
+            at, n, end, sure = a, n + 1, a + 20, sure + v
+        if n and sure / n > best[3]:
+            best = (n, kind, end, sure / n)
+    return best[0] * best[1], best[2]
+
+
+def metre_sign(S, x0, x1):
+    """Printed time signature with its place: (upper, lower, doubt, box)."""
+    first = min((c["x0"] for c in S.C if c["x"] > x0 + 6), default=x1)
+    x1 = min(x1, first - 30)
+    if x1 < x0:
+        return None
+    ink = S.u.crop((round(x0), L[0], round(x1) + 40, L[4])).getbbox()
+    if ink is None or ink[3] - ink[1] < 60:
+        return None
+    found = []
+    for step in (60, 20):
+        r = sorted(((*match(S, "t%d" % k, step, x0, x1), k) for k in range(2, 10)), reverse=True)
+        found.append(r)
+        if r[0][0] < 0.5:
+            break
+    if len(found) < 2:
+        found.append([(-1.0, x0, 0)])
+    (v, x, a), (w, y, b) = found[0][0], found[1][0]
+    if min(v, w) >= 0.76 and abs(x - y) < 12 and b in (2, 4, 8):
+        return a, b, 1 - min(v, w), (round(min(x, y)) - 2, L[0], round(max(x, y)) + 38, L[4])
+    v, x, sign = max((*match(S, k, 40, x0, x1), k) for k in ("common", "cut"))
+    if v >= 0.8:
+        a = 4 if sign == "common" else 2
+        return a, a, 1 - v, (round(x) - 2, L[1], round(x) + 38, L[3])
+    return None
+
+
+def change(S, clef, key, x):
+    """A key signature after a barline: (new key, x where music goes on), or None."""
+    # print sets a double barline before it; elsewhere the signs belong to the first notes
+    if not any(8 <= x - b <= 27 or abs(x - b) < 9 and wide >= 12 for b, wide in S.up):
+        return None
+    n, end = signature(S, clef, x + 4)
+    pattern = SHARPS if key > 0 else FLATS
+    undone, at = 0, end if n else x + 4
+    for p in pattern[: abs(key)]:
+        v, a = match(S, "natural", 10 * (p + SHIFT[clef]), at - 4, at + 40)
+        if v >= 0.7:
+            undone, at = undone + 1, a + 14
+    if not undone and n == 0:
+        return None
+    if undone and not n:
+        n2, end2 = signature(S, clef, at)
+        n, at = n2, end2 if n2 else at
+    if n == key and not undone:
+        return None
+    if n == 0 and undone < abs(key) or n * key > 0 and undone and undone + abs(n) != abs(key):
+        return None  # part of a change: the next staff tells whether there was one
+    return n, at
+
+
+def stacked(S, x, printed):
+    """A time signature that starts within a few spaces of x."""
+    if printed:
+        found = metre_sign(S, x, x + 80)
+        if found:
+            return found
+        found = digits_at(S, x, x + 91)
+        return found if found and found[2] < 0.5 else None
+    return digits_at(S, x, x + 91)
 
 
 def header(S):
@@ -1350,10 +1796,10 @@ def digits_at(S, x0, x1):
     return None
 
 
-def number(S, x0, x1, low=None):
+def number(S, x0, x1, low=None, floor=L[4]):
     """Digits printed over a long rest, even when they touch its bar."""
     mid = round((x0 + x1) / 2)
-    box = (max(0, mid - 48), 24, min(S.w, mid + 48), L[4])
+    box = (max(0, mid - 48), 24, min(S.w, mid + 48), floor)
     im = S.u.crop(box)
     d = ImageDraw.Draw(im)
     raw = im.tobytes()
@@ -1373,6 +1819,9 @@ def number(S, x0, x1, low=None):
     keep.sort(key=lambda c: c[0][0])
     v = ""
     err = 0
+    if len(keep) > 1 and keep[1][0][0] - keep[0][0][2] > 14:
+        keep = [min(keep, key=lambda c: abs((c[0][0] + c[0][2]) / 2 - mid + box[0]))]
+        err = 1.0  # a word stands beside the number
     for c in keep:
         m = mask(c)
         n = norm(m)
@@ -1382,6 +1831,8 @@ def number(S, x0, x1, low=None):
         )
         v += str(r[0][1])
         err = max(err, r[0][0])
+        if S.named and r[1][0] - r[0][0] < 0.05:
+            err = 1.0  # two digits fit about as well
     return int(v), err
 
 
@@ -1417,7 +1868,8 @@ def measure(S, x0, x1, start):
     """Events between two barlines in reading order: dict(x,dur,pos|rest,acc,err)."""
     ev = []
     pend = []
-    for i, c in enumerate(S.C):
+    taken = []
+    for c in S.C:
         if not x0 + 2 < c["x"] < x1 + 6 or c["x"] < start:
             continue
         if c["open"]:
@@ -1431,13 +1883,57 @@ def measure(S, x0, x1, start):
             if min(t[2], t[3]) >= 6
             and c["x1"] + 1 <= t[0] <= c["x1"] + 27
             and any(-13 <= t[1] - h["y"] <= 7 for h in c["heads"])
+            # a dot over or under the next note is its staccato
+            and not (S.named and any(o is not c and abs(o["x"] - t[0]) < 9 for o in S.C))
         ]
-        ev.append(dict(x=c["x"], d=d, dot=bool(dots), pos=c["pos"], c=c, acc={}, err=0))
+        e = dict(x=c["x"], d=d, dot=bool(dots), pos=c["pos"], c=c, acc={}, err=0)
+        if S.named and dots:
+            # a second dot beside the first: the length has no name here, so the bar has to be checked
+            first = min(dots, key=lambda t: t[0])
+            if any(
+                min(t[2], t[3]) >= 6 and 11 <= t[0] - first[0] <= 24 and abs(t[1] - first[1]) < 5 for t in S.dots
+            ):
+                S.loose.append(c["x"])
+        if S.named:
+            for q, (n, x, y) in S.acc.get(id(c), {}).items():
+                if q in c["pos"]:
+                    e["acc"][q] = {"sharp": 1, "natural": 0, "flat": -1}[n]
+                    taken.append((x, y))
+        ev.append(e)
     for t in S.items:
         if not x0 - 2 < t["x"] < x1 + 2 or t["x"] < start:
             continue
         if t["kind"] == "block":
+            if S.named and any(e["pos"] and abs(e["x"] - t["x"]) < 18 for e in ev):
+                continue
             ev.append(dict(x=t["x"], d=BASE[t["k"]], dot=False, pos=None, err=0, k=t["k"]))
+        elif t["kind"] == "sym" and S.named and "rest" in t:
+            b = t["box"]
+            if any(b[0] - 8 <= x + 8 <= b[2] + 8 and b[1] - 12 <= y <= b[3] + 12 for x, y in taken):
+                continue
+            v, k = max((v, k) for k, v in t["rest"].items())
+            if v < 0.7:
+                # a sign that fits no drawing in place may still have the outline of one
+                sharp, name = min((d, k) for d, k in t["r"] if k in ("sharp", "natural", "flat"))
+                y = t["y"] + (11 if name == "flat" else 0)
+                near = sorted(
+                    ((abs(h["y"] - y), e, h) for e in ev if e["pos"] is not None for h in e["c"]["heads"]
+                     if -7 <= e["c"]["x0"] - b[2] <= 36 + (24 if len(e["pos"]) > 1 else 0)),
+                    key=lambda q: q[0],
+                )
+                if near and near[0][0] <= 14 and sharp < 0.6:
+                    pend.append((near, (sharp, name), t))
+                    continue
+            stands = any(c["x0"] - 5 <= t["x"] <= c["x1"] + 5 or c["stem"] and abs(c["stem"]["tx"] - t["x"]) < 20 for c in S.C)  # noqa: E501
+            if v < 0.7 and not stands and 12 <= b[2] - b[0] and b[3] - b[1] >= 34 and L[0] - 12 < t["y"] < L[4] + 12:
+                S.loose.append(t["x"])  # a sign that nothing here explains
+            if v < 0.7 or any(e.get("t") and abs(e["x"] - t["x"]) < 20 for e in ev):
+                continue
+            dot = any(
+                min(q[2], q[3]) >= 6 and b[2] + 2 <= q[0] <= b[2] + 22 and L[1] < q[1] < MID for q in S.dots
+            )
+            r = [(1.3 * (1 - v), k) for k, v in t["rest"].items()]
+            ev.append(dict(x=t["x"], r=r, t=t, d=BASE[k], dot=dot, pos=None, err=1 - v, k=k))
         elif t["kind"] == "sym":
             r = dict((k, v) for v, k in t["r"])
             b = t["box"]
@@ -1495,7 +1991,7 @@ def measure(S, x0, x1, start):
     took = set()
     for v, i, e, h in left:
         p = S.pos(h["x"], h["y"], h["w"])[0]
-        if i in done or (id(e), p) in took:
+        if i in done or (id(e), p) in took or S.named and p in e["acc"]:
             continue
         done.add(i)
         took.add((id(e), p))
@@ -1504,7 +2000,22 @@ def measure(S, x0, x1, start):
         e["err"] = max(e["err"], acc[0])
         e.setdefault("signs", []).append((acc[1], t))
     ev.sort(key=lambda e: e["x"])
+    if len(ev) == 2 and all(e["pos"] and e["c"]["open"] and not e["c"]["stem"] for e in ev):
+        ev[0]["pair"] = ev[1]["pair"] = True  # a tremolo between two notes shows both at full length
+    if S.named and not ev and x1 - x0 > 60:
+        ev = lone_whole(S, max(x0 + 12, start), x1 - 34)
     return ev
+
+
+def lone_whole(S, x0, x1):
+    """A whole note that the removal of its staff line broke apart."""
+    v, x, step = max((*match(S, "wholeHead", 10 * p, x0, x1), p) for p in range(-2, 11))
+    if v < 0.8:
+        return []
+    h = dict(x=x + 17, y=L[4] - step * 10, w=35, h=20, kind="o", area=300, weak=False, stem=None)
+    c = dict(x=x + 17, stem=None, heads=[h], pos=[step], open=True, beam=[0, 0], x0=x, x1=x + 35, doubt=False)
+    S.C = sorted([*S.C, c], key=lambda c: c["x"])
+    return [dict(x=x + 17, d=F(4), dot=False, pos=[step], c=c, acc={}, err=0)]
 
 
 def repeats(S, x0, x1):
@@ -1565,6 +2076,8 @@ def options(S, e):
     put(d * (1 if e["dot"] else F(3, 2)), 0.9)
     if not c["open"]:
         n = max(c["beam"])
+        if c.get("even"):
+            put(F(1) / 2 ** c["even"], 0.3 if min(c["beam"]) else 0.55)
         for k in (n - 1, n + 1):
             if 0 <= k <= 4:
                 put(F(1) / 2**k, 0.9 + (0.5 if n == 0 or k == 0 else 0))
@@ -1574,7 +2087,7 @@ def options(S, e):
     elif c["stem"]:
         put(F(1), 1.6)
     else:
-        put(F(2), 0.2)
+        put(F(2), 0.9 if S.named and not e.get("pair") else 0.2)
     return o
 
 
@@ -1622,6 +2135,11 @@ def solve(S, ev, M, x0, x1):
                 for d in same:
                     if d in (F(1, 4), F(1, 2), F(1), F(2)) and notes >= 2 and (t / d).denominator == 1:
                         k = sum(opt[j][d] for j in (i, i + 1, i + 2)) + (-0.05 if mark else 0.75)
+                        beams = [e["c"]["beam"] if e["pos"] is not None else None for e in lead[i : i + 3]]
+                        if S.named and (beams[0] and beams[0][0] or beams[2] and beams[2][1]):
+                            k += 0.6  # its beam goes on: three of four notes are no triplet
+                        elif S.named and notes < 3:
+                            k += 0.6  # a rest within a triplet has to be seen by eye
                         put(i + 3, t + 2 * d, (c + k, vs + (d * F(2, 3),) * 3, how + ("triplet",)))
             if (
                 i == 0
@@ -1629,6 +2147,7 @@ def solve(S, ev, M, x0, x1):
                 and n != 8
                 and all(e["pos"] is not None for e in lead)
                 and len({min(o, key=o.get) for o in opt}) == 1
+                and 0.75 < n * min(opt[0], key=opt[0].get) / M < 2
             ):
                 put(n, M, (0.9 if n < 9 else 0.4, (M / n,) * n, ("tuplet",)))
     if M in st[n]:
@@ -1652,6 +2171,7 @@ def solve(S, ev, M, x0, x1):
 
 def read(path, meter=F(4), clef=None, key=None, verbose=False):
     LEARN.clear()
+    SEEN.clear()
     HEAD.pop("h", None)
     R = page(path)
     hs = [
@@ -1683,7 +2203,7 @@ def read(path, meter=F(4), clef=None, key=None, verbose=False):
                 for t, e, d in m["ev"]:
                     if e.get("r"):
                         k = next((k for k in "qes" if BASE[k] == d), None)
-                        q = mask(e["t"]["c"])
+                        q = mask(e["t"]["c"]) if "c" in e["t"] else None
                         if k and not e["t"].get("cut") and len(LEARN.setdefault(k, [])) < 14:
                             LEARN[k].append((q.width, q.height, norm(q)))
                     for k, t2 in e.get("signs", ()):
@@ -1701,7 +2221,13 @@ def once(R, meter, clef, key):
         scan(S)
         S.geo = geo
         S.top = top
-        S.head = header(S)
+        named = S.named
+        S.sure = named is not None
+        if named:
+            k, end = signature(S, named[0], named[1] + 50)
+            S.head = (named[0], k, max(end, named[1] + 56))
+        else:
+            S.head = header(S)
         SS.append(S)
     SS = [S for S in SS if S.head[0] or len(S.C) + len(S.items) > 4]
     vote = lambda v: statistics.mode(v) if v else None
@@ -1738,18 +2264,50 @@ def once(R, meter, clef, key):
     good = [S.head[2] for S in SS if S.head[1] == key]
     width = statistics.median(good) if good else 150
     raw = []
-    for S in SS:
-        S.start = max(S.head[2] if S.head[1] == key else width, 60) - 2
+    printed = sum(S.sure for S in SS) > 0.6 * len(SS)
+    for i, S in enumerate(SS):
+        if printed and S.sure:
+            # Engraved signs are told apart reliably. Read each staff by its own head.
+            S.odd = ""
+            S.start = S.head[2] - 2
+        else:
+            S.start = max(S.head[2] if S.head[1] == key else width, 60) - 2
+        if printed and S.sure:
+            # the digits of a time signature hide the barline just before them
+            for j, x in enumerate(S.barx):
+                near = [b for b, _ in S.up if 12 < x - b < 60]
+                found = near and x > S.start + 30 and metre_sign(S, x - 44, x + 4)
+                if found and any(found[3][0] < c["x"] < found[3][2] for c in S.C):
+                    continue
+                if found and found[3][0] - 4 <= x <= found[3][2] + 4:
+                    before = [b for b in near if b < found[3][0] + 2]
+                    if before:
+                        S.barx[j] = before[-1]
+            S.barx = [x for j, x in enumerate(S.barx) if not j or x - S.barx[j - 1] > 14]
         xs = [S.start - 1] + [x for x in S.barx if x > S.start + 30]
+        bar_clef, bar_key = (S.head[0], S.head[1]) if printed and S.sure else (clef, key)
+        news = {}
+        if printed and S.sure:
+            for x in xs[1:]:
+                news[x] = change(S, bar_clef, news[max(news)][0] if news else bar_key, x)
+                if news[x] is None:
+                    del news[x]
+        after = lambda x: news[x][1] if x in news else x + 4  # noqa: B023
         for x in list(xs):  # an upright of a time signature is not a barline
-            ts = digits_at(S, x + 4, x + 95)
+            ts = stacked(S, after(x), printed and S.sure)
             if ts and ts[2] < 0.85:
                 xs = [q for q in xs if q <= x + 3 or not ts[3][0] - 3 <= q <= ts[3][2] + 3]
-        if S.w - xs[-1] > 90 and any(c["x"] > xs[-1] + 20 for c in S.C):
+        # the change announced at the end of a line opens no bar
+        told = stacked(S, after(xs[-1]), printed and S.sure)
+        rest_of = told[3][2] if told and told[2] < 0.85 else after(xs[-1])
+        if S.w - xs[-1] > 90 and any(c["x"] > max(xs[-1] + 20, rest_of) for c in S.C):
             xs.append(S.w - 30)
         for x0, x1 in zip(xs, xs[1:]):
             st = x0
-            ts = digits_at(S, x0 + 4, x0 + 95)
+            if x0 in news:
+                bar_key = news[x0][0]
+                st = news[x0][1]
+            ts = stacked(S, after(x0), printed and S.sure)
             sign = None
             if ts and ts[2] < 0.85:
                 m = F(4 * ts[0], ts[1]) if ts[1] in (2, 4, 8) else None
@@ -1769,10 +2327,16 @@ def once(R, meter, clef, key):
                 lines=repeats(S, x0, x1),
                 ev=measure(S, x0, x1, st),
                 kind="bar",
+                **{"from": max(st, x0 + 6)},
+                clef=bar_clef,
+                key=bar_key,
             )
             if multi and sum(e["pos"] is not None for e in b["ev"]) < 2:
                 n = number(S, multi[0]["box"][0], multi[0]["box"][2], multi[0]["box"][1])
                 b.update(kind="multi", n=n)
+            elif S.named and not b["ev"] and (long := [t for t in S.items if t["kind"] == "longa" and st < t["x"] < x1]):
+                n = number(S, *long[0]["box"][0:3:2], floor=L[0] - 2)
+                b.update(kind="multi", n=n if n and n[0] == 4 else (4, 1.0))
             elif rep and sum(e["pos"] is not None for e in b["ev"]) < 2:
                 b.update(kind="rep", k=rep[0]["n"])
             # a two-bar sign whose own upright was taken for a barline
@@ -1788,7 +2352,25 @@ def once(R, meter, clef, key):
                 p = raw.pop()
                 b.update(k=2, box=(p["box"][0], x1))
             raw.append(b)
-    METRES = [F(4), F(3), F(2), F(6), F(5), F(3, 2)]
+    if printed:
+        first = {id(b["S"]): b["key"] for b in reversed(raw)}
+        last = {id(b["S"]): b["key"] for b in raw}
+        for i, S in enumerate(SS):
+            if not S.sure or id(S) not in first:
+                continue
+            before = last.get(id(SS[i - 1])) if i else None
+            after = SS[i + 1].head[1] if i + 1 < len(SS) and SS[i + 1].sure else None
+            alone = first[id(S)] == last[id(S)] and before is not None and after is not None
+            if alone and S.head[1] not in (before, after):
+                S.odd = "staff"  # one staff in a key of its own: a sign too many or too few
+            elif after is not None and after != last[id(S)]:
+                # the key changed on this staff, somewhere after its last double barline
+                double = [x for x in S.barx if any(8 <= x - b <= 27 or abs(x - b) < 9 and w >= 12 for b, w in S.up)]
+                if double:
+                    S.loose += [
+                        (b["from"] + b["box"][1]) / 2 for b in raw if b["S"] is S and b["box"][0] >= double[-1] - 4
+                    ]
+    METRES = [F(4), F(3), F(2), F(6), F(5), F(3, 2), F(9, 2)]
     for b in raw:
         b["way"] = {m: solve(b["S"], b["ev"], m, *b["box"]) for m in METRES} if b["kind"] == "bar" else {}
     # cheapest path; a printed time signature makes its own metre likely and invites a change
@@ -1813,7 +2395,13 @@ def once(R, meter, clef, key):
     out = []
     for b, m in zip(raw, path):
         g = dict(
-            S=b["S"], box=b["box"], M=m, digits=b["digits"] if b["sign"] == m else None, lines=b["lines"]
+            S=b["S"],
+            box=b["box"],
+            M=m,
+            digits=b["digits"] if b["sign"] == m else None,
+            lines=b["lines"],
+            clef=b["clef"],
+            key=b["key"],
         )
         if b["kind"] == "multi":
             n = b["n"]
@@ -1847,6 +2435,7 @@ def once(R, meter, clef, key):
                     cost=cost,
                     ok=cost < 0.5
                     and not b["S"].odd
+                    and not any(b["from"] < x < b["box"][1] - 6 for x in b["S"].loose)
                     and not any(e["pos"] and e["c"].get("doubt") for e in b["ev"]),
                 )
             )
@@ -2042,10 +2631,7 @@ def export(path):
             raise SystemExit("staff lines too small or broken")
         return dict(bars=[], slurs=[])
     out, clef, key = read(path)
-    alt = {}
     style = HEAD.get("style")
-    for l in ORDER_S[:key] if key > 0 else ORDER_F[:-key]:
-        alt[l] = 1 if key > 0 else -1
     for m in out:
         m["S"].wedges = getattr(m["S"], "wedges", None) or wedges(m["S"])
     tie_marks(out)
@@ -2095,7 +2681,11 @@ def export(path):
             part=m.get("part", 0),
             events=[],
             start=point(S, S.start, MID)[0] if x0 <= S.start else None,
+            clef=m["clef"],
+            key=m["key"],
         )
+        signs = m["key"]
+        alt = dict.fromkeys(ORDER_S[:signs], 1) if signs > 0 else dict.fromkeys(ORDER_F[:-signs], -1)
         acc = {}
         if not m.get("rep"):
             for t, e, d in m["ev"]:
@@ -2116,7 +2706,7 @@ def export(path):
                             acc[q] = e["acc"][q]
                         elif q in e.get("tied", ()) and q in last:
                             acc[q] = last[q]
-                        k = CLEF[clef] + q
+                        k = CLEF[m["clef"]] + q
                         ev["notes"].append(
                             dict(
                                 step=LET[k % 7],
@@ -2149,6 +2739,7 @@ def export(path):
         key=key,
         size=size,
         style=style,
+        engraved=bool(out) and all(m["S"].sure for m in out),
         bars=bars,
         slurs=[[ids[id(a)], ids[id(b)]] for a, b in links if id(a) in ids and id(b) in ids],
     )

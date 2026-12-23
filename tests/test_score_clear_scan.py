@@ -241,6 +241,120 @@ class Measured(unittest.TestCase):
         self.assertFalse(clear_score.readable([None]))
 
 
+class Print(Page):
+    """The same page with engraved signs instead of drawn ones."""
+
+    def __init__(self, systems=1):
+        super().__init__(systems)
+        for n in range(systems):
+            self.pen.rectangle((122, self.top(n) - 100, 200, self.top(n) + 150), 255)
+            for k in range(5):
+                self.pen.line((120, self.top(n) + 20 * k, 2280, self.top(n) + 20 * k), 0, 3)
+
+    def glyph(self, n, x, name, step):
+        im, dx, dy = clear_scan.engraved()[name]
+        self.image.paste(0, (x + dx, round(self.y(n, step)) + dy), im)
+
+    def note(self, n, x, step, *, open=False, flag=False):
+        for ledger in (*range(-2, step - 1, -2), *range(10, step + 1, 2)):
+            self.pen.line((x - 20, self.y(n, ledger), x + 20, self.y(n, ledger)), 0, 4)
+        self.glyph(n, x - 12, "halfHead" if open else "blackHead", step)
+        y = self.y(n, step)
+        if step < 4:
+            self.pen.line((x + 11, y - 4, x + 11, y - 72), 0, 3)
+        else:
+            self.pen.line((x - 11, y + 4, x - 11, y + 72), 0, 3)
+
+
+def bass(n_flats=2, digits=("t4", "t4")):
+    page = Print()
+    page.glyph(0, 135, "fClef", 6)
+    for k in range(n_flats):
+        page.glyph(0, 200 + 22 * k, "flat", clear_scan.FLATS[k] - 2)
+    page.glyph(0, 270, digits[0], 6)
+    page.glyph(0, 270, digits[1], 2)
+    return page
+
+
+class Printed(unittest.TestCase):
+    def test_clef_key_and_metre_come_from_the_staff_itself(self):
+        page = bass()
+        for x, step in ((400, 6), (500, 5), (600, 4), (700, 2)):
+            page.note(0, x, step)
+        page.bar(0, 800)
+        page.note(0, 900, 6, open=True)
+        page.glyph(0, 1050, "restQ", 4)
+        page.note(0, 1200, 2)
+        page.bar(0, 1300)
+        data = read(page)
+        self.assertTrue(data["engraved"])
+        self.assertEqual({(b["clef"], b["key"]) for b in data["bars"]}, {("F", -2)})
+        self.assertEqual(data["bars"][0]["digits"], (4, 4))
+        self.assertTrue(all(b["ok"] for b in data["bars"][:2]))
+        self.assertEqual(
+            sounds(data["bars"][0]), [("0", "1", "F3"), ("1", "1", "E3"), ("2", "1", "D3"), ("3", "1", "B2")]
+        )
+        self.assertEqual(data["bars"][0]["events"][3]["notes"][0]["alter"], -1)
+        self.assertEqual(sounds(data["bars"][1]), [("0", "2", "F3"), ("2", "1", "r"), ("3", "1", "B2")])
+
+    def test_a_key_may_change_after_a_double_barline(self):
+        page = bass()
+        for x, step in ((400, 6), (500, 5), (600, 4), (700, 2)):
+            page.note(0, x, step)
+        page.bar(0, 800)
+        page.bar(0, 815)
+        for k in range(3):
+            page.glyph(0, 830 + 22 * k, "flat", clear_scan.FLATS[k] - 2)
+        for x in (1000, 1100, 1200, 1300):
+            page.note(0, x, 8)
+        page.bar(0, 1400)
+        data = read(page)
+        self.assertEqual([b["key"] for b in data["bars"][:2]], [-2, -3])
+        self.assertEqual([n["alter"] for e in data["bars"][1]["events"] for n in e["notes"]], [-1] * 4)
+
+    def test_flats_of_the_first_notes_are_no_new_key(self):
+        page = bass()
+        for x, step in ((400, 6), (500, 5), (600, 4), (700, 2)):
+            page.note(0, x, step)
+        page.bar(0, 800)
+        for x, step in ((880, 2), (1000, 5), (1100, 5), (1200, 5)):
+            page.note(0, x, step)
+        page.glyph(0, 840, "flat", 2)
+        page.bar(0, 1300)
+        self.assertEqual([b["key"] for b in read(page)["bars"][:2]], [-2, -2])
+
+    def test_compound_time_is_read_and_a_stem_is_no_barline(self):
+        page = bass(1, ("t9", "t8"))
+        for x in (400, 550, 700):
+            page.note(0, x, 7)
+            # this stem reaches from the top line to the bottom one
+            page.pen.line((x - 11, page.y(0, 8), x - 11, page.y(0, 0)), 0, 3)
+            page.pen.ellipse((x + 18, page.y(0, 7) - 5, x + 28, page.y(0, 7) + 5), 0)
+        page.bar(0, 850)
+        data = read(page)
+        self.assertEqual((len(data["bars"]), data["bars"][0]["metre"]), (1, "9/2"))
+        self.assertEqual([e["length"] for e in data["bars"][0]["events"]], ["3/2"] * 3)
+
+    def test_a_missing_accidental_is_not_confirmed_away(self):
+        page = bass()
+        for x, step in ((400, 6), (500, 5), (600, 4), (700, 2)):
+            page.note(0, x, step)
+        page.glyph(0, 465, "sharp", 5)
+        page.bar(0, 800)
+        note = read(page)["bars"][0]["events"][1]["notes"][0]
+        self.assertEqual((note["step"], note["alter"], note["sign"]), ("E", 1, True))
+
+    def test_a_long_rest_of_four_bars_drawn_as_a_block(self):
+        page = bass()
+        page.pen.rectangle((594, page.y(0, 6), 606, page.y(0, 2)), 0)
+        page.glyph(0, 585, "t4", 12)
+        page.bar(0, 850)
+        for x in (950, 1050, 1150, 1250):
+            page.note(0, x, 6)
+        page.bar(0, 1350)
+        self.assertEqual([b["rests"] for b in read(page)["bars"][:5]], [4, 4, 4, 4, 0])
+
+
 def reading():
     return [json.loads(json.dumps(read(simple())))]
 
@@ -370,8 +484,57 @@ class Combined(unittest.TestCase):
 
     def test_another_clef_on_the_next_page_is_held(self):
         data = reading() + reading()
-        data[1]["clef"] = "F"
+        for bar in data[1]["bars"]:
+            bar["clef"] = "F"
         self.assertIn((8, clear_score.CLEF), doubts(clear_score.combine(data, None)))
+
+    def test_print_with_few_certain_bars_still_gives_a_score_to_check(self):
+        data = reading()
+        for bar in data[0]["bars"][2:]:
+            bar["ok"] = False
+        self.assertIsNone(clear_score.combine(data, None))
+        data[0]["engraved"] = True
+        result = clear_score.combine(data, None)
+        self.assertEqual(len(result["coords"]), 8)
+        self.assertLessEqual(set(result["checked"]), {1, 2, 3})  # the third repeats the second
+
+    def test_a_metre_that_print_does_not_announce_settles_no_bar(self):
+        data = reading()
+        data[0]["engraved"] = True
+        for bar in data[0]["bars"][4:]:
+            bar["metre"], bar["events"] = "2", [dict(e) for e in bar["events"] if Q(e["at"]) < 2]
+        held = {i for i, reason in doubts(clear_score.combine(data, None)) if reason == clear_score.METRE}
+        self.assertLessEqual({4, 5, 7}, held)  # the bar between repeats the one before it
+        data[0]["bars"][4]["digits"] = [2, 4]
+        held = {i for i, reason in doubts(clear_score.combine(data, None)) if reason == clear_score.METRE}
+        self.assertFalse({4, 5, 7} & held)
+
+    def test_a_metre_that_many_bars_fill_only_lacks_its_sign(self):
+        data = [reading()[0] for _ in range(6)]
+        for page in data:
+            page["engraved"] = True
+        for bar in data[0]["bars"]:
+            bar["metre"] = "2"
+        result = clear_score.combine(data, None)
+        held = {i for i, reason in doubts(result) if reason == clear_score.METRE}
+        self.assertEqual(held, {0, 8})
+
+    def test_an_impossible_tuplet_is_not_spelled(self):
+        event = dict(length=Q(4, 9), base=Q(1, 4))
+        self.assertIsNone(clear_score.spelling(event, Q(4), 9))
+        self.assertEqual(clear_score.spelling(dict(length=Q(4, 14), base=Q(1, 4)), Q(4), 14)[2], (14, 16))
+
+    def test_a_torn_tuplet_is_written_in_plain_values_and_held(self):
+        data = reading()
+        third = dict(data[0]["bars"][0]["events"][0], length="2/3", base="1", dot=False)
+        data[0]["bars"][0]["events"] = [
+            dict(third, id=900 + k, at=at) for k, at in enumerate(("0", "2/3", "2"))
+        ] + [dict(third, id=950, at="8/3", length="4/3", base="1")]
+        result = clear_score.combine(data, None)
+        bar = result["root"].find("part/measure")
+        self.assertNotIn(1, result["checked"])
+        self.assertIsNone(bar.find("note/time-modification"))
+        self.assertEqual(len(bar.findall("note/pitch")), 4)
 
     def test_slurs_have_both_ends_and_repeats_one_start_and_stop(self):
         data = reading()
