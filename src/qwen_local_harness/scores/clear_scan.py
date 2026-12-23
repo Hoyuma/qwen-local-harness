@@ -1608,7 +1608,8 @@ def signature(S, clef, x, reach=44):
     for kind, pattern, sign in ((1, SHARPS, "sharp"), (-1, FLATS, "flat")):
         at, n, end, sure = x, 0, x, 0.0
         for p in pattern:
-            v, a = match(S, sign, 10 * (p + SHIFT[clef]), at - 6 if not n else at + 9, at + (reach if not n else 36))
+            x0, x1 = (at - 6, at + reach) if not n else (at + 9, at + 36)
+            v, a = max(match(S, sign, 10 * (p + SHIFT[clef]) + d, x0, x1) for d in ((-2, 0, 2) if kind < 0 else (0,)))
             if v < (0.72 if not n else 0.6):
                 break
             at, n, end, sure = a, n + 1, a + 20, sure + v
@@ -1646,7 +1647,9 @@ def metre_sign(S, x0, x1):
 
 def change(S, clef, key, x):
     """A key signature after a barline: (new key, x where music goes on), or None."""
-    double = any(8 <= x - b <= 27 for b, _ in S.up)
+    # print sets a double barline before it; elsewhere the signs belong to the first notes
+    if not any(8 <= x - b <= 27 or abs(x - b) < 9 and wide >= 12 for b, wide in S.up):
+        return None
     n, end = signature(S, clef, x + 4)
     pattern = SHARPS if key > 0 else FLATS
     undone, at = 0, end if n else x + 4
@@ -1659,9 +1662,10 @@ def change(S, clef, key, x):
     if undone and not n:
         n2, end2 = signature(S, clef, at)
         n, at = n2, end2 if n2 else at
-    # one sign alone may belong to the first note of the bar
-    if not double and undone + abs(n) < 2 or n == key and not undone:
+    if n == key and not undone:
         return None
+    if n == 0 and undone < abs(key) or n * key > 0 and undone and undone + abs(n) != abs(key):
+        return None  # part of a change: the next staff tells whether there was one
     return n, at
 
 
@@ -2348,6 +2352,24 @@ def once(R, meter, clef, key):
                 p = raw.pop()
                 b.update(k=2, box=(p["box"][0], x1))
             raw.append(b)
+    if printed:
+        first = {id(b["S"]): b["key"] for b in reversed(raw)}
+        last = {id(b["S"]): b["key"] for b in raw}
+        for i, S in enumerate(SS):
+            if not S.sure or id(S) not in first:
+                continue
+            before = last.get(id(SS[i - 1])) if i else None
+            after = SS[i + 1].head[1] if i + 1 < len(SS) and SS[i + 1].sure else None
+            alone = first[id(S)] == last[id(S)] and before is not None and after is not None
+            if alone and S.head[1] not in (before, after):
+                S.odd = "staff"  # one staff in a key of its own: a sign too many or too few
+            elif after is not None and after != last[id(S)]:
+                # the key changed on this staff, somewhere after its last double barline
+                double = [x for x in S.barx if any(8 <= x - b <= 27 or abs(x - b) < 9 and w >= 12 for b, w in S.up)]
+                if double:
+                    S.loose += [
+                        (b["from"] + b["box"][1]) / 2 for b in raw if b["S"] is S and b["box"][0] >= double[-1] - 4
+                    ]
     METRES = [F(4), F(3), F(2), F(6), F(5), F(3, 2), F(9, 2)]
     for b in raw:
         b["way"] = {m: solve(b["S"], b["ev"], m, *b["box"]) for m in METRES} if b["kind"] == "bar" else {}

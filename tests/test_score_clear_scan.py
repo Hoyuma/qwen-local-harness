@@ -312,6 +312,17 @@ class Printed(unittest.TestCase):
         self.assertEqual([b["key"] for b in data["bars"][:2]], [-2, -3])
         self.assertEqual([n["alter"] for e in data["bars"][1]["events"] for n in e["notes"]], [-1] * 4)
 
+    def test_flats_of_the_first_notes_are_no_new_key(self):
+        page = bass()
+        for x, step in ((400, 6), (500, 5), (600, 4), (700, 2)):
+            page.note(0, x, step)
+        page.bar(0, 800)
+        for x, step in ((880, 2), (1000, 5), (1100, 5), (1200, 5)):
+            page.note(0, x, step)
+        page.glyph(0, 840, "flat", 2)
+        page.bar(0, 1300)
+        self.assertEqual([b["key"] for b in read(page)["bars"][:2]], [-2, -2])
+
     def test_compound_time_is_read_and_a_stem_is_no_barline(self):
         page = bass(1, ("t9", "t8"))
         for x in (400, 550, 700):
@@ -498,10 +509,32 @@ class Combined(unittest.TestCase):
         held = {i for i, reason in doubts(clear_score.combine(data, None)) if reason == clear_score.METRE}
         self.assertFalse({4, 5, 7} & held)
 
+    def test_a_metre_that_many_bars_fill_only_lacks_its_sign(self):
+        data = [reading()[0] for _ in range(6)]
+        for page in data:
+            page["engraved"] = True
+        for bar in data[0]["bars"]:
+            bar["metre"] = "2"
+        result = clear_score.combine(data, None)
+        held = {i for i, reason in doubts(result) if reason == clear_score.METRE}
+        self.assertEqual(held, {0, 8})
+
     def test_an_impossible_tuplet_is_not_spelled(self):
         event = dict(length=Q(4, 9), base=Q(1, 4))
         self.assertIsNone(clear_score.spelling(event, Q(4), 9))
         self.assertEqual(clear_score.spelling(dict(length=Q(4, 14), base=Q(1, 4)), Q(4), 14)[2], (14, 16))
+
+    def test_a_torn_tuplet_is_written_in_plain_values_and_held(self):
+        data = reading()
+        third = dict(data[0]["bars"][0]["events"][0], length="2/3", base="1", dot=False)
+        data[0]["bars"][0]["events"] = [
+            dict(third, id=900 + k, at=at) for k, at in enumerate(("0", "2/3", "2"))
+        ] + [dict(third, id=950, at="8/3", length="4/3", base="1")]
+        result = clear_score.combine(data, None)
+        bar = result["root"].find("part/measure")
+        self.assertNotIn(1, result["checked"])
+        self.assertIsNone(bar.find("note/time-modification"))
+        self.assertEqual(len(bar.findall("note/pitch")), 4)
 
     def test_slurs_have_both_ends_and_repeats_one_start_and_stop(self):
         data = reading()

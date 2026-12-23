@@ -321,7 +321,27 @@ class Writer:
             total, waiting, voice = end, rest, voice + 1
         return not waiting
 
+    def whole_tuplets(self, events, spelled):
+        """Every tuplet runs without a gap and ends on a plain beat. A torn one breaks the engraver."""
+        group, start, end = 0, Q(0), Q(0)
+        for e in events:
+            ratio = spelled[id(e)][2]
+            inside = bool(ratio) and ratio != (2, 1)
+            if group and (not inside or e["at"] != end):
+                return False
+            if inside:
+                start = start if group else e["at"]
+                group, end = group + 1, e["at"] + e["length"]
+                if group == ratio[0]:
+                    size = (end - start).denominator
+                    if size & (size - 1):
+                        return False
+                    group = 0
+        size = (end - start).denominator
+        return not group or not size & (size - 1)
+
     def voice(self, measure, events, voice, spelled, row):
+        require(self.whole_tuplets(events, spelled), "連符が途中で切れています")
         now, group = Q(0), 0
         for k, e in enumerate(events):
             if e["at"] > now:
@@ -533,7 +553,13 @@ def combine(readings, audiveris):
             if seen is None and row["metre"] != metre and j is not None and other[j][1] == row["metre"]:
                 seen = next((printed[k] for k in range(j, -1, -1) if printed[k] is not None), None)
             # Print announces every new metre. One that only the note values suggest settles nothing.
-            guessed = metre is not None and row["engraved"] and not row.get("digits") and seen is None
+            guessed = (
+                metre is not None
+                and row["engraved"]
+                and not row.get("digits")
+                and seen is None
+                and not lasting(rows, i)
+            )
             changed, metre = row["metre"] != metre, row["metre"]
             if row.get("digits"):
                 written = tuple(map(str, row["digits"]))
@@ -623,6 +649,16 @@ def combine(readings, audiveris):
                     why.append(LOST)
                 measure.extend(list(draft))
             except Problem:
+                # Plain values keep the pitches where the measured ones cannot be written.
+                try:
+                    draft = ET.Element("measure")
+                    if not writer.notes(draft, squeeze(row)):
+                        why.append(LOST)
+                    why.append(UNSURE["sum"])
+                except Problem:
+                    draft = None
+                measure.extend(list(draft) if draft is not None else [])
+            if measure.find("note") is None:
                 note = leaf(measure, "note")
                 leaf(note, "rest", measure="yes")
                 leaf(note, "duration", int(metre * DIVISIONS))
@@ -681,6 +717,17 @@ def combine(readings, audiveris):
         "holds": holds,
         "pairs": {pairs[i]: k for i, k in placed.items() if i in pairs},
     }
+
+
+def lasting(rows, i):
+    """A metre that many bars fill by themselves: its sign was overlooked, not its values misread."""
+    run = []
+    for row in rows[i:]:
+        if row["metre"] != rows[i]["metre"]:
+            break
+        run.append(row)
+    sounding = [r for r in run if r["events"] and not r["rep"]]
+    return len(sounding) >= 24 and sum(r["ok"] for r in sounding) >= 0.3 * len(sounding)
 
 
 def missing(rows, other, pairs):
