@@ -45,6 +45,7 @@ METRES = {
     Q(2): ("2", "4"),
     Q(6): ("3", "2"),
     Q(5): ("5", "4"),
+    Q(9, 2): ("9", "8"),
     Q(3, 2): ("3", "8"),
 }
 UNSURE = {
@@ -102,7 +103,14 @@ def flatten(readings):
     rows = []
     for page, data in enumerate(readings, 1):
         for bar in data["bars"]:
-            row = dict(bar, page=page, clef=data["clef"], key=data["key"], metre=Q(bar["metre"]))
+            row = dict(
+                bar,
+                page=page,
+                clef=bar.get("clef") or data["clef"],
+                key=bar["key"] if bar.get("key") is not None else data["key"],
+                metre=Q(bar["metre"]),
+                engraved=bool(data.get("engraved")),
+            )
             row["events"] = [
                 dict(e, at=Q(e["at"]), length=Q(e["length"]), base=Q(e["base"]), id=(page, e["id"]))
                 for e in bar["events"]
@@ -168,7 +176,9 @@ def usable(rows, readings):
     known = [r for r in readings if r]
     if not rows or len(known) != len(readings) or len(rows) < 4:
         return False
-    return sum(r["ok"] for r in rows) >= 0.55 * len(rows)
+    # In print a doubtful bar is known to be doubtful: the rest is still worth more than nothing.
+    least = 0.15 if all(r.get("engraved") for r in readings) else 0.55
+    return sum(r["ok"] for r in rows) >= least * len(rows)
 
 
 def pitches(event):
@@ -272,7 +282,13 @@ def spelling(event, metre, count):
         return kind, dots, (3, 2)
     base = event["base"] if event["base"] in VALUES else Q(1, 4)
     normal = metre / base
-    if normal.denominator == 1 and count and length * count == metre:
+    if (
+        normal.denominator == 1
+        and count
+        and length * count == metre
+        and 3 * normal < 4 * count < 8 * normal  # any other ratio is a misread value, and breaks the engraver
+        and (length * DIVISIONS).denominator == 1
+    ):
         return VALUES[base][0], 0, (count, int(normal))
     return None
 
@@ -481,6 +497,7 @@ def combine(readings, audiveris):
     part = leaf(root, "part", id="P1")
     coords, places, rests, checked, holds = [], [], {}, [], []
     clef = key = metre = written = None
+    guessed = False
     number = 1
     previous = None
     doubtful, placed, taken = set(), {}, set()
@@ -515,6 +532,8 @@ def combine(readings, audiveris):
         ):
             if seen is None and row["metre"] != metre and j is not None and other[j][1] == row["metre"]:
                 seen = next((printed[k] for k in range(j, -1, -1) if printed[k] is not None), None)
+            # Print announces every new metre. One that only the note values suggest settles nothing.
+            guessed = metre is not None and row["engraved"] and not row.get("digits") and seen is None
             changed, metre = row["metre"] != metre, row["metre"]
             if row.get("digits"):
                 written = tuple(map(str, row["digits"]))
@@ -547,6 +566,8 @@ def combine(readings, audiveris):
         if not row["ok"] and not row["rep"] and not agreed:
             why.append(UNSURE.get(row.get("why") or row["how"], UNSURE["plain"]))
         exact = agreed
+        if guessed and not exact and not row["rep"]:
+            why.append(METRE)
         full = (
             j is not None
             and not row["rep"]

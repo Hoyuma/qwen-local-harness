@@ -174,6 +174,7 @@ class Pipeline:
     def _prepare(self):
         self.update(stage="原譜を検査")
         try:
+            self.measured = None
             pages, scan = self.page_images()
             if scan and self.second_reading(pages):
                 return
@@ -182,10 +183,11 @@ class Pipeline:
             )
             self.check()
             readings = None
-            if (pages and not scan and len(root.findall("part")) == 1
+            if (pages and len(root.findall("part")) == 1
                     and all((n.text or "1") == "1" for n in root.iter("staves"))):
                 self.update(stage="原譜の記号を直接計測")
-                readings = self.measure_pages(pages)
+                # Too few bars were certain to build on them. Those that both readings share still settle.
+                readings = self.measured if scan else self.measure_pages(pages)
         finally:
             shutil.rmtree(self.folder / "scan", ignore_errors=True)
         self.check()
@@ -335,6 +337,7 @@ class Pipeline:
         # A page without any staff is a cover. One that failed to read is not.
         kept = [(p, r) for p, r in zip(pages, readings) if r is None or r["bars"]]
         pages, readings = [p for p, _ in kept], [r for _, r in kept]
+        self.measured = readings
         if not clear_score.readable(readings):
             return False
         recognized, warnings = None, []
