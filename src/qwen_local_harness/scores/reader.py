@@ -4,7 +4,7 @@ import json
 
 from .. import runtime, vision
 from . import detail
-from .context import window, output_tokens
+from .context import budget, shared, output_tokens
 from .music import require
 
 CREDITS = ("title", "subtitle", "composer", "arranger", "orchestrator", "lyricist")
@@ -127,7 +127,7 @@ def read(image):
 
 
 def survey(source, rendered, bar, bars=None, index=0, ctx=16384):
-    data = window(bars or [bar], {index}, ctx)
+    data = shared(bars, index, ctx) if bars else shared([bar], 0, ctx)
     require(data is not None, "小節情報が入力枠を超過")
     prompt = (
         "横線の上が原譜、下が再描画。両者を1小節だけ比較。上下端の短線は範囲。"
@@ -137,9 +137,14 @@ def survey(source, rendered, bar, bars=None, index=0, ctx=16384):
         + GUIDE
         + " finding は一致 match、音高 pitch、音価 rhythm、音数 notes、反復 repeat、記号 marks、不明 uncertain。"
         "音符の誤りがあれば correction に1件だけ n2=C#4 や n1=1/2 (四分音符単位) の形で指定、無ければ空文字。"
-        "対象は第" + str(bar.get("measure_index", index + 1)) +
-        "小節のみ。前後の声部、タイ・スラー、反復の位置、長休符を参照し、別小節は変更しない。認識値 " + data
+        "前後の声部、タイ・スラー、反復の位置、長休符を参照し、別小節は変更しない。認識値 " + data
     )
+    # Everything above is the same for the whole block, so the server reads it once.
+    # The measure is named and repeated only here, next to the picture that follows.
+    own = json.dumps(bar, ensure_ascii=False, separators=(",", ":"))
+    prompt += " 対象は第" + str(bar.get("measure_index", index + 1)) + "小節のみ。"
+    if len((data + own).encode()) <= budget(ctx):
+        prompt += "この小節の認識値 " + own
     return (
         detail.pair(source, rendered),
         prompt,
